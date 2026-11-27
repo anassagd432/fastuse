@@ -1,21 +1,31 @@
 {
   "name": "fastuse-motion-graphics",
   "version": "1.0.0",
-  "description": "High-end 4K Motion Graphic Video for fastuse",
+  "description": "25-second Fastuse launch film, portrait and landscape at 60 fps",
   "scripts": {
-    "start": "remotion preview src/index.ts",
-    "build": "remotion render src/index.ts FastuseDemo out/fastuse_demo_4k.mp4 --gl=angle",
-    "build:fast": "remotion render src/index.ts FastuseDemo out/fastuse_demo_1080p.mp4 --scale=0.5 --gl=angle",
-    "still": "remotion still src/index.ts FastuseDemo out/hero_frame.png --frame=600"
+    "start": "remotion studio src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "audio": "python generate_soundtrack.py",
+    "build": "npm run build:vertical && npm run build:landscape",
+    "build:vertical": "remotion render src/index.ts FastuseVertical out/fastuse_reel.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p --color-space=bt709 --image-format=png --audio-bitrate=320k --concurrency=4",
+    "build:landscape": "remotion render src/index.ts FastuseLandscape out/fastuse_landscape.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p --color-space=bt709 --image-format=png --audio-bitrate=320k --concurrency=4",
+    "still": "remotion still src/index.ts FastuseVertical out/hero_vertical.png --frame=300",
+    "still:landscape": "remotion still src/index.ts FastuseLandscape out/hero_landscape.png --frame=300",
+    "check:layouts": "node scripts/check-layouts.mjs",
+    "voice": "python generate_voice.py",
+    "mux:narration": "python scripts/remux-narration.py"
   },
   "dependencies": {
-    "@remotion/cli": "^4.0.260",
-    "lucide-react": "^0.460.0",
+    "@remotion/cli": "4.0.542",
+    "@remotion/fonts": "4.0.542",
+    "@remotion/media": "4.0.542",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "remotion": "^4.0.260"
+    "remotion": "4.0.542"
   },
   "devDependencies": {
+    "@remotion/bundler": "4.0.542",
+    "@remotion/renderer": "4.0.542",
     "@types/node": "^22.0.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",

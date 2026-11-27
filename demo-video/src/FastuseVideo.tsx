@@ -1,52 +1,27 @@
-import React from "react";
-import { Audio, Series, staticFile } from "remotion";
-import { Scene1Hijack } from "./scenes/Scene1Hijack";
-import { Scene2Breakthrough } from "./scenes/Scene2Breakthrough";
-import { Scene3DualReality } from "./scenes/Scene3DualReality";
-import { Scene4Browser } from "./scenes/Scene4Browser";
-import { Scene5Integration } from "./scenes/Scene5Integration";
-import { Scene6Outro } from "./scenes/Scene6Outro";
-
-export const TOTAL_DURATION_IN_FRAMES = 3240; // 54 seconds @ 60 FPS
-
-export const FastuseVideo: React.FC = () => {
-  return (
-    <div style={{ flex: 1, backgroundColor: "#07090E" }}>
-      {/* ElevenLabs Voiceover Audio Track */}
-      <Audio src={staticFile("audio/voiceover.mp3")} volume={1.0} />
-
-      {/* Main Narrative Scene Sequence */}
-      <Series>
-        {/* Scene 1: The Problem / Hijack (8s = 480 frames) */}
-        <Series.Sequence durationInFrames={480}>
-          <Scene1Hijack />
-        </Series.Sequence>
-
-        {/* Scene 2: The Breakthrough / fastuse + Latency (10s = 600 frames) */}
-        <Series.Sequence durationInFrames={600}>
-          <Scene2Breakthrough />
-        </Series.Sequence>
-
-        {/* Scene 3: Dual Reality / Background Execution (11s = 660 frames) */}
-        <Series.Sequence durationInFrames={660}>
-          <Scene3DualReality />
-        </Series.Sequence>
-
-        {/* Scene 4: Real Browser Control (10s = 600 frames) */}
-        <Series.Sequence durationInFrames={600}>
-          <Scene4Browser />
-        </Series.Sequence>
-
-        {/* Scene 5: Antigravity One-Prompt Install (7s = 420 frames) */}
-        <Series.Sequence durationInFrames={420}>
-          <Scene5Integration />
-        </Series.Sequence>
-
-        {/* Scene 6: Outro / Take Back Your Cursor (8s = 480 frames) */}
-        <Series.Sequence durationInFrames={480}>
-          <Scene6Outro />
-        </Series.Sequence>
-      </Series>
-    </div>
-  );
+import React from 'react';
+import {AbsoluteFill,Sequence,staticFile,useCurrentFrame,useVideoConfig,interpolate,getInputProps} from 'remotion';
+import {Audio} from '@remotion/media';
+import {Browser,Notepad,Pointer,Window} from './components/Desktop';
+import {CUTS,REPO} from './content';
+import {T} from './theme';
+import {LayoutAudit} from './LayoutAudit';
+import './fonts';
+export const TOTAL_FRAMES=1500;
+const clamp={extrapolateLeft:'clamp',extrapolateRight:'clamp'} as const;
+const Prompt:React.FC<{frame:number;kind:number}>=({frame,kind})=>{
+ const texts=['Write my launch checklist in Notepad.','Next, help me plan the launch.','Open this project in my browser. Show me its open issues.','Help me install Fastuse and connect it to my assistant.'];
+ return <Window title="Antigravity · Agent" icon="✦" height={330} style={{background:'#111318'}}><div style={{padding:28,display:'flex',flexDirection:'column',gap:24}}><div style={{background:'#242830',borderRadius:14,padding:22,fontSize:32,lineHeight:1.4}}>{texts[kind]}</div><div style={{fontSize:28,lineHeight:1.4,color:T.blue}}>✦ {kind===3?'Let’s set up Fastuse together.':kind===2?'Using your browser with Fastuse…':kind===1?'Ready for your next idea.':'Working in Notepad with Fastuse…'}</div></div></Window>;
 };
+const captions=[['You give AI','a simple task.'],['Meet Fastuse.','Keep creating.'],['Just ask.','Watch it happen.'],['Your browser.','Already signed in.'],['One request.','Every step handled.'],['Less waiting.','More creating.'],['A whole task.','One request.'],['Build with AI.','Keep control.'],['Your ideas.','Your assistant.']];
+const Shot:React.FC<{vertical:boolean;shot:number}>=({vertical,shot})=>{
+ const f=useCurrentFrame(); const elapsed=f+(shot===2?180:shot===4?165:0);
+ const footer=shot===0?'But it takes over your mouse. Now you’re stuck waiting.':shot<3?'You keep prompting. Fastuse handles the clicks.':shot<5?'Your existing browser. Your logins stay intact.':shot<7?'Native app benchmarks · Windows 11 · Results vary by task.':'Claude Code · Cursor · Windsurf · Antigravity';
+ let visual:React.ReactNode;
+ if(shot===0) visual=<Window title="AI assistant" icon="✦" height={430}><div style={{padding:32,fontSize:34,lineHeight:1.5}}><div style={{background:'#303037',padding:24,borderRadius:14}}>Find the open tasks for my project.</div><div style={{color:T.red,marginTop:35}}>Taking a screenshot… Please wait.</div></div><Pointer x={interpolate(f,[0,30,38,100,110],[650,650,250,250,700],clamp)} y={220} color={f>30?T.red:'#FFF'}/></Window>;
+ else if(shot<3) visual=<div style={{display:'flex',flexDirection:'column',gap:26}}><Prompt frame={elapsed} kind={shot===2?1:0}/><div style={{fontSize:27,color:T.muted}}>Meanwhile, your assistant works in Notepad.</div><Notepad frame={elapsed} height={300}/></div>;
+ else if(shot<5) visual=<div style={{display:'flex',flexDirection:'column',gap:24}}><Prompt frame={elapsed} kind={2}/><Browser frame={elapsed} height={510}/></div>;
+ else if(shot<7) visual=<div style={{padding:38,border:`1px solid ${T.border}`,borderRadius:16,background:'#10141D'}}><div style={{fontSize:vertical?140:150,letterSpacing:'-0.07em'}}>{shot===5?'485':'~66'}<span style={{fontSize:65,color:T.blue}}>{shot===5?'×':'ms'}</span></div><div style={{fontSize:36,color:T.muted,marginTop:22,lineHeight:1.4}}>{shot===5?'Faster at finding your open apps.':'Fill a field. Click. Check the result.'}</div><div style={{marginTop:40,fontSize:28,lineHeight:1.7,color:'#C0C7D4'}}>{shot===5?'Find open windows: 437ms → 0.9ms':'A complete app task in one request.'}<br/>{shot===5?'Compared with cua-driver 0.37.0':'Measured set + click + observe flow.'}</div></div>;
+ else visual=<div style={{display:'flex',flexDirection:'column',gap:35}}>{shot===8 && <div style={{fontSize:90,fontWeight:600,letterSpacing:'-.06em'}}>↗ fastuse</div>}<Prompt frame={elapsed} kind={3}/><div style={{fontSize:vertical?34:37,letterSpacing:'-0.035em'}}>{REPO} <span style={{color:T.blue}}>↗</span></div><div style={{fontSize:28,color:T.muted}}>Open source · MIT License</div></div>;
+ return <AbsoluteFill style={{background:T.bg,color:T.text,fontFamily:T.sans,overflow:'hidden'}}><AbsoluteFill style={{background:'radial-gradient(ellipse at 68% 30%,#17233E66,transparent 62%)'}}/><div style={{position:'relative',height:'100%',boxSizing:'border-box',padding:vertical?'125px 80px 230px':'65px 100px 75px',display:'flex',flexDirection:'column'}}><div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}><span style={{fontSize:37,fontWeight:650,letterSpacing:'-.05em'}}>↗ fastuse</span><span style={{fontSize:24,color:T.muted}}>You prompt. Fastuse acts.</span></div><div style={{flex:1,minHeight:0,display:'flex',flexDirection:'column',justifyContent:'center',marginTop:55}}><div style={{display:'grid',gridTemplateColumns:vertical?'1fr':'0.9fr 1.1fr',gap:vertical?45:80,alignItems:'center'}}><div><h1 style={{fontSize:vertical?85:89,fontWeight:600,lineHeight:1.06,letterSpacing:'-.065em',margin:0}}>{captions[shot][0]}<br/><span style={{color:shot===0?T.red:T.blue}}>{captions[shot][1]}</span></h1>{shot===1 && <div style={{fontSize:34,color:T.muted,lineHeight:1.4,marginTop:25}}>Works with the AI assistant you already use.</div>}{shot===2 && <div style={{fontSize:34,color:T.muted,lineHeight:1.4,marginTop:25}}>Describe what you need in everyday language.</div>}</div><div style={{translate:`0 ${interpolate(f,[0,15],[12,0],clamp)}px`}}>{visual}</div></div></div><div style={{marginTop:30,fontSize:vertical?28:26,color:T.muted,lineHeight:1.4}}>{footer}</div></div></AbsoluteFill>;
+};
+export const FastuseVideo:React.FC=()=>{const {width,height}=useVideoConfig();return <AbsoluteFill style={{background:T.bg}}><Audio src={staticFile('audio/launch_mix.wav')}/>{CUTS.slice(0,-1).map((start,i)=><Sequence key={i} from={start} durationInFrames={CUTS[i+1]-start}><Shot vertical={height>width} shot={i}/></Sequence>)}{getInputProps().audit===true && <LayoutAudit/>}</AbsoluteFill>;};

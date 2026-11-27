@@ -1,0 +1,9 @@
+0.10-3.38s: You give AI a task. It takes your mouse.
+
+3.62-9.35s: Meet Fastuse. Describe what you need. Your assistant handles the clicks, while you keep creating.
+
+9.62-14.85s: Your own browser, already signed in. One request. Every step handled.
+
+15.10-20.38s: Less waiting between actions. More time for your ideas. You stay in control.
+
+20.60-24.80s: Ask your assistant to help install Fastuse. Build with AI.

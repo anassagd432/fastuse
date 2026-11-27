@@ -1,33 +1,8 @@
-import React from "react";
-import { Composition, Folder } from "remotion";
-import {
-  VerticalFastuseVideo,
-  VERTICAL_TOTAL_FRAMES,
-} from "./VerticalFastuseVideo";
+import React from 'react';
+import {Composition} from 'remotion';
+import {FastuseVideo, TOTAL_FRAMES} from './FastuseVideo';
 
-export const RemotionRoot: React.FC = () => {
-  return (
-    <Folder name="Fastuse">
-      {/* 9:16 Phone Ratio - Standard 1080p Vertical (1080x1920 @ 60 FPS) */}
-      {/* Fits comfortably on 1080p & laptop screens while remaining crystal clear */}
-      <Composition
-        id="FastuseVertical"
-        component={VerticalFastuseVideo}
-        durationInFrames={VERTICAL_TOTAL_FRAMES}
-        fps={60}
-        width={1080}
-        height={1920}
-      />
-
-      {/* 9:16 Phone Ratio - 4K Ultra HD Vertical Master (2160x3840 @ 60 FPS) */}
-      <Composition
-        id="FastuseVertical4K"
-        component={VerticalFastuseVideo}
-        durationInFrames={VERTICAL_TOTAL_FRAMES}
-        fps={60}
-        width={2160}
-        height={3840}
-      />
-    </Folder>
-  );
-};
+export const RemotionRoot: React.FC = () => <>
+  <Composition id="FastuseVertical" component={FastuseVideo} durationInFrames={TOTAL_FRAMES} fps={60} width={1080} height={1920}/>
+  <Composition id="FastuseLandscape" component={FastuseVideo} durationInFrames={TOTAL_FRAMES} fps={60} width={1920} height={1080}/>
+</>;

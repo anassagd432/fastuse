@@ -1,15 +1,5 @@
-export const THEME = {
-  bg: "#07090E",
-  bgCard: "#0E131F",
-  bgCardBorder: "#1E293B",
-  blue: "#2F6BFF",
-  blueLight: "#60A5FA",
-  blueGlow: "rgba(47, 107, 255, 0.4)",
-  cyan: "#38BDF8",
-  emerald: "#10B981",
-  red: "#EF4444",
-  text: "#F8FAFC",
-  textMuted: "#94A3B8",
-  fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-  monoFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
+export const T = {
+  bg: '#06080D', panel: '#111318', border: 'rgba(255,255,255,0.09)',
+  text: '#F5F6F8', muted: '#9DA3B0', blue: '#448AFF', red: '#F0727D', green: '#83D5AE',
+  sans: 'Inter, sans-serif', mono: '"JetBrains Mono", monospace',
 };

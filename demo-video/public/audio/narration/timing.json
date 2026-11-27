@@ -1,0 +1,50 @@
+{
+  "provider": "ElevenLabs",
+  "voice": "Charlie",
+  "model": "eleven_v4",
+  "duration": 25,
+  "sampleRate": 48000,
+  "addedSoundEffects": false,
+  "beats": [
+    {
+      "id": "hook",
+      "text": "You give AI a task. It takes your mouse.",
+      "start": 0.1,
+      "end": 2.76,
+      "pitchPreservingTempo": 1,
+      "quietPauseRemovedSeconds": 0.24
+    },
+    {
+      "id": "proof",
+      "text": "Meet Fastuse. Describe what you need. Your assistant handles the clicks, while you keep creating.",
+      "start": 3.62,
+      "end": 9.26,
+      "pitchPreservingTempo": 1,
+      "quietPauseRemovedSeconds": 0.52
+    },
+    {
+      "id": "browser",
+      "text": "Your own browser, already signed in. One request. Every step handled.",
+      "start": 9.62,
+      "end": 14.18,
+      "pitchPreservingTempo": 1,
+      "quietPauseRemovedSeconds": 0.52
+    },
+    {
+      "id": "numbers",
+      "text": "Less waiting between actions. More time for your ideas. You stay in control.",
+      "start": 15.1,
+      "end": 20.1,
+      "pitchPreservingTempo": 1,
+      "quietPauseRemovedSeconds": 0.23
+    },
+    {
+      "id": "cta",
+      "text": "Ask your assistant to help install Fastuse. Build with AI.",
+      "start": 20.6,
+      "end": 24.71,
+      "pitchPreservingTempo": 1,
+      "quietPauseRemovedSeconds": 0.21
+    }
+  ]
+}
