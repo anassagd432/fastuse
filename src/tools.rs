@@ -36,14 +36,17 @@ pub fn base_tools() -> Vec<Value> {
     let win = json!({"type":"string","description":"window title substring"});
     let mut list = vec![
         tool("act",
-            "ZERO-THINK DESKTOP PLAYBOOK: Plan once upfront, then execute the full OS UI workflow in ONE call without pausing between steps. Auto-waits for dialogs/menus to open. Supports multi-item loops via items:[...] + {{var}} templates, saved macros (macro_save/macro_name), and optional:true steps. Pass observe:false when done.",
+            "ZERO-THINK DESKTOP PLAYBOOK: Start with the first useful action when the target is clear. Batch known steps and observe at decision points. Auto-waits for dialogs/menus to open. Supports multi-item loops via items:[...] + {{var}} templates, saved macros (macro_save/macro_name), and optional:true steps. Pass observe:false when done.",
             json!({"window":win,"window_id":{"type":"integer"},"pid":{"type":"integer"},
                    "steps":{"type":"array","items":{"type":"object","properties":{
                        "tool":{"type":"string","enum":["click","double_click","right_click","set_value","type_text","press_key","hotkey","scroll","wait"]},
-                       "target":{"type":"string"},"element_token":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},
+                       "target":{"type":"string"},"element_token":{"type":"string"},
+                       "selectors":{"type":"array","items":{"type":"object"}},
+                       "value":{"type":"string"},"text":{"type":"string"},
                        "key":{"type":"string"},"keys":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},
                        "direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"integer"},"ms":{"type":"integer"},
-                       "timeout_ms":{"type":"integer"},"optional":{"type":"boolean"},
+                       "timeout_ms":{"type":"integer"},"optional":{"type":"boolean"},"annotate":{"type":"boolean"},
+                       "verify":{"type":"object"},
                        "delivery_mode":{"type":"string","enum":["background","foreground"]}},"required":["tool"]}},
                    "items":{"type":"array","description":"Batch items (objects or strings) to loop `steps` over using {{field}} or {{item}} placeholders with zero LLM turns between items","items":{}},
                    "on_error":{"type":"string","enum":["continue","stop"],"description":"continue (default for multi-item batches) or stop on failed step/item"},
@@ -53,6 +56,7 @@ pub fn base_tools() -> Vec<Value> {
                    "diff":{"type":"boolean","description":"return only changed elements"},
                    "filter":{"type":"string","description":"substring filter on returned elements"},
                    "details":{"type":"boolean","description":"include bounds @(x,y,w,h) and ids"},
+                   "annotations":{"type":"boolean","description":"show scoped target highlight box with automatic cleanup"},
                    "max_elements":{"type":"integer"}})),
         tool("get_window_state",
             "Read window semantic UI tree (<20ms, zero screenshots/vision tokens). Use filter for large UIs or diff:true after edits.",
@@ -63,13 +67,16 @@ pub fn base_tools() -> Vec<Value> {
             "List visible windows in <1ms.",
             json!({"exe":{"type":"boolean"}})),
         tool("browser_act",
-            "ZERO-THINK BROWSER PLAYBOOK: Plan the entire web task ONCE upfront, then execute all steps or multi-item loops in ONE call without thinking between steps. Auto-waits up to 3.5s per step for modals, inputs, and dynamic DOM elements to mount (matches by Role:Name, text, placeholder, or CSS selector even without reading a snapshot first). For repetitive tasks (cold outreach DMs, multi-search, lead lists), pass items:[{...}] + templated steps ({{field}}) to execute the whole batch at native speed. Pass observe:false when no final read is needed.",
-            json!({"tab":{"type":"integer"},
+            "ZERO-THINK BROWSER PLAYBOOK: Open the first known destination promptly in a background tab. Batch known steps and observe when the next step depends on the page. Auto-waits up to 3.5s per step for modals, inputs, and dynamic DOM elements to mount (matches by Role:Name, text, placeholder, or CSS selector even without reading a snapshot first). For repetitive tasks (cold outreach DMs, multi-search, lead lists), pass items:[{...}] + templated steps ({{field}}) to execute the whole batch at native speed. Pass observe:false when no final read is needed.",
+            json!({"tab":{"type":"integer"},"session_id":{"type":"string","description":"Optional named background browser session"} ,
                    "steps":{"type":"array","items":{"type":"object","properties":{
                        "tool":{"type":"string","enum":["navigate","new_tab","back","forward","reload","switch_tab","close_tab","click","double_click","right_click","hover","fill","type","select","press","scroll","wait","extract"]},
                        "url":{"type":"string"},"target":{"type":"string","description":"Role:Name, button/link/placeholder text, or css:..."},"selector":{"type":"string","description":"CSS selector on live DOM"},"element_token":{"type":"string"},
+                       "selectors":{"type":"array","items":{"type":"object"}},
                        "text":{"type":"string"},"value":{"type":"string"},"key":{"type":"string"},"direction":{"type":"string"},"amount":{"type":"integer"},
-                       "ms":{"type":"integer"},"timeout_ms":{"type":"integer"},"optional":{"type":"boolean","description":"skip step if target does not appear"},"max_chars":{"type":"integer"},"tab":{"type":"integer"}},"required":["tool"]}},
+                       "ms":{"type":"integer"},"timeout_ms":{"type":"integer"},"optional":{"type":"boolean","description":"skip step if target does not appear"},"annotate":{"type":"boolean"},
+                       "save_as":{"type":"string"},"verify":{"type":"object"},
+                       "max_chars":{"type":"integer"},"tab":{"type":"integer"}},"required":["tool"]}},
                    "items":{"type":"array","description":"Batch data (e.g. [{\"url\":\"...\",\"dm\":\"...\"}, ...]) — runs `steps` for every item with {{var}} substitution in a single turn","items":{}},
                    "on_error":{"type":"string","enum":["continue","stop"],"description":"continue (default for multi-item batches) or stop"},
                    "macro_save":{"type":"string","description":"Save `steps` as a named reusable macro on disk"},
@@ -78,16 +85,36 @@ pub fn base_tools() -> Vec<Value> {
                    "diff":{"type":"boolean","description":"return only changed page elements"},
                    "filter":{"type":"string","description":"substring or '|'-separated filter on returned elements"},
                    "details":{"type":"boolean","description":"include bounds, ids, and all open tabs"},
-                   "max_elements":{"type":"integer"},"text":{"type":"boolean"}})),
+                   "max_elements":{"type":"integer"},"text":{"type":"boolean"},"annotations":{"type":"boolean"},"timing":{"type":"boolean"}})),
         tool("browser_state",
-            "Read active tab live DOM as a compact semantic map (<15ms, zero screenshots). Dialogs, inputs, and <main> are prioritized automatically. Pass filter:'search|message|send' to jump straight to target controls.",
-            json!({"tab":{"type":"integer"},"max_elements":{"type":"integer"},"text":{"type":"boolean"},
+            "Read an owned or explicitly shared tab as a live DOM snapshot as a compact semantic map (<15ms, zero screenshots). Dialogs, inputs, and <main> are prioritized automatically. Pass filter:'search|message|send' to jump straight to target controls.",
+            json!({"tab":{"type":"integer"},"session_id":{"type":"string","description":"Optional named background browser session"} ,"max_elements":{"type":"integer"},"text":{"type":"boolean"},
                    "filter":{"type":"string"},"diff":{"type":"boolean"},"details":{"type":"boolean"}})),
+        tool("coordinate",
+            "Execute explicit browser and desktop stages in sequence, passing extracted {{state}} variables between stages and stopping on unclear or failed transitions.",
+            json!({"stages":{"type":"array","items":{"type":"object","properties":{
+                       "name":{"type":"string"},
+                       "kind":{"type":"string","enum":["browser","desktop"]},
+                       "tab":{"type":"integer"},"session_id":{"type":"string"},
+                       "window":{"type":"string"},"window_id":{"type":"integer"},"pid":{"type":"integer"},
+                       "steps":{"type":"array"},
+                       "extract":{"type":"object"},
+                       "verify":{"type":"object"},
+                       "annotations":{"type":"boolean"}
+                   },"required":["kind"]}},
+                   "initial_state":{"type":"object"}})),
+        tool("workflow",
+            "Record verified workflows with stable selectors, list saved workflows, or replay with safe exactly-once recovery.",
+            json!({"action":{"type":"string","enum":["record_start","record_stop","save","replay","list","status"]},
+                   "name":{"type":"string"},"surface":{"type":"string","enum":["browser","desktop","cross_app","auto"]},
+                   "session_id":{"type":"string"},"window":{"type":"string"},"window_id":{"type":"integer"},
+                   "tab":{"type":"integer"},"steps":{"type":"array"},"items":{"type":"array"},"observe":{"type":"boolean"}})),
     ];
     if screenshot_enabled() {
         list.push(tool("screenshot",
-            "FALLBACK ONLY (opt-in via FASTUSE_SCREENSHOT=1): JPEG screenshot for non-DOM canvas/games.",
+            "FALLBACK ONLY (opt-in via FASTUSE_SCREENSHOT=1): scoped JPEG screenshot for non-DOM canvas/games or native windows.",
             json!({"window":win,"window_id":{"type":"integer"},"pid":{"type":"integer"},"screen":{"type":"boolean"},
+                   "tab":{"type":"integer"},"session_id":{"type":"string"},"selector":{"type":"string"},"allow_visible_capture":{"type":"boolean"},
                    "mode":{"type":"string","enum":["print","screen"]},"region":{"type":"array","items":{"type":"integer"}},
                    "max_dim":{"type":"integer"},"quality":{"type":"integer"},"max_age_ms":{"type":"integer"}})));
     }
@@ -96,9 +123,9 @@ pub fn base_tools() -> Vec<Value> {
 
 pub fn instructions(platform: &str) -> String {
     format!(
-        "Zero-screenshot, zero-think-between-steps {platform} desktop (`act`) and browser (`browser_act`) engine. \
-         WORKFLOW RULE: Think ONCE upfront, then execute the entire multi-step chain (navigate -> click -> fill -> press -> extract) in a SINGLE `browser_act` or `act` call. \
-         Every step auto-polls the live DOM/UIA for modals, drawers, and inputs to appear, so you do NOT need to stop and read the page between steps. \
+        "Semantic {platform} desktop (`act`) and browser (`browser_act`) engine. \
+         Start promptly when the target is known. Batch known sequences and observe at decision points. \
+         Targeted steps can wait for the live DOM/UIA for modals, drawers, and inputs to appear, so you do NOT need to stop and read the page between steps. \
          For repetitive tasks (sending drafted DMs, searching multiple queries, processing a list of URLs), pass `items: [...]` with `{{{{var}}}}` placeholders in `steps` so fastuse executes all items back-to-back in one turn. \
          Save recurring workflows with `macro_save` and replay with `macro_name`. Never take screenshots."
     )

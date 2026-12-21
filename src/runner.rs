@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 const SYSTEM: &str = "You operate desktop windows and Chromium browser tabs via the provided tools. \
-Batch multiple steps into a single `act` or `browser_act` call whenever possible. \
+Start with the first useful action once the target is clear. Batch known steps and observe at decision points. \
 Pass `observe: false` on final actions and `diff: true` on repeated reads to minimize tokens. \
 Only call `get_window_state`, `browser_state`, or `list_windows` when needed. \
 Reply with one concise line describing the verified outcome.";
@@ -40,9 +40,28 @@ pub struct RunOpts {
     pub model: Option<String>,
     pub gguf: Option<String>,
     pub endpoint: Option<String>,
+    pub mode: Option<String>,
+    pub workflow: Option<String>,
     pub think: String,
     pub max_turns: usize,
     pub verbose: bool,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            task: String::new(),
+            provider: None,
+            model: None,
+            gguf: None,
+            endpoint: None,
+            mode: None,
+            workflow: None,
+            think: "low".into(),
+            max_turns: 12,
+            verbose: false,
+        }
+    }
 }
 
 pub struct RunOutcome {
@@ -53,6 +72,11 @@ pub struct RunOutcome {
     pub total_ms: f64,
     pub model_ms: f64,
     pub tool_ms: f64,
+    pub first_action_dispatch_ms: Option<f64>,
+    pub first_action_injected_ms: Option<f64>,
+    pub model_setup_ms: f64,
+    pub concurrent_warmup_ms: f64,
+    pub deterministic_routed: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub calls: Vec<String>,
@@ -380,8 +404,40 @@ fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
     Err("No model available. Start Ollama (`ollama serve` & `ollama pull qwen2.5:7b`), pass `--gguf path/to/model.gguf`, or set `OPENAI_API_KEY` / `GEMINI_API_KEY`.".into())
 }
 
-fn openai_tools() -> Vec<Value> {
-    crate::tools::base_tools()
+fn effective_mode<'a>(opts: &'a RunOpts) -> (&'a str, &'a str) {
+    if let Some(m) = opts.mode.as_deref() {
+        let ml = m.trim();
+        if !ml.is_empty() && !ml.eq_ignore_ascii_case("auto") {
+            return (ml, opts.task.as_str());
+        }
+    }
+    let t = opts.task.trim();
+    if let Some(rest) = t.strip_prefix("browser:") {
+        return ("browser", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("desktop:") {
+        return ("desktop", rest.trim());
+    }
+    ("auto", t)
+}
+
+fn filtered_tools(mode: &str) -> Vec<Value> {
+    let all = crate::tools::base_tools();
+    match mode.to_ascii_lowercase().as_str() {
+        "browser" => all
+            .into_iter()
+            .filter(|t| matches!(t["name"].as_str(), Some("browser_act" | "browser_state")))
+            .collect(),
+        "desktop" => all
+            .into_iter()
+            .filter(|t| matches!(t["name"].as_str(), Some("act" | "get_window_state" | "list_windows")))
+            .collect(),
+        _ => all,
+    }
+}
+
+fn openai_tools(mode: &str) -> Vec<Value> {
+    filtered_tools(mode)
         .into_iter()
         .map(|t| {
             json!({
@@ -396,8 +452,8 @@ fn openai_tools() -> Vec<Value> {
         .collect()
 }
 
-fn gemini_tools() -> Vec<Value> {
-    crate::tools::base_tools()
+fn gemini_tools(mode: &str) -> Vec<Value> {
+    filtered_tools(mode)
         .into_iter()
         .map(|t| {
             let mut d = json!({"name": t["name"], "description": t["description"]});
@@ -407,6 +463,78 @@ fn gemini_tools() -> Vec<Value> {
             d
         })
         .collect()
+}
+
+fn parse_workflow_spec(opts: &RunOpts) -> Option<(String, Value)> {
+    if let Some(ref wf) = opts.workflow {
+        let trimmed = wf.trim();
+        if !trimmed.is_empty() {
+            let extra = serde_json::from_str::<Value>(opts.task.trim()).unwrap_or_else(|_| json!({}));
+            return Some((trimmed.to_string(), extra));
+        }
+    }
+    let t = opts.task.trim();
+    let rest = t
+        .strip_prefix("workflow:")
+        .or_else(|| t.strip_prefix("macro:"))
+        .map(str::trim)?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((name, raw_json)) = rest.split_once(|c: char| c.is_whitespace()) {
+        let extra = serde_json::from_str::<Value>(raw_json.trim()).unwrap_or_else(|_| json!({}));
+        Some((name.trim().to_string(), extra))
+    } else {
+        Some((rest.to_string(), json!({})))
+    }
+}
+
+fn try_deterministic_route(srv: &mut crate::server::Server, opts: &RunOpts) -> Option<Result<RunOutcome, String>> {
+    let (name, extra) = parse_workflow_spec(opts)?;
+    let started = Instant::now();
+    let meta = match crate::playbook::load_workflow_meta(&name) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    let tool = match meta.surface.as_str() {
+        "browser" => "browser_act",
+        "cross_app" => "coordinate",
+        _ => "act",
+    };
+    let mut args = if extra.is_object() { extra } else { json!({}) };
+    if tool == "coordinate" {
+        args["stages"] = Value::Array(meta.steps);
+    } else {
+        args["macro_name"] = json!(meta.name);
+        if args.get("observe").is_none() {
+            args["observe"] = json!(false);
+        }
+    }
+    let dispatch_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let out = srv.call(tool, &args);
+    let tool_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let injected_ms = out["_meta"]["fastuse"]["first_injected_ms"].as_f64().map(|ms| dispatch_ms + ms);
+    let (txt, is_err) = text_of(&out);
+    if is_err {
+        return Some(Err(txt));
+    }
+    Some(Ok(RunOutcome {
+        answer: txt,
+        provider: "deterministic".into(),
+        model: format!("workflow:{}", meta.name),
+        turns: 1,
+        total_ms: tool_ms,
+        model_ms: 0.0,
+        tool_ms,
+        first_action_dispatch_ms: Some(dispatch_ms),
+        first_action_injected_ms: injected_ms,
+        model_setup_ms: 0.0,
+        concurrent_warmup_ms: 0.0,
+        deterministic_routed: true,
+        input_tokens: 0,
+        output_tokens: 0,
+        calls: vec![tool.to_string()],
+    }))
 }
 
 /// Extracts fallback tool calls when a small local GGUF/Ollama model emits `<tool_call>{...}</tool_call>`
@@ -451,15 +579,29 @@ pub fn parse_fallback_tool_calls(content: &str) -> Vec<(String, String, Value)> 
     out
 }
 
-fn run_openai_compat(srv: &mut crate::server::Server, target: &ResolvedTarget, opts: &RunOpts) -> Result<RunOutcome, String> {
+fn run_openai_compat(
+    srv: &mut crate::server::Server,
+    target: &ResolvedTarget,
+    opts: &RunOpts,
+    mode: &str,
+    task_text: &str,
+    context_hint: &str,
+) -> Result<RunOutcome, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
     let url = format!("{}/chat/completions", target.endpoint.trim_end_matches('/'));
-    let tools = openai_tools();
+    let tools = openai_tools(mode);
+    let sys_msg = if context_hint.is_empty() {
+        SYSTEM.to_string()
+    } else {
+        format!("{SYSTEM}\n{context_hint}")
+    };
     let mut messages = vec![
-        json!({"role": "system", "content": SYSTEM}),
-        json!({"role": "user", "content": opts.task}),
+        json!({"role": "system", "content": sys_msg}),
+        json!({"role": "user", "content": task_text}),
     ];
     let t_all = Instant::now();
+    let mut first_action_dispatch_ms = None;
+    let mut first_action_injected_ms = None;
     let (mut model_ms, mut tool_ms) = (0.0f64, 0.0f64);
     let (mut tin, mut tout) = (0u64, 0u64);
     let mut calls = Vec::new();
@@ -548,9 +690,18 @@ fn run_openai_compat(srv: &mut crate::server::Server, target: &ResolvedTarget, o
 
         for (cid, name, args) in parsed_calls {
             let t = Instant::now();
+            if matches!(name.as_str(), "act" | "browser_act" | "coordinate") {
+                first_action_dispatch_ms.get_or_insert(t_all.elapsed().as_secs_f64() * 1000.0);
+            }
+            let dispatch_at = t_all.elapsed().as_secs_f64() * 1000.0;
             let out = srv.call(&name, &args);
             let tms = t.elapsed().as_secs_f64() * 1000.0;
             tool_ms += tms;
+            if matches!(name.as_str(), "act" | "browser_act" | "coordinate") && first_action_injected_ms.is_none() {
+                if let Some(inj) = out["_meta"]["fastuse"]["first_injected_ms"].as_f64() {
+                    first_action_injected_ms = Some(dispatch_at + inj);
+                }
+            }
             let (txt, is_err) = text_of(&out);
             calls.push(name.clone());
             if opts.verbose {
@@ -572,30 +723,49 @@ fn run_openai_compat(srv: &mut crate::server::Server, target: &ResolvedTarget, o
         total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
         model_ms,
         tool_ms,
+        first_action_dispatch_ms,
+        first_action_injected_ms,
+        model_setup_ms: 0.0,
+        concurrent_warmup_ms: 0.0,
+        deterministic_routed: false,
         input_tokens: tin,
         output_tokens: tout,
         calls,
     })
 }
 
-fn run_gemini(srv: &mut crate::server::Server, target: &ResolvedTarget, opts: &RunOpts) -> Result<RunOutcome, String> {
+fn run_gemini(
+    srv: &mut crate::server::Server,
+    target: &ResolvedTarget,
+    opts: &RunOpts,
+    mode: &str,
+    task_text: &str,
+    context_hint: &str,
+) -> Result<RunOutcome, String> {
     let key = target.api_key.as_deref().ok_or("missing Gemini API key")?;
-    let decls = gemini_tools();
+    let decls = gemini_tools(mode);
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", target.model);
-    let mut contents = vec![json!({"role":"user","parts":[{"text": opts.task}]})];
+    let sys_msg = if context_hint.is_empty() {
+        SYSTEM.to_string()
+    } else {
+        format!("{SYSTEM}\n{context_hint}")
+    };
+    let mut contents = vec![json!({"role":"user","parts":[{"text": task_text}]})];
     let mut use_think = true;
     let (mut model_ms, mut tool_ms) = (0.0f64, 0.0f64);
     let (mut tin, mut tout) = (0u64, 0u64);
     let mut calls = Vec::new();
     let t_all = Instant::now();
+    let mut first_action_dispatch_ms = None;
+    let mut first_action_injected_ms = None;
     let mut answer = String::new();
     let mut turns = 0usize;
 
     while turns < opts.max_turns {
         turns += 1;
         let mut body = json!({
-            "systemInstruction": {"parts":[{"text": SYSTEM}]},
+            "systemInstruction": {"parts":[{"text": sys_msg}]},
             "tools": [{"functionDeclarations": decls}],
             "contents": contents,
         });
@@ -645,9 +815,18 @@ fn run_gemini(srv: &mut crate::server::Server, target: &ResolvedTarget, opts: &R
             let name = fc["name"].as_str().unwrap_or("");
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
             let t = Instant::now();
+            if matches!(name, "act" | "browser_act" | "coordinate") {
+                first_action_dispatch_ms.get_or_insert(t_all.elapsed().as_secs_f64() * 1000.0);
+            }
+            let dispatch_at = t_all.elapsed().as_secs_f64() * 1000.0;
             let out = srv.call(name, &args);
             let tms = t.elapsed().as_secs_f64() * 1000.0;
             tool_ms += tms;
+            if matches!(name, "act" | "browser_act" | "coordinate") && first_action_injected_ms.is_none() {
+                if let Some(inj) = out["_meta"]["fastuse"]["first_injected_ms"].as_f64() {
+                    first_action_injected_ms = Some(dispatch_at + inj);
+                }
+            }
             let (txt, is_err) = text_of(&out);
             calls.push(name.to_string());
             if opts.verbose {
@@ -670,6 +849,11 @@ fn run_gemini(srv: &mut crate::server::Server, target: &ResolvedTarget, opts: &R
         total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
         model_ms,
         tool_ms,
+        first_action_dispatch_ms,
+        first_action_injected_ms,
+        model_setup_ms: 0.0,
+        concurrent_warmup_ms: 0.0,
+        deterministic_routed: false,
         input_tokens: tin,
         output_tokens: tout,
         calls,
@@ -677,11 +861,56 @@ fn run_gemini(srv: &mut crate::server::Server, target: &ResolvedTarget, opts: &R
 }
 
 pub fn execute(srv: &mut crate::server::Server, opts: &RunOpts) -> Result<RunOutcome, String> {
-    let target = resolve_target(opts)?;
-    match target.provider {
-        Provider::Gemini => run_gemini(srv, &target, opts),
-        Provider::Ollama | Provider::LlamaCpp | Provider::OpenAiCompat => run_openai_compat(srv, &target, opts),
+    if let Some(det) = try_deterministic_route(srv, opts) {
+        return det;
     }
+    let (mode, task_text) = effective_mode(opts);
+    let started = Instant::now();
+
+    // Concurrent planning warmup: probe browser bridge & gather local context while model backend resolves.
+    let mode_owned = mode.to_string();
+    let warm_handle = std::thread::spawn(move || {
+        let wt0 = Instant::now();
+        let browser_warm = if mode_owned != "desktop" {
+            crate::browser::warm_probe()
+        } else {
+            false
+        };
+        (browser_warm, wt0.elapsed().as_secs_f64() * 1000.0)
+    });
+
+    let target = resolve_target(opts)?;
+    let setup_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let win_hint = if mode != "browser" {
+        srv.window_context_hint()
+    } else {
+        String::new()
+    };
+    let (browser_warm, warm_ms) = warm_handle.join().unwrap_or((false, 0.0));
+    let mut ctx_parts = Vec::new();
+    if mode != "desktop" {
+        ctx_parts.push(format!(
+            "Browser bridge: {}",
+            if browser_warm { "connected" } else { "cold (auto-launch available)" }
+        ));
+    }
+    if !win_hint.is_empty() {
+        ctx_parts.push(win_hint);
+    }
+    let context_hint = ctx_parts.join(" | ");
+
+    let mut outcome = match target.provider {
+        Provider::Gemini => run_gemini(srv, &target, opts, mode, task_text, &context_hint),
+        Provider::Ollama | Provider::LlamaCpp | Provider::OpenAiCompat => {
+            run_openai_compat(srv, &target, opts, mode, task_text, &context_hint)
+        }
+    }?;
+    outcome.model_setup_ms = setup_ms;
+    outcome.concurrent_warmup_ms = warm_ms;
+    outcome.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    outcome.first_action_dispatch_ms = outcome.first_action_dispatch_ms.map(|ms| ms + setup_ms);
+    outcome.first_action_injected_ms = outcome.first_action_injected_ms.map(|ms| ms + setup_ms);
+    Ok(outcome)
 }
 
 /// MCP `delegate` tool entry point: runs multi-step UI goal on local/cheap model and returns a concise summary.
@@ -699,6 +928,8 @@ pub fn delegate(srv: &mut crate::server::Server, a: &Value) -> Result<String, St
         model: a.get("model").and_then(|v| v.as_str()).map(String::from),
         gguf: a.get("gguf").and_then(|v| v.as_str()).map(String::from),
         endpoint: a.get("endpoint").and_then(|v| v.as_str()).map(String::from),
+        mode: a.get("mode").and_then(|v| v.as_str()).map(String::from),
+        workflow: a.get("workflow").and_then(|v| v.as_str()).map(String::from),
         think: "low".into(),
         max_turns: a.get("max_turns").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 25) as usize,
         verbose: false,
@@ -736,16 +967,7 @@ pub fn list_models() -> String {
 
 /// CLI `fastuse run ...` entry point.
 pub fn run(srv: &mut crate::server::Server, args: &[String]) -> i32 {
-    let mut opts = RunOpts {
-        task: String::new(),
-        provider: None,
-        model: None,
-        gguf: None,
-        endpoint: None,
-        think: "low".into(),
-        max_turns: 12,
-        verbose: false,
-    };
+    let mut opts = RunOpts::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -753,6 +975,8 @@ pub fn run(srv: &mut crate::server::Server, args: &[String]) -> i32 {
             "--model" => { i += 1; opts.model = args.get(i).cloned(); }
             "--gguf" => { i += 1; opts.gguf = args.get(i).cloned(); }
             "--endpoint" => { i += 1; opts.endpoint = args.get(i).cloned(); }
+            "--mode" => { i += 1; opts.mode = args.get(i).cloned(); }
+            "--workflow" => { i += 1; opts.workflow = args.get(i).cloned(); }
             "--thinking" => { i += 1; if let Some(v) = args.get(i) { opts.think = v.clone(); } }
             "--max-turns" => { i += 1; opts.max_turns = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(opts.max_turns); }
             "--verbose" | "-v" => opts.verbose = true,
@@ -760,9 +984,9 @@ pub fn run(srv: &mut crate::server::Server, args: &[String]) -> i32 {
         }
         i += 1;
     }
-    if opts.task.is_empty() {
+    if opts.task.is_empty() && opts.workflow.is_none() {
         eprintln!(
-            "usage: fastuse run [--provider auto|ollama|gguf|llamacpp|openai|gemini] [--model M] [--gguf PATH] [--endpoint URL] [--max-turns N] [-v] \"task\""
+            "usage: fastuse run [--provider auto|ollama|gguf|llamacpp|openai|gemini] [--model M] [--gguf PATH] [--endpoint URL] [--mode auto|browser|desktop|workflow] [--workflow NAME] [--max-turns N] [-v] \"task\""
         );
         return 2;
     }
@@ -774,6 +998,11 @@ pub fn run(srv: &mut crate::server::Server, args: &[String]) -> i32 {
                 json!({
                     "provider": r.provider, "model": r.model, "turns": r.turns,
                     "total_ms": r.total_ms.round(), "model_ms": r.model_ms.round(), "tool_ms": r.tool_ms.round(),
+                    "model_setup_ms": r.model_setup_ms.round(),
+                    "concurrent_warmup_ms": r.concurrent_warmup_ms.round(),
+                    "deterministic_routed": r.deterministic_routed,
+                    "first_action_dispatch_ms": r.first_action_dispatch_ms.map(f64::round),
+                    "first_action_injected_ms": r.first_action_injected_ms.map(f64::round),
                     "input_tokens": r.input_tokens, "output_tokens": r.output_tokens, "calls": r.calls
                 })
             );
@@ -794,6 +1023,21 @@ mod tests {
     fn prefers_tool_capable_local_models() {
         let m = vec!["nomic-embed-text".into(), "qwen2.5:7b".into(), "phi3:mini".into()];
         assert_eq!(pick_best_local_model(&m).as_deref(), Some("qwen2.5:7b"));
+    }
+
+    #[test]
+    fn filters_tools_by_explicit_mode() {
+        let b: Vec<String> = filtered_tools("browser")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(b, vec!["browser_act", "browser_state"]);
+
+        let d: Vec<String> = filtered_tools("desktop")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(d, vec!["act", "get_window_state", "list_windows"]);
     }
 
     #[test]

@@ -54,6 +54,14 @@ pub struct TreeRead {
     pub truncated: bool,
     pub build_us: u128,
     pub walk_us: u128,
+    pub incremental: bool,
+    pub reused_nodes: usize,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TakeoverSnapshot {
+    pub input_tick: u32,
+    pub fg_window: Option<isize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +105,13 @@ pub trait Platform {
     /// "Go", "Button:Go" or an automation id -> element index in the latest tree.
     fn resolve_target(&self, target: &str) -> Result<usize, String>;
     fn element_center(&self, i: usize) -> Option<(i32, i32)>;
+    fn element_rect(&self, _i: usize) -> Option<[i32; 4]> {
+        None
+    }
+    /// Extract current field text/value from element `i` (used by cross-app coordination).
+    fn element_value(&self, _i: usize) -> Option<String> {
+        None
+    }
 
     /// Activate an element (UIA Invoke / AT-SPI DoAction). Returns how, e.g. "InvokePattern".
     fn click_element(&mut self, i: usize) -> Result<String, String>;
@@ -118,6 +133,25 @@ pub trait Platform {
     fn move_cursor(&self, x: i32, y: i32, click: bool);
     /// Keep the agent overlay (glow and banner) visible while an action or session is active.
     fn ping_overlay(&self, _active: bool) {}
+    /// Dismiss the foreground frame synchronously and return measured dismissal time in ms.
+    fn dismiss_overlay(&self) -> Option<f64> {
+        self.ping_overlay(false);
+        None
+    }
+    /// Show or clear a scoped target annotation box (`[l, t, r, b]` in screen coords).
+    fn annotate_target(&self, _rect: Option<[i32; 4]>, _label: Option<String>) {}
+    /// Capture a baseline for detecting user input takeover during foreground execution.
+    fn takeover_snapshot(&self, _expected_fg_window: Option<i64>) -> TakeoverSnapshot {
+        TakeoverSnapshot::default()
+    }
+    /// Refresh baseline after FastUse itself injected foreground input.
+    fn mark_self_input(&self, _snapshot: &mut TakeoverSnapshot) {}
+    /// Returns a cancellation reason if physical user input or focus change occurred.
+    fn check_takeover(&self, _snapshot: &TakeoverSnapshot, _check_escape: bool) -> Option<String> {
+        None
+    }
+    /// Clear cached incremental UIA state for `window_id` (e.g. after window title/layout change).
+    fn invalidate_cache(&mut self, _window_id: i64) {}
 
     /// Human-readable health report for `fastuse doctor` (permissions, accessibility switches...).
     fn doctor(&self) -> String {

@@ -5,7 +5,21 @@
 // completely self-contained: it may not use anything defined outside its own body.
 
 export function readPage(opts) {
+  if (opts.expectedOrigin && location.origin !== opts.expectedOrigin) throw new Error('tab navigated before observation');
   const t0 = performance.now();
+  if (!globalThis.__fastuseNavHooked) {
+    globalThis.__fastuseNavHooked = true;
+    globalThis.__fastuseNavSeq = 0;
+    const bumpNav = () => { globalThis.__fastuseNavSeq = (globalThis.__fastuseNavSeq || 0) + 1; };
+    window.addEventListener('popstate', bumpNav, true);
+    window.addEventListener('hashchange', bumpNav, true);
+    try {
+      const origPush = history.pushState.bind(history);
+      history.pushState = (...a) => { bumpNav(); return origPush(...a); };
+      const origReplace = history.replaceState.bind(history);
+      history.replaceState = (...a) => { bumpNav(); return origReplace(...a); };
+    } catch (e) { /* ignore */ }
+  }
   const max = Math.max(10, Math.min(opts.max || 80, 1000));
   const scanCap = Math.min(Math.max(max * 12, 800), 3000);
   const withText = !!opts.text;
@@ -303,12 +317,19 @@ export function readPage(opts) {
   }
 
   // the isolated world of this frame keeps the elements so later calls can act on [N] or by name
-  globalThis.__fastuse = { snap: opts.snap || '', refs, meta };
+  globalThis.__fastuse = {
+    snap: opts.snap || '',
+    url: location.href,
+    navSeq: globalThis.__fastuseNavSeq || 0,
+    refs,
+    meta,
+  };
 
   const de = document.documentElement;
   return {
     url: location.href,
     title: document.title,
+    visibility: document.visibilityState || 'unknown',
     viewport: { w: vw, h: vh, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageH: de.scrollHeight },
     count: interactive,
     rows: rows.length,

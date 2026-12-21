@@ -28,7 +28,7 @@ Traditional computer-use tools hijack your real mouse cursor, steal window focus
 * **Zero Screenshots — Instant Semantic DOM & UIA Map (`<15–40ms`):** Reads live web pages (prioritizing dialogs, inputs, `<main>`, and `<article>` posts/tweets/messages) and native OS windows directly into a compact semantic map. `screenshot` is excluded from default MCP tools so frontier models never waste 4–8 seconds and thousands of vision tokens analyzing images.
 * **Think Once, Execute Like Muscle Memory (`steps` + `items` + Macros):** Every step in `browser_act` and `act` auto-polls the live DOM/UIA (`60ms` interval, up to `3.5s`) for modals, drawers, or inputs to mount — so the agent chains an entire multi-screen flow in **one call** without pausing to think between steps. For repetitive workflows (cold outreach DMs, multi-query search, lead scraping), pass `items: [...]` + `{{var}}` templates (or replay a saved macro via `macro_name`) to execute 10–50 items in a single turn with **zero LLM turns in between**.
 * **Your Real Browser, Logged In:** Connects directly to **Brave, Chrome, or Edge** over a Chrome Native Messaging Host (`fastuse browser-open`), keeping your logins, cookies, and active tabs intact — with an embedded extension inside the single binary that hot-reloads automatically on `fastuse setup`.
-* **Visible Agent Overlay:** An independent glowing blue cursor and screen-edge aura track every automated action cleanly — while hidden from OS screenshots via `WDA_EXCLUDEFROMCAPTURE`.
+* **Scoped activity indicators:** Browser batches show a toolbar badge in FastUse tabs. Background desktop actions can show an independent cursor. The screen-edge banner appears during foreground desktop input.
 
 ---
 
@@ -194,9 +194,11 @@ Operates any Win32, WPF, WinUI, Cocoa, AppKit, or Electron desktop application:
 
 | Tool | Description |
 |---|---|
-| `act` | Execute an end-to-end desktop workflow or multi-item playbook in one turn (`click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `wait`). Auto-waits up to 2s for menus/dialogs to open. Supports `items: [...]` + `{{var}}`, `macro_save` / `macro_name`, `optional: true`, `observe: false`, `diff: true`, and `filter`. |
-| `get_window_state` | Reads an app's UI hierarchy cleanly (`max_elements`, `filter`, `diff`, `details`) in `< 20 ms` with zero vision tokens. |
+| `act` | Execute an end-to-end desktop workflow or multi-item playbook in one turn (`click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `wait`). Auto-waits up to 2s for menus/dialogs to open. Supports `items: [...]` + `{{var}}`, `macro_save` / `macro_name`, `optional: true`, `annotations: true`, `observe: false`, `diff: true`, and `filter`. |
+| `get_window_state` | Reads an app's UI hierarchy cleanly (`max_elements`, `filter`, `diff`, `details`) via event-driven incremental UIA (`< 20 ms` cold, sub-ms incremental) with zero vision tokens. |
 | `list_windows` | Lists all visible top-level windows with title, PID, process name, and bounds in `< 1 ms`. |
+| `coordinate` | Runs explicit `browser` and `desktop` stages in sequence with shared `{{state}}` extraction and strict transition checks. |
+| `workflow` | Records verified workflows with stable fallback selectors (`record_start`/`record_stop`), lists saved flows, and replays with exactly-once non-replay on ambiguous results. |
 
 *(Note: Visual `screenshot` is hidden from default MCP tools so agents stay 100% on the fast semantic path; set `FASTUSE_SCREENSHOT=1` only if you need raw pixel capture for 3D canvas/games.)*
 
@@ -223,9 +225,17 @@ fastuse models
 # Auto-detect local Ollama, llama-server, or API key
 fastuse run "Open Notepad and type a release checklist"
 
-# Target a specific Ollama model or local .gguf file directly
+# Target a specific Ollama model, local .gguf file, explicit mode, or saved workflow
 fastuse run --provider ollama --model qwen2.5:7b "Open github.com in Brave and check issues"
 fastuse run --gguf ./models/qwen2.5-7b-instruct-q4_k_m.gguf "Open Calculator and compute 42 * 19"
+fastuse run --workflow my_saved_flow
+
+# Push-to-talk voice mode (explicit STT provider + transcript correction & confirmation)
+fastuse voice --stt-provider openai
+
+# Privacy-safe p50/p95 report & combined browser + desktop HTML dashboard
+fastuse report
+fastuse dashboard --open
 ```
 
 ---

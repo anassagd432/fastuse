@@ -80,6 +80,8 @@ impl Platform for MacPlatform {
             truncated: walk.truncated,
             build_us,
             walk_us: t1.elapsed().as_micros(),
+            incremental: false,
+            reused_nodes: 0,
         })
     }
 
@@ -93,6 +95,14 @@ impl Platform for MacPlatform {
 
     fn element_center(&self, i: usize) -> Option<(i32, i32)> {
         center_in(&self.meta, i)
+    }
+
+    fn element_rect(&self, i: usize) -> Option<[i32; 4]> {
+        self.meta.get(i).map(|m| m.rect)
+    }
+
+    fn element_value(&self, i: usize) -> Option<String> {
+        self.elements.get(i).and_then(ax::value_of)
     }
 
     fn click_element(&mut self, i: usize) -> Result<String, String> {

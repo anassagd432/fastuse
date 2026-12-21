@@ -23,7 +23,6 @@ pub const TIP: f32 = 20.0;
 pub const RIPPLE_FRAMES: usize = 7;
 const K: f32 = 1.12; // arrow scale (logical): about the size of the macOS pointer
 const CURSOR_IDLE: Duration = Duration::from_secs(8);
-const DEFAULT_FRAME_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_COLOR: (f32, f32, f32) = (47.0, 107.0, 255.0);
 
 pub fn parse_hex(s: &str) -> Option<(f32, f32, f32)> {
@@ -273,6 +272,40 @@ pub fn composite_text(pill: &mut [u32], coverage: &[u8]) {
     }
 }
 
+/// Scoped target annotation box: crisp brand border and faint interior tint around a target rect.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub fn render_target_box(w: i32, h: i32, s: f32) -> Vec<u32> {
+    let col = color();
+    let border = mix(col, (255.0, 255.0, 255.0), 0.25);
+    let sw = (2.5 * s).max(2.0);
+    let r = (6.0 * s).min(w as f32 / 2.0).min(h as f32 / 2.0);
+    let (wf, hf) = (w as f32, h as f32);
+    let mut out = vec![0u32; (w.max(1) * h.max(1)) as usize];
+    for y in 0..h.max(1) {
+        for x in 0..w.max(1) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = px.clamp(r, (wf - r).max(r));
+            let cy = py.clamp(r, (hf - r).max(r));
+            let d = if (px < r || px > wf - r) && (py < r || py > hf - r) {
+                ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r
+            } else {
+                let dx = px.min(wf - px);
+                let dy = py.min(hf - py);
+                -dx.min(dy)
+            };
+            let mut p = [0f32; 4];
+            if d <= 0.5 {
+                over(&mut p, col, 0.12);
+                let edge_cov = (0.5 - (d + sw).abs()).clamp(0.0, 1.0);
+                let stroke_cov = if -d <= sw { (0.5 - d).clamp(0.0, 1.0) } else { edge_cov };
+                over(&mut p, border, stroke_cov * 0.95);
+            }
+            out[(y * w + x) as usize] = pack(&p);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Motion
 // ---------------------------------------------------------------------------------------------
@@ -291,6 +324,10 @@ pub trait Surface {
     fn frame_visible(&mut self, on: bool);
     /// Opacity 0..1 of the glow and of the banner.
     fn frame_alpha(&mut self, glow: f32, banner: f32);
+    /// Show or clear a scoped target bounding highlight (screen pixels/points `[l, t, r, b]`).
+    fn annotate(&mut self, _rect: Option<[i32; 4]>, _label: Option<&str>) {}
+    /// Temporarily override the banner text (None restores the default banner text).
+    fn set_banner_text(&mut self, _text: Option<&str>) {}
     /// Let the OS deliver window messages (Windows needs this; elsewhere nothing to do).
     fn pump(&mut self) {}
 }
@@ -302,7 +339,15 @@ enum Msg {
         click: bool,
         ack: Option<mpsc::Sender<()>>,
     },
-    Active(bool),
+    Active {
+        on: bool,
+        ack: Option<mpsc::Sender<()>>,
+    },
+    Annotate {
+        rect: Option<[i32; 4]>,
+        label: Option<String>,
+    },
+    Banner(Option<String>),
 }
 
 static TX: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
@@ -342,19 +387,37 @@ pub fn go(x: i32, y: i32, click: bool) {
     }
 }
 
-/// Keep the screen-edge glow and banner alive while fastuse is actively executing any action.
+/// Keep the screen-edge glow and banner alive while FastUse is delivering foreground input.
 pub fn set_active(active: bool) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Active(active));
+        let _ = tx.send(Msg::Active { on: active, ack: None });
     }
 }
 
-fn frame_idle() -> Duration {
-    std::env::var("FASTUSE_FRAME_IDLE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_FRAME_IDLE)
+/// Dismiss the foreground frame synchronously and return the observed dismissal time in ms.
+pub fn dismiss_frame() -> Option<f64> {
+    let tx = TX.get()?;
+    let t0 = Instant::now();
+    let (atx, arx) = mpsc::channel();
+    if tx.send(Msg::Active { on: false, ack: Some(atx) }).is_err() {
+        return None;
+    }
+    let _ = arx.recv_timeout(Duration::from_millis(450));
+    Some(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Show or clear a scoped target annotation box on the desktop overlay.
+pub fn annotate(rect: Option<[i32; 4]>, label: Option<String>) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(Msg::Annotate { rect, label });
+    }
+}
+
+/// Temporarily set custom banner text (e.g., push-to-talk listening indicator) or restore default.
+pub fn set_banner_override(text: Option<String>) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(Msg::Banner(text));
+    }
 }
 
 /// True when the overlay thread was started (it is skipped when FASTUSE_CURSOR=0).
@@ -386,11 +449,31 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
     macro_rules! tick_frame {
         () => {
             if frame_on {
-                let (g, b) = frame_levels(frame_since.elapsed(), t0.elapsed().as_secs_f32());
+                let (g, b) = frame_levels(frame_since.elapsed().max(Duration::from_millis(250)), t0.elapsed().as_secs_f32());
                 sf.frame_alpha(g, b);
                 last_frame = Instant::now();
             }
         };
+    }
+
+    macro_rules! apply_active {
+        ($on:expr, $ack:expr) => {{
+            active = $on;
+            if $on && glow && !frame_on {
+                frame_since = Instant::now();
+                frame_on = true;
+                sf.frame_alpha(0.84, 1.0);
+                sf.frame_visible(true);
+            }
+            if !$on && frame_on {
+                sf.frame_visible(false);
+                frame_on = false;
+            }
+            tick_frame!();
+            if let Some(a) = $ack {
+                let _ = a.send(());
+            }
+        }};
     }
 
     loop {
@@ -399,20 +482,20 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
                 let mut current = Some(first);
                 while let Some(msg) = current.take() {
                     match msg {
-                        Msg::Active(on) => {
-                            active = on;
+                        Msg::Active { on, ack } => {
+                            apply_active!(on, ack);
                             last = Instant::now();
-                            if on && glow && !frame_on {
-                                frame_since = Instant::now();
-                                frame_on = true;
-                                sf.frame_alpha(0.0, 0.0);
-                                sf.frame_visible(true);
-                            }
-                            tick_frame!();
+                        }
+                        Msg::Annotate { rect, label } => {
+                            sf.annotate(rect, label.as_deref());
+                        }
+                        Msg::Banner(text) => {
+                            sf.set_banner_text(text.as_deref());
                         }
                         Msg::Glide { x, y, click, ack } => {
                             let (mut tx_, mut ty_, mut click_) = (x, y, click);
                             let mut acks: Vec<mpsc::Sender<()>> = ack.into_iter().collect();
+                            let mut aborted_motion = false;
                             while let Ok(next) = rx.try_recv() {
                                 match next {
                                     Msg::Glide { x: nx, y: ny, click: nc, ack: na } => {
@@ -421,19 +504,18 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
                                         click_ |= nc;
                                         acks.extend(na);
                                     }
-                                    Msg::Active(on) => {
-                                        current = Some(Msg::Active(on));
+                                    Msg::Active { on: false, ack } => {
+                                        apply_active!(false, ack);
+                                        aborted_motion = true;
+                                    }
+                                    Msg::Active { on: true, ack } => apply_active!(true, ack),
+                                    other => {
+                                        current = Some(other);
                                         break;
                                     }
                                 }
                             }
                             let (tx_, ty_) = (tx_ as f32, ty_ as f32);
-                            if glow && !frame_on {
-                                frame_since = Instant::now();
-                                frame_on = true;
-                                sf.frame_alpha(0.0, 0.0);
-                                sf.frame_visible(true);
-                            }
                             if !cursor_on {
                                 pos = (tx_ - 90.0 * sc, ty_ - 60.0 * sc); // glide in from up-left
                                 sf.cursor_frame(0, 255);
@@ -449,23 +531,48 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
                             let ms = (160.0 + dist / sc * 0.45).clamp(180.0, 420.0);
                             let steps = (ms / 14.0) as i32;
                             let (cx, cy) = ((pos.0 + tx_) / 2.0 - dy * 0.18, (pos.1 + ty_) / 2.0 + dx * 0.18);
-                            for i in 1..=steps {
-                                let t = i as f32 / steps as f32;
-                                let e = t * t * t * (t * (t * 6.0 - 15.0) + 10.0); // smootherstep: soft start and stop
-                                let u = 1.0 - e;
-                                sf.cursor_place(u * u * pos.0 + 2.0 * u * e * cx + e * e * tx_, u * u * pos.1 + 2.0 * u * e * cy + e * e * ty_);
-                                if last_frame.elapsed() >= Duration::from_millis(50) {
-                                    tick_frame!();
+                            if !aborted_motion {
+                                for i in 1..=steps {
+                                    while let Ok(urgent) = rx.try_recv() {
+                                        match urgent {
+                                            Msg::Active { on: false, ack } => {
+                                                apply_active!(false, ack);
+                                                aborted_motion = true;
+                                            }
+                                            Msg::Active { on: true, ack } => apply_active!(true, ack),
+                                            Msg::Annotate { rect, label } => sf.annotate(rect, label.as_deref()),
+                                            Msg::Banner(text) => sf.set_banner_text(text.as_deref()),
+                                            g @ Msg::Glide { .. } => {
+                                                if current.is_none() {
+                                                    current = Some(g);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if aborted_motion {
+                                        break;
+                                    }
+                                    let t = i as f32 / steps as f32;
+                                    let e = t * t * t * (t * (t * 6.0 - 15.0) + 10.0); // smootherstep: soft start and stop
+                                    let u = 1.0 - e;
+                                    sf.cursor_place(u * u * pos.0 + 2.0 * u * e * cx + e * e * tx_, u * u * pos.1 + 2.0 * u * e * cy + e * e * ty_);
+                                    if last_frame.elapsed() >= Duration::from_millis(50) {
+                                        tick_frame!();
+                                    }
+                                    std::thread::sleep(Duration::from_millis(14));
                                 }
-                                std::thread::sleep(Duration::from_millis(14));
                             }
                             sf.cursor_place(tx_, ty_);
                             pos = (tx_, ty_);
                             for a in acks {
                                 let _ = a.send(());
                             }
-                            if click_ {
+                            if click_ && !aborted_motion {
                                 for f in 1..=RIPPLE_FRAMES {
+                                    if let Ok(Msg::Active { on: false, ack }) = rx.try_recv() {
+                                        apply_active!(false, ack);
+                                        break;
+                                    }
                                     sf.cursor_frame(f, 255);
                                     tick_frame!();
                                     std::thread::sleep(Duration::from_millis(28));
@@ -496,18 +603,6 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
                         sf.cursor_visible(false);
                         cursor_on = false;
                     }
-                    if frame_on && last.elapsed() > frame_idle() {
-                        let (g, b) = frame_levels(frame_since.elapsed(), t0.elapsed().as_secs_f32());
-                        for a in (0..=10).rev() {
-                            let k = a as f32 / 10.0;
-                            sf.frame_alpha(g * k, b * k);
-                            std::thread::sleep(Duration::from_millis(30));
-                        }
-                        sf.frame_visible(false);
-                        frame_on = false;
-                    } else {
-                        tick_frame!();
-                    }
                 }
             }
             Err(_) => return,
@@ -519,6 +614,59 @@ fn run<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RecordingSurface {
+        frames: mpsc::Sender<bool>,
+        annotations: mpsc::Sender<Option<[i32; 4]>>,
+    }
+
+    impl Surface for RecordingSurface {
+        fn scale(&self) -> f32 { 1.0 }
+        fn cursor_frame(&mut self, _: usize, _: u8) {}
+        fn cursor_place(&mut self, _: f32, _: f32) {}
+        fn cursor_visible(&mut self, _: bool) {}
+        fn frame_visible(&mut self, on: bool) { self.frames.send(on).unwrap(); }
+        fn frame_alpha(&mut self, _: f32, _: f32) {}
+        fn annotate(&mut self, rect: Option<[i32; 4]>, _: Option<&str>) {
+            let _ = self.annotations.send(rect);
+        }
+    }
+
+    #[test]
+    fn cursor_motion_does_not_show_the_foreground_frame_and_dismisses_fast() {
+        if env_off("FASTUSE_GLOW") {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (frames, updates) = mpsc::channel();
+        let (ann_tx, ann_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || run(rx, RecordingSurface { frames, annotations: ann_tx }));
+        let (ack, arrived) = mpsc::channel();
+        tx.send(Msg::Glide { x: 100, y: 100, click: false, ack: Some(ack) }).unwrap();
+        arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(updates.try_recv().is_err());
+
+        tx.send(Msg::Active { on: true, ack: None }).unwrap();
+        assert!(updates.recv_timeout(Duration::from_secs(1)).unwrap());
+
+        // Start a long glide and immediately dismiss the frame; dismissal must happen well under 500ms.
+        tx.send(Msg::Glide { x: 900, y: 700, click: true, ack: None }).unwrap();
+        let t_dismiss = Instant::now();
+        let (d_tx, d_rx) = mpsc::channel();
+        tx.send(Msg::Active { on: false, ack: Some(d_tx) }).unwrap();
+        d_rx.recv_timeout(Duration::from_millis(250)).unwrap();
+        assert!(!updates.recv_timeout(Duration::from_millis(250)).unwrap());
+        assert!(t_dismiss.elapsed() < Duration::from_millis(300));
+
+        // Scoped annotation renders and clears cleanly.
+        tx.send(Msg::Annotate { rect: Some([10, 20, 110, 70]), label: Some("Go".into()) }).unwrap();
+        assert_eq!(ann_rx.recv_timeout(Duration::from_secs(1)).unwrap(), Some([10, 20, 110, 70]));
+        tx.send(Msg::Annotate { rect: None, label: None }).unwrap();
+        assert_eq!(ann_rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+
+        drop(tx);
+        worker.join().unwrap();
+    }
 
     fn alpha(p: u32) -> u32 {
         p >> 24
@@ -572,11 +720,5 @@ mod tests {
     #[test]
     fn rgba_bytes_order() {
         assert_eq!(to_rgba_bytes(&[0x80_10_20_30]), vec![0x10, 0x20, 0x30, 0x80]);
-    }
-
-    #[test]
-    fn frame_idle_default_and_env() {
-        assert_eq!(DEFAULT_FRAME_IDLE, Duration::from_secs(30));
-        assert_eq!(frame_idle(), Duration::from_secs(30));
     }
 }

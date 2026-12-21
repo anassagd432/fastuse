@@ -3,6 +3,7 @@
 //! hotkeys with modifiers, which posted messages cannot express reliably.
 
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::BSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -118,10 +119,49 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+static LAST_SELF_INPUT_TICK: AtomicU32 = AtomicU32::new(0);
+
+pub fn last_input_tick() -> u32 {
+    unsafe {
+        let mut lii = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if GetLastInputInfo(&mut lii).as_bool() {
+            lii.dwTime
+        } else {
+            0
+        }
+    }
+}
+
+pub fn mark_self_input() {
+    LAST_SELF_INPUT_TICK.store(last_input_tick(), Ordering::SeqCst);
+}
+
+pub fn last_self_input_tick() -> u32 {
+    LAST_SELF_INPUT_TICK.load(Ordering::SeqCst)
+}
+
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+pub fn clear_escape_latch() {
+    unsafe {
+        let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+    }
+}
+
+pub fn escape_pressed() -> bool {
+    unsafe {
+        let st = GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16;
+        (st & 0x8001) != 0
+    }
+}
+
 fn send(inputs: &[INPUT]) {
     unsafe {
         SendInput(inputs, size_of::<INPUT>() as i32);
     }
+    mark_self_input();
 }
 
 pub fn send_text_foreground(s: &str) -> usize {
@@ -247,6 +287,7 @@ pub fn click_xy(top: isize, left: i32, topy: i32, x: i32, y: i32, double: bool, 
             }
             send(&v);
             let _ = SetCursorPos(old.x, old.y);
+            mark_self_input();
             return Ok("SendInput (foreground)".into());
         }
         // descend to the deepest child under the point

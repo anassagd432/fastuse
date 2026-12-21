@@ -11,16 +11,20 @@
   button { width: 100%; margin-top: 8px; padding: 8px; border: 0; border-radius: 8px; background: #2F6BFF; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
   button.quiet { background: #eef1f8; color: #1b1f2a; }
   button.stop { background: #d93b3b; }
+  small[hidden] { display: none; }
   small { display: block; margin-top: 10px; color: #8a93a8; }
+  .prog { font-weight: 600; color: #2F6BFF; margin-top: 6px; }
   @media (prefers-color-scheme: dark) { body { background: #1b1f2a; color: #e7eaf3; } p { color: #a5aec4; } button.quiet { background: #2a3042; color: #e7eaf3; } }
 </style>
 </head>
 <body>
   <h1><span id="dot" class="dot"></span><span id="title">fastuse browser</span></h1>
   <p id="status">…</p>
+  <small id="progress" class="prog" hidden></small>
+  <small id="timing" hidden></small>
   <button id="pause"></button>
   <button id="share" class="quiet"></button>
-  <small>The agent works in its own “fastuse” tab group and never opens banking, payment or password sites.</small>
+  <small>FastUse can use its own tabs and tabs you share. Open a running tab to interrupt its current batch.</small>
   <script src="popup.js"></script>
 </body>
 </html>

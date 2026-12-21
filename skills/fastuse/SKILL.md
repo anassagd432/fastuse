@@ -145,7 +145,12 @@ Returns visible top-level windows in 0.9ms:
 
 ---
 
-## 3. Fallback Visual Screenshot (`screenshot`)
+## 3. Cross-App Coordination & Verified Workflows (`coordinate`, `workflow`)
+
+- **Cross-App Stages (`coordinate`):** Chain explicit `browser` and `desktop` stages in one call, passing extracted `{{state}}` values between surfaces (`extract` -> `verify`) and halting immediately on unclear transitions.
+- **Verified Workflows (`workflow`):** Record actions into stable fallback selector chains (`record_start` / `record_stop`) and replay via `workflow` (`action: "replay"`) or `macro_name`. Ambiguous post-dispatch outcomes halt safely without replaying completed side effects.
+
+## 4. Fallback Visual Screenshot (`screenshot`)
 
 **Use ONLY when semantic tree or DOM reading cannot see the element** (e.g. custom HTML5 canvas, OpenGL/DirectX game view, image rendering, or video player):
 ```json
@@ -159,7 +164,7 @@ Returns visible top-level windows in 0.9ms:
 
 ---
 
-## 4. Antigravity Calling Convention
+## 5. Antigravity Calling Convention
 
 In Antigravity, call via `call_mcp_tool`:
 ```json

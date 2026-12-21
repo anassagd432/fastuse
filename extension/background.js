@@ -7,7 +7,7 @@
 //   and nothing else, never sites on the blocklist, and nothing at all while it is paused in the popup.
 
 import { readPage } from './reader.js';
-import { runSteps } from './actions.js';
+import { runSteps, captureCanvasVisual, controlPageRecorder } from './actions.js';
 
 const HOST = 'com.fastuse.browser';
 const VERSION = chrome.runtime.getManifest().version;
@@ -16,9 +16,11 @@ let port = null;
 let backoff = 1000;
 let browserName = 'Chrome';
 let lastError = '';
+let bridgeState = 'disconnected';
+let reconnectAttempts = 0;
+let lastConnectedAt = null;
 
 // Sites the agent may not open or control, to keep it away from logins, payments and secrets.
-// Matches the host name and any subdomain. Editable later; this is the built-in minimum.
 const BLOCKED_HOSTS = [
   'accounts.google.com', 'login.live.com', 'login.microsoftonline.com', 'appleid.apple.com', 'id.apple.com',
   'paypal.com', 'pay.google.com', 'wallet.google.com', 'stripe.com', 'checkout.stripe.com', 'klarna.com',
@@ -29,8 +31,8 @@ const BLOCKED_WORDS = /(^|\.)(bank|banking|onlinebanking|ebank)[a-z0-9-]*\./i;
 
 function blockedReason(url) {
   let u;
-  try { u = new URL(url); } catch (e) { return ''; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+  try { u = new URL(url); } catch (e) { return 'invalid browser URL'; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'FastUse browser tabs require an HTTP or HTTPS URL';
   const h = u.hostname.toLowerCase();
   if (BLOCKED_HOSTS.some((b) => h === b || h.endsWith('.' + b)) || BLOCKED_WORDS.test(h)) {
     return h + ' is on the sensitive-site blocklist (logins, payments, banking, passwords): ask the user to do this part';
@@ -41,22 +43,34 @@ function blockedReason(url) {
 // ---- state: what is the agent allowed to use -------------------------------------------------
 
 async function settings() {
-  const { paused, shared, unshared } = await chrome.storage.local.get(['paused', 'shared', 'unshared']);
-  return {
-    paused: !!paused,
-    shared: Array.isArray(shared) ? shared : [],
-    unshared: Array.isArray(unshared) ? unshared : [],
-  };
+  const { paused, unshared } = await chrome.storage.local.get(['paused', 'unshared']);
+  return { paused: !!paused, unshared: Array.isArray(unshared) ? unshared : [] };
 }
 
 async function sessionGet() {
-  const s = await chrome.storage.session.get(['owned', 'last']);
-  return { owned: Array.isArray(s.owned) ? s.owned : [], last: s.last ?? null };
+  const s = await chrome.storage.session.get(['owned', 'last', 'sharedTabs', 'tabScopes']);
+  return { owned: Array.isArray(s.owned) ? s.owned : [], last: s.last ?? null,
+    shared: s.sharedTabs || {}, scopes: s.tabScopes || {} };
 }
 
-async function setOwned(owned, last) {
-  const cur = await sessionGet();
-  await chrome.storage.session.set({ owned, last: last === undefined ? cur.last : last });
+let ownershipWrites = Promise.resolve();
+const lastTabs = new Map();
+
+function updateOwnership(update) {
+  const write = ownershipWrites.then(async () => {
+    const ses = await sessionGet();
+    await chrome.storage.session.set(update(ses));
+  });
+  ownershipWrites = write.catch(() => {});
+  return write;
+}
+
+function scopeOf(p) {
+  const id = p.session_id ?? 'default';
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    throw new Error('session_id must contain 1 to 64 letters, digits, hyphens, or underscores');
+  }
+  return id;
 }
 
 function originOf(url) {
@@ -68,51 +82,110 @@ function originOf(url) {
   }
 }
 
-async function controllable(tab) {
-  const st = await settings();
+function allowed(tab, st, ses, scope) {
   if (st.paused || !tab) return false;
-  const url = tab.url || '';
-  if (blockedReason(url)) return false;
-  const ses = await sessionGet();
-  if (ses.owned.includes(tab.id)) return true;
-  const orig = originOf(url);
-  if (!orig) return false;
-  return !st.unshared.includes(orig);
+  const url = tab.pendingUrl || tab.url || '';
+  const origin = originOf(url);
+  if (!origin || blockedReason(url) || st.unshared.includes(origin)) return false;
+  if (ses.owned.includes(tab.id)) return !scope || (ses.scopes[tab.id] || 'default') === scope;
+  return (!scope || scope === 'default') && ses.shared[tab.id] === origin;
+}
+
+async function controllable(tab, scope) {
+  const [st, ses] = await Promise.all([settings(), sessionGet()]);
+  return allowed(tab, st, ses, scope);
+}
+
+const jobs = new Map();
+const scopeQueues = new Map();
+const completedRequests = new Map();
+const inFlightRequests = new Map();
+const recentBatchTimes = [];
+const recordingState = { active: false, scope: 'default', steps: [] };
+
+function recordCompletedRequest(requestId, result) {
+  if (!requestId) return;
+  completedRequests.set(requestId, result);
+  if (completedRequests.size > 100) {
+    const oldest = completedRequests.keys().next().value;
+    completedRequests.delete(oldest);
+  }
+}
+
+function serializeScope(scope, fn) {
+  const prev = scopeQueues.get(scope) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.finally(() => {
+    if (scopeQueues.get(scope) === cleanup) {
+      scopeQueues.delete(scope);
+    }
+  });
+  scopeQueues.set(scope, cleanup);
+  return next;
+}
+
+function batchStats() {
+  const values = [...recentBatchTimes].sort((a, b) => a - b);
+  const at = (fraction) => Math.round(values[Math.ceil(values.length * fraction) - 1]);
+  return values.length ? { count: values.length, median: at(0.5), p95: at(0.95) } : null;
+}
+
+function emitProgress(msgId, job, progress) {
+  if (job) job.progress = progress;
+  if (msgId !== null && msgId !== undefined && port) {
+    try {
+      port.postMessage({ id: msgId, progress });
+    } catch (e) { /* port closed */ }
+  }
 }
 
 async function paintBadge(tab) {
   if (!tab || tab.id === undefined) return;
-  const ses = await sessionGet();
-  const st = await settings();
-  const orig = originOf(tab.url || '');
-  const allowed = !st.paused && (ses.owned.includes(tab.id) || (orig && !blockedReason(tab.url || '') && !st.unshared.includes(orig)));
-  const text = !allowed ? '' : ses.owned.includes(tab.id) ? 'AI' : 'ON';
-  chrome.action.setBadgeText({ tabId: tab.id, text });
-  if (text) chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#2F6BFF' });
+  const [st, ses] = await Promise.all([settings(), sessionGet()]);
+  const text = !allowed(tab, st, ses) ? '' : [...jobs.values()].some((job) => job.tabId === tab.id) ? 'RUN' : 'AI';
+  await chrome.action.setBadgeText({ tabId: tab.id, text });
+  if (text) await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#2F6BFF' });
+}
+
+async function cancelJob(job) {
+  if (!job) return;
+  job.controller.abort();
+  if (job.tabId === null) return;
+  await chrome.scripting.executeScript({
+    target: { tabId: job.tabId },
+    func: (id) => {
+      if (globalThis.__fastuseJob?.id === id) globalThis.__fastuseJob.controller.abort();
+      else globalThis.__fastuseCancelled = id;
+    },
+    args: [job.id],
+  }).catch(() => {});
 }
 
 chrome.tabs.onUpdated.addListener((id, info, tab) => {
-  if (info.url || info.status === 'complete') paintBadge(tab);
-});
-
-chrome.tabs.onActivated.addListener(async (info) => {
-  const t = await chrome.tabs.get(info.tabId).catch(() => null);
-  if (t && (await controllable(t))) {
-    const ses = await sessionGet();
-    await setOwned(ses.owned, t.id);
+  if (info.url || info.status === 'complete') paintBadge(tab).catch(() => {});
+  if (recordingState.active && info.status === 'complete') {
+    controllable(tab, recordingState.scope).then((ok) => {
+      if (ok) {
+        chrome.scripting.executeScript({
+          target: { tabId: id }, func: controlPageRecorder, args: ['start'],
+        }).catch(() => {});
+      }
+    }).catch(() => {});
   }
 });
 
-chrome.tabs.onRemoved.addListener(async (id) => {
-  const ses = await sessionGet();
-  if (ses.owned.includes(id)) await setOwned(ses.owned.filter((x) => x !== id), ses.last === id ? null : ses.last);
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  for (const job of jobs.values()) if (job.tabId === tabId) cancelJob(job).catch(() => {});
 });
 
-// a link in an agent tab that opens a new tab (target=_blank) stays under the agent's control
-chrome.tabs.onCreated.addListener(async (tab) => {
-  if (tab.openerTabId === undefined) return;
-  const ses = await sessionGet();
-  if (ses.owned.includes(tab.openerTabId)) await setOwned([...ses.owned, tab.id]);
+chrome.tabs.onRemoved.addListener(async (id) => {
+  for (const [scope, tab] of lastTabs) if (tab === id) lastTabs.delete(scope);
+  await updateOwnership((ses) => {
+    delete ses.scopes[id];
+    delete ses.shared[id];
+    return { owned: ses.owned.filter((x) => x !== id), last: ses.last === id ? null : ses.last,
+      sharedTabs: ses.shared, tabScopes: ses.scopes };
+  });
 });
 
 // ---- tabs ------------------------------------------------------------------------------------
@@ -124,59 +197,67 @@ async function groupTab(tabId, windowId) {
   await chrome.tabGroups.update(gid, { title: 'fastuse', color: 'blue' }).catch(() => {});
 }
 
-async function newOwnedTab(url) {
+async function newOwnedTab(url, job) {
   const why = blockedReason(url);
   if (why) throw new Error(why);
   const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-  const tab = await chrome.tabs.create({ url, active: false, windowId: win ? win.id : undefined });
+  if (!win) throw new Error('open a normal browser window before starting a background tab');
+  const tab = await chrome.tabs.create({ url, active: false, windowId: win.id });
   await groupTab(tab.id, tab.windowId).catch(() => {});
-  const ses = await sessionGet();
-  await setOwned([...ses.owned, tab.id], tab.id);
+  await updateOwnership((ses) => ({
+    owned: [...ses.owned, tab.id], tabScopes: { ...ses.scopes, [tab.id]: job.scope },
+  }));
+  lastTabs.set(job.scope, tab.id);
   return tab;
 }
 
-function waitLoaded(tabId, limit = 15000) {
-  return new Promise((resolve) => {
-    const t0 = Date.now();
-    const tick = async () => {
-      const t = await chrome.tabs.get(tabId).catch(() => null);
-      if (!t || t.status === 'complete' || Date.now() - t0 > limit) return resolve(t);
-      setTimeout(tick, 60);
+function waitLoaded(tabId, signal, limit = 15000) {
+  return new Promise((resolve, reject) => {
+    const finish = (error, tab) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      chrome.tabs.onUpdated.removeListener(updated);
+      chrome.tabs.onRemoved.removeListener(removed);
+      if (error) reject(error);
+      else resolve(tab);
     };
-    tick();
+    const abort = () => finish(new Error('browser task cancelled'));
+    const updated = (id, info, tab) => {
+      if (id === tabId && info.status === 'complete') finish(null, tab);
+    };
+    const removed = (id) => {
+      if (id === tabId) finish(new Error('tab closed while waiting for navigation'));
+    };
+    const timer = setTimeout(() => finish(new Error('navigation timed out')), limit);
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.onRemoved.addListener(removed);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return abort();
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === 'complete' && !tab.pendingUrl) finish(null, tab);
+    }, (error) => finish(error));
   });
 }
 
-// after an action: if the page started to navigate, wait for it
-async function settle(tabId) {
-  await new Promise((r) => setTimeout(r, 90));
-  let t = await chrome.tabs.get(tabId).catch(() => null);
-  if (t && t.status === 'loading') t = await waitLoaded(tabId, 10000);
-  await new Promise((r) => setTimeout(r, 40));
-  return t;
-}
-
-async function listTabs() {
-  const tabs = await chrome.tabs.query({});
-  const ses = await sessionGet();
-  const mine = [];
-  for (const t of tabs) if (await controllable(t)) mine.push(t);
+async function listTabs(p = {}) {
+  const [tabs, ses, st] = await Promise.all([chrome.tabs.query({}), sessionGet(), settings()]);
+  const mine = tabs.filter((tab) => allowed(tab, st, ses, scopeOf(p)));
   return {
     tabs: mine.map((t) => ({ id: t.id, title: t.title || '', url: t.url || '', active: t.active, owned: ses.owned.includes(t.id) })),
     hidden: tabs.length - mine.length,
   };
 }
 
-async function pickTab(id) {
+async function pickTab(id, scope = 'default') {
   if (id !== undefined && id !== null) {
     const t = await chrome.tabs.get(id).catch(() => null);
     if (!t) throw new Error('no tab ' + id);
     const why = blockedReason(t.url || '');
     if (why) throw new Error(why);
-    if (!(await controllable(t))) throw new Error('tab ' + id + ' is not one the agent may use: open pages with browser_act (navigate), or ask the user to share that tab in the fastuse popup');
+    if (!(await controllable(t, scope))) throw new Error('tab ' + id + ' is not one the agent may use: open pages with browser_act (navigate), or ask the user to share that tab in the fastuse popup');
     return t;
   }
-  const t = await currentTab();
+  const t = await currentTab(scope);
   if (!t) {
     const st = await settings();
     throw new Error(st.paused ? 'the agent is paused in the fastuse popup' : 'no tab yet: use browser_act with a navigate step to open a page (it opens in the "fastuse" tab group)');
@@ -184,53 +265,54 @@ async function pickTab(id) {
   return t;
 }
 
-async function currentTab() {
+async function currentTab(scope) {
   const ses = await sessionGet();
-  if (ses.last !== null) {
-    const t = await chrome.tabs.get(ses.last).catch(() => null);
-    if (t && (await controllable(t))) return t;
+  const last = lastTabs.get(scope) ?? (scope === 'default' ? ses.last : null);
+  if (last !== null) {
+    const t = await chrome.tabs.get(last).catch(() => null);
+    if (t && (await controllable(t, scope))) return t;
   }
-  const act = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  for (const t of act) if (await controllable(t)) return t;
-  const all = await chrome.tabs.query({});
-  for (const o of ses.owned) {
-    const t = all.find((x) => x.id === o);
-    if (t && (await controllable(t))) return t;
-  }
-  for (const t of all) if (await controllable(t)) return t;
+  const [all, st] = await Promise.all([chrome.tabs.query({}), settings()]);
+  for (const t of all) if (allowed(t, st, ses, scope)) return t;
   return null;
 }
 
 // ---- reading and acting ----------------------------------------------------------------------
 
 async function read(tab, p) {
+  tab = await pickTab(tab.id, scopeOf(p));
   let res;
   try {
-    res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPage, args: [{ max: p.max, text: p.text, query: p.query || '', snap: p.snap_next || p.snap || '' }] });
+    res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPage, args: [{ max: p.max, text: p.text, query: p.query || '', expectedOrigin: originOf(tab.pendingUrl || tab.url), snap: p.snap_next || p.snap || '' }] });
   } catch (e) {
     throw new Error('cannot read tab ' + tab.id + ': ' + (e && e.message ? e.message : e));
   }
   const r = res && res[0] && res[0].result;
   if (!r) throw new Error('the page returned nothing (it may still be loading)');
-  await setOwned((await sessionGet()).owned, tab.id);
+  lastTabs.set(scopeOf(p), tab.id);
   const t = await chrome.tabs.get(tab.id).catch(() => tab);
-  return { tab: { id: t.id, title: t.title || '', url: t.url || '' }, page: r };
+  return { tab: { id: t.id, title: t.title || '', url: t.url || '', active: !!t.active }, page: r };
 }
 
 async function pageState(p) {
-  const st = await read(await pickTab(p.tab), p);
-  st.tabs = await listTabs();
+  const st = await read(await pickTab(p.tab, scopeOf(p)), p);
+  st.tabs = await listTabs(p);
   return st;
 }
 
 const TAB_TOOLS = new Set(['navigate', 'new_tab', 'close_tab', 'back', 'forward', 'reload', 'switch_tab']);
 
-async function tabStep(s, tab) {
+async function tabStep(s, tab, job) {
   const t = s.tool;
+  if (s.focus || s.active) {
+    throw new Error('browser tasks cannot activate or focus tabs');
+  }
   if (t === 'new_tab') {
     if (!s.url) throw new Error('new_tab needs url');
-    const n = await newOwnedTab(normalizeUrl(s.url));
-    const done = await waitLoaded(n.id);
+    const n = await newOwnedTab(normalizeUrl(s.url), job);
+    job.tabId = n.id;
+    await paintBadge(n).catch(() => {});
+    const done = await waitLoaded(n.id, job.controller.signal);
     return { tab: done || n, msg: 'ok: new_tab ' + (done ? done.url : s.url) };
   }
   if (t === 'navigate') {
@@ -238,20 +320,23 @@ async function tabStep(s, tab) {
     const url = normalizeUrl(s.url);
     const why = blockedReason(url);
     if (why) throw new Error(why);
-    if (!tab) return tabStep({ ...s, tool: 'new_tab' }, null);
+    if (!tab) return tabStep({ ...s, tool: 'new_tab' }, null, job);
+    const ses = await sessionGet();
+    if (!ses.owned.includes(tab.id)) return tabStep({ ...s, tool: 'new_tab' }, null, job);
     await chrome.tabs.update(tab.id, { url });
-    const done = await waitLoaded(tab.id);
+    const done = await waitLoaded(tab.id, job.controller.signal);
     return { tab: done || tab, msg: 'ok: navigate ' + url };
   }
   if (!tab) throw new Error(t + ' needs a tab: start with navigate or new_tab');
+  if (['back', 'forward', 'reload'].includes(t) && !(await sessionGet()).owned.includes(tab.id)) {
+    throw new Error(t + ' requires a FastUse-owned tab');
+  }
   if (t === 'back') await chrome.tabs.goBack(tab.id);
   else if (t === 'forward') await chrome.tabs.goForward(tab.id);
   else if (t === 'reload') await chrome.tabs.reload(tab.id);
   else if (t === 'switch_tab') {
     const n = await chrome.tabs.get(Number(s.tab)).catch(() => null);
-    if (!n || !(await controllable(n))) throw new Error('tab ' + s.tab + ' is not one the agent may use');
-    await setOwned((await sessionGet()).owned, n.id);
-    if (s.focus) await chrome.tabs.update(n.id, { active: true });
+    if (!n || !(await controllable(n, job.scope))) throw new Error('tab ' + s.tab + ' is not one the agent may use');
     return { tab: n, msg: 'ok: switch_tab ' + n.id };
   } else if (t === 'close_tab') {
     const ses = await sessionGet();
@@ -259,7 +344,7 @@ async function tabStep(s, tab) {
     await chrome.tabs.remove(tab.id);
     return { tab: null, msg: 'ok: close_tab ' + tab.id };
   }
-  const done = await waitLoaded(tab.id);
+  const done = await waitLoaded(tab.id, job.controller.signal);
   return { tab: done || tab, msg: 'ok: ' + t };
 }
 
@@ -268,103 +353,313 @@ function normalizeUrl(u) {
   return /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : 'https://' + u;
 }
 
-async function actRun(p) {
+async function actRun(p, msgId = null) {
+  const scope = scopeOf(p);
+  if (p.focus) throw new Error('browser tasks cannot activate or focus tabs');
+  if ((await settings()).paused) throw new Error('the agent is paused in the FastUse popup');
+
+  const requestId = typeof p.request_id === 'string' && p.request_id ? p.request_id : null;
+  if (requestId) {
+    if (completedRequests.has(requestId)) {
+      return { ...completedRequests.get(requestId), deduplicated: true };
+    }
+    if (inFlightRequests.has(requestId)) {
+      throw new Error('ambiguous: request_id ' + requestId + ' is already in flight; refusing duplicate execution');
+    }
+  }
+
+  return serializeScope(scope, async () => {
+    if ((await settings()).paused) throw new Error('the agent is paused in the FastUse popup');
+    if (requestId && completedRequests.has(requestId)) {
+      return { ...completedRequests.get(requestId), deduplicated: true };
+    }
+    const job = { id: crypto.randomUUID(), requestId, scope, tabId: null, controller: new AbortController(), progress: null };
+    jobs.set(scope, job);
+    if (requestId) inFlightRequests.set(requestId, job);
+    const started = performance.now();
+    try {
+      const result = await executeBatch(p, job, msgId);
+      if (!result.failed) {
+        recentBatchTimes.push(performance.now() - started);
+        if (recentBatchTimes.length > 50) recentBatchTimes.shift();
+      }
+      recordCompletedRequest(requestId, result);
+      return result;
+    } finally {
+      jobs.delete(scope);
+      if (requestId) inFlightRequests.delete(requestId);
+      if (job.tabId !== null) {
+        const tab = await chrome.tabs.get(job.tabId).catch(() => null);
+        await paintBadge(tab).catch(() => {});
+      }
+    }
+  });
+}
+
+async function executeBatch(p, job, msgId) {
+  const started = performance.now();
+  let firstDispatchMs;
+  let firstInjectedMs = null;
+  let visibility = 'unknown';
+  let ambiguous = false;
+  const extracted = {};
+  const stepReports = [];
+  const signal = job.controller.signal;
+  let markedTab = null;
+  async function mark(tab) {
+    job.tabId = tab?.id ?? null;
+    if (markedTab?.id === tab?.id) return;
+    if (markedTab) await paintBadge(markedTab).catch(() => {});
+    markedTab = tab;
+    if (tab) await paintBadge(tab).catch(() => {});
+  }
   const steps = Array.isArray(p.steps) ? p.steps : [];
   if (!steps.length) throw new Error('steps is empty');
-  let tab = p.tab !== undefined && p.tab !== null ? await pickTab(p.tab) : await currentTab();
+  let tab = p.tab !== undefined && p.tab !== null ? await pickTab(p.tab, job.scope) : await currentTab(job.scope);
   const log = [];
   let failed = false;
-  let needRead = false;
+  await mark(tab);
   let i = 0;
   while (i < steps.length && !failed) {
+    if (signal.aborted) throw new Error('browser task cancelled');
     const s = steps[i];
     if (TAB_TOOLS.has(s.tool)) {
+      emitProgress(msgId, job, { step: i + 1, total: steps.length, tool: s.tool, phase: 'acting', detail: s.url || String(s.tab || '') });
       try {
-        const r = await tabStep(s, tab);
+        if (tab) tab = await pickTab(tab.id, scopeOf(p));
+        firstDispatchMs ??= performance.now() - started;
+        if (firstInjectedMs === null) firstInjectedMs = firstDispatchMs;
+        const r = await tabStep(s, tab, job);
         tab = r.tab;
-        if (tab) await setOwned((await sessionGet()).owned, tab.id);
-        needRead = true;
+        await mark(tab);
+        if (tab) {
+          lastTabs.set(job.scope, tab.id);
+          visibility = tab.active ? 'visible' : 'hidden';
+        }
         log.push(i + 1 + '. ' + r.msg);
+        stepReports.push({ index: i, tool: s.tool, dispatched: true, ambiguous: false, ok: true });
       } catch (e) {
         log.push(i + 1 + '. FAILED ' + s.tool + ': ' + (e && e.message ? e.message : e));
+        stepReports.push({ index: i, tool: s.tool, dispatched: false, ambiguous: false, ok: false, error: e?.message || String(e) });
         failed = true;
       }
       i++;
       continue;
     }
     let j = i;
-    while (j < steps.length && !TAB_TOOLS.has(steps[j].tool)) j++;
+    while (j < steps.length && !TAB_TOOLS.has(steps[j].tool)) {
+      if (steps[j].focus || steps[j].active) {
+        throw new Error('browser tasks cannot activate or focus tabs');
+      }
+      j++;
+    }
     if (!tab) {
       log.push(i + 1 + '. FAILED ' + s.tool + ': there is no page yet: start with a navigate step');
       failed = true;
       break;
     }
     const why = blockedReason(tab.url || '');
-    if (why || !(await controllable(tab))) {
+    if (why || !(await controllable(tab, job.scope))) {
       log.push(i + 1 + '. FAILED ' + s.tool + ': ' + (why || 'the agent may not use this tab'));
       failed = true;
       break;
     }
-    // If a navigation/tab step just ran, populate globalThis.__fastuse before running DOM steps
-    if (needRead) {
-      try {
-        await read(tab, { max: p.max, text: p.text, snap: p.snap });
-        needRead = false;
-      } catch (e) { /* runSteps will report if still unreadable */ }
-    }
-    let cur = i;
-    let retried = false;
-    while (cur < j && !failed) {
-      let out;
-      try {
-        const res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: runSteps, args: [steps.slice(cur, j)] });
-        out = res && res[0] && res[0].result;
-      } catch (e) {
-        out = { log: ['FAILED ' + steps[cur].tool + ': ' + (e && e.message ? e.message : e)], failed: true, done: 0 };
-      }
-      if (!out) out = { log: ['FAILED ' + steps[cur].tool + ': the page did not answer'], failed: true, done: 0 };
-      const done = Number(out.done || 0);
-      if (out.failed && out.retryAfterRead && !retried) {
-        // Log the steps that succeeded before the missing/mutated target, refresh the page tree, and retry once
-        out.log.slice(0, done).forEach((l, k) => log.push(cur + k + 1 + '. ' + l));
-        cur += done;
-        retried = true;
-        tab = (await settle(tab.id)) || tab;
-        try {
-          await read(tab, { max: Math.max(p.max || 0, 250), text: p.text, snap: p.snap });
-          continue;
-        } catch (e) {
-          log.push(cur + 1 + '. ' + (out.log[done] || 'FAILED'));
-          failed = true;
-          break;
+    emitProgress(msgId, job, { step: i + 1, total: steps.length, tool: s.tool, phase: 'acting', detail: s.target || s.selector || '' });
+    let out;
+    const beforeUrl = tab.pendingUrl || tab.url || '';
+    try {
+      tab = await pickTab(tab.id, job.scope);
+      if (signal.aborted) throw new Error('browser task cancelled');
+      firstDispatchMs ??= performance.now() - started;
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, func: runSteps,
+        args: [steps.slice(i, j), job.id, originOf(tab.pendingUrl || tab.url), p.annotations === true],
+      });
+      out = res?.[0]?.result;
+      if (!out) {
+        const live = await chrome.tabs.get(tab.id).catch(() => null);
+        const navigated = live && (live.status === 'loading' || !!live.pendingUrl || (live.url && live.url !== beforeUrl));
+        if (navigated) {
+          const settled = await waitLoaded(tab.id, signal);
+          tab = settled || live;
+          visibility = tab.active ? 'visible' : 'hidden';
+          if (j - i === 1 || steps[i + 1]?.tool === 'wait') {
+            log.push(`${i + 1}. ok: ${steps[i].tool} (navigated to ${tab.url || ''})`);
+            stepReports.push({ index: i, tool: steps[i].tool, dispatched: true, ambiguous: false, ok: true });
+            i = i + 1;
+            continue;
+          }
+          out = {
+            log: [`AMBIGUOUS ${steps[i].tool}: page navigated mid-batch; refusing replay`],
+            failed: true,
+            ambiguous: true,
+          };
+        } else {
+          throw new Error('the page did not answer');
         }
       }
-      out.log.forEach((l, k) => log.push(cur + k + 1 + '. ' + l));
-      failed = out.failed;
-      cur = j;
+    } catch (e) {
+      const msg = e?.message || String(e);
+      const live = await chrome.tabs.get(tab.id).catch(() => null);
+      const navigated = live && (live.status === 'loading' || !!live.pendingUrl || (live.url && live.url !== beforeUrl));
+      if (navigated && (msg.includes('frame was removed') || msg.includes('cannot read') || msg.includes('back/forward cache'))) {
+        const settled = await waitLoaded(tab.id, signal);
+        tab = settled || live;
+        visibility = tab.active ? 'visible' : 'hidden';
+        if (j - i === 1 || steps[i + 1]?.tool === 'wait') {
+          log.push(`${i + 1}. ok: ${steps[i].tool} (navigated to ${tab.url || ''})`);
+          stepReports.push({ index: i, tool: steps[i].tool, dispatched: true, ambiguous: false, ok: true });
+          i = i + 1;
+          continue;
+        }
+        out = { log: [`AMBIGUOUS ${steps[i].tool}: page navigated mid-batch; refusing replay`], failed: true, ambiguous: true };
+      } else {
+        out = { log: ['FAILED ' + steps[i].tool + ': ' + msg], failed: true, ambiguous: false };
+      }
+    }
+    if (out.timing?.first_injected_ms !== null && out.timing?.first_injected_ms !== undefined && firstInjectedMs === null) {
+      firstInjectedMs = (firstDispatchMs || 0) + out.timing.first_injected_ms;
+    }
+    if (out.visibility) visibility = out.visibility;
+    if (out.ambiguous) ambiguous = true;
+    if (out.extracted) Object.assign(extracted, out.extracted);
+    if (Array.isArray(out.stepReports)) {
+      for (const rep of out.stepReports) {
+        stepReports.push({ ...rep, index: i + (rep.index || 0) });
+      }
+    }
+    out.log.forEach((line, k) => log.push(i + k + 1 + '. ' + line));
+    failed = out.failed;
+    if (out.cancelled && out.ambiguous) {
+      return {
+        log,
+        failed: true,
+        ambiguous: true,
+        cancelled: true,
+        extracted,
+        stepReports,
+        visibility,
+        timing: { first_dispatch_ms: firstDispatchMs ?? null, first_injected_ms: firstInjectedMs },
+      };
     }
     i = j;
-    if (!failed && tab) tab = (await settle(tab.id)) || tab;
+    if (!failed && tab && p.observe !== false) {
+      emitProgress(msgId, job, { step: j, total: steps.length, tool: steps[j - 1].tool, phase: 'observing', detail: '' });
+      tab = await waitLoaded(tab.id, signal);
+    }
   }
-  const result = { log, failed };
+  if (signal.aborted) throw new Error('browser task cancelled');
+  emitProgress(msgId, job, { step: steps.length, total: steps.length, tool: steps[steps.length - 1]?.tool || '', phase: failed ? 'failed' : 'done', detail: '' });
+  const result = {
+    log,
+    failed,
+    ambiguous,
+    extracted,
+    stepReports,
+    visibility,
+    timing: {
+      first_dispatch_ms: firstDispatchMs ?? null,
+      first_injected_ms: firstInjectedMs,
+      total_ms: Math.round((performance.now() - started) * 100) / 100,
+    },
+  };
   if (p.observe !== false && tab) {
     const live = await chrome.tabs.get(tab.id).catch(() => null);
     if (live) {
       try {
         const why = blockedReason(live.url || '');
         if (why) result.note = 'the page moved to a blocked site: ' + why;
-        else result.state = await read(live, { ...p, snap: p.snap_next });
+        else {
+          result.state = await read(live, { ...p, snap: p.snap_next });
+          if (result.state?.page?.visibility) result.visibility = result.state.page.visibility;
+        }
       } catch (e) {
         result.note = String(e && e.message ? e.message : e);
       }
     }
   }
-  result.tabs = await listTabs();
+  if (p.observe !== false) result.tabs = await listTabs(p);
   return result;
+}
+
+async function actCancel(p = {}) {
+  let count = 0;
+  const targetReq = p.request_id || null;
+  const targetScope = p.session_id || null;
+  for (const job of jobs.values()) {
+    if ((targetReq && job.requestId === targetReq) || (targetScope && job.scope === targetScope) || (!targetReq && !targetScope)) {
+      await cancelJob(job);
+      count++;
+    }
+  }
+  return { cancelled: count };
+}
+
+async function captureScopedVisual(p = {}) {
+  const scope = scopeOf(p);
+  const tab = await pickTab(p.tab, scope);
+  const res = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: captureCanvasVisual,
+    args: [p.selector || null, p.quality ? Number(p.quality) / 100 : 0.65],
+  });
+  const out = res?.[0]?.result;
+  if (out && out.dataUrl) {
+    return { dataUrl: out.dataUrl, w: out.w, h: out.h, tabId: tab.id, scoped: 'canvas' };
+  }
+  if (tab.active && p.allow_visible_capture === true) {
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'jpeg',
+      quality: Math.min(Math.max(Number(p.quality) || 60, 20), 95),
+    });
+    return { dataUrl, w: tab.width || 0, h: tab.height || 0, tabId: tab.id, scoped: 'active_owned_tab' };
+  }
+  throw new Error(out?.error || 'scoped visual capture unavailable for inactive non-canvas tab');
+}
+
+async function controlRecording(p = {}) {
+  const action = p.action || 'status';
+  const scope = scopeOf(p);
+  if (action === 'start') {
+    recordingState.active = true;
+    recordingState.scope = scope;
+    recordingState.steps = [];
+    const tabs = await listTabs({ session_id: scope });
+    for (const t of tabs.tabs) {
+      await chrome.scripting.executeScript({
+        target: { tabId: t.id }, func: controlPageRecorder, args: ['start'],
+      }).catch(() => {});
+    }
+    return { active: true, count: 0 };
+  }
+  if (action === 'stop' || action === 'collect') {
+    const tabs = await listTabs({ session_id: recordingState.scope });
+    for (const t of tabs.tabs) {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: t.id }, func: controlPageRecorder, args: [action === 'stop' ? 'stop' : 'collect'],
+      }).catch(() => null);
+      const got = res?.[0]?.result?.steps;
+      if (Array.isArray(got)) recordingState.steps.push(...got);
+    }
+    const out = [...recordingState.steps];
+    if (action === 'stop') {
+      recordingState.active = false;
+      recordingState.steps = [];
+    }
+    return { active: recordingState.active, steps: out };
+  }
+  return { active: recordingState.active, count: recordingState.steps.length };
 }
 
 const METHODS = {
   ping: async () => ({ pong: true }),
+  'bridge.status': async () => ({
+    state: bridgeState,
+    connected: !!port,
+    reconnectAttempts,
+    lastConnectedAt,
+    lastError,
+  }),
   'ext.reload': async () => {
     setTimeout(() => {
       try { chrome.runtime.reload(); } catch (e) { /* ignore */ }
@@ -373,7 +668,12 @@ const METHODS = {
   },
   'tabs.list': listTabs,
   'page.state': pageState,
+  'page.stateScoped': pageState,
+  'page.captureScoped': captureScopedVisual,
   'act.run': actRun,
+  'act.runScoped': actRun,
+  'act.cancel': actCancel,
+  'record.control': controlRecording,
 };
 
 async function onMessage(msg) {
@@ -381,7 +681,7 @@ async function onMessage(msg) {
   try {
     const fn = METHODS[msg.method];
     if (!fn) throw new Error('unknown method ' + msg.method);
-    const result = await fn(msg.params || {});
+    const result = await fn(msg.params || {}, msg.id);
     port && port.postMessage({ id: msg.id, result: { ...result, browser: { name: browserName, extension: VERSION } } });
   } catch (e) {
     port && port.postMessage({ id: msg.id, error: String(e && e.message ? e.message : e) });
@@ -394,16 +694,51 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   (async () => {
     const st = await settings();
     const ses = await sessionGet();
-    if (m.type === 'toggle-pause') await chrome.storage.local.set({ paused: !st.paused });
-    if (m.type === 'toggle-share' && m.origin) {
-      const next = st.unshared.includes(m.origin) ? st.unshared.filter((x) => x !== m.origin) : [...st.unshared, m.origin];
-      await chrome.storage.local.set({ unshared: next });
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const origin = originOf(tab?.url || '');
+    const shareable = Boolean(origin && !blockedReason(tab.url) && !st.unshared.includes(origin)
+      && !ses.owned.includes(tab.id));
+    if (m.type === 'toggle-pause') {
+      await chrome.storage.local.set({ paused: !st.paused });
+      if (!st.paused) await Promise.all([...jobs.values()].map(cancelJob));
+    }
+    if (m.type === 'toggle-share' && shareable) {
+      if (ses.shared[tab.id] === origin) {
+        delete ses.shared[tab.id];
+        await Promise.all([...jobs.values()].filter((job) => job.tabId === tab.id).map(cancelJob));
+      } else {
+        ses.shared[tab.id] = origin;
+      }
+      await updateOwnership((latest) => {
+        if (ses.shared[tab.id]) latest.shared[tab.id] = origin;
+        else delete latest.shared[tab.id];
+        return { sharedTabs: latest.shared };
+      });
     }
     const now = await settings();
-    const tabs = await chrome.tabs.query({});
-    for (const t of tabs) paintBadge(t);
-    reply({ paused: now.paused, shared: now.shared, unshared: now.unshared, owned: ses.owned.length, connected: !!port, error: lastError, browser: browserName, version: VERSION });
-  })();
+    if (m.type === 'toggle-pause') {
+      const tabs = await chrome.tabs.query({});
+      await Promise.allSettled(tabs.map(paintBadge));
+    } else {
+      await paintBadge(tab);
+    }
+    const activeJob = [...jobs.values()].find((j) => j.progress) || null;
+    reply({
+      paused: now.paused,
+      shareable,
+      shared: shareable && ses.shared[tab.id] === origin,
+      owned: ses.owned.length,
+      working: jobs.size,
+      progress: activeJob ? activeJob.progress : null,
+      timing: batchStats(),
+      connected: !!port,
+      bridgeState,
+      reconnectAttempts,
+      error: lastError,
+      browser: browserName,
+      version: VERSION,
+    });
+  })().catch((error) => reply({ error: String(error), connected: !!port, bridgeState }));
   return true;
 });
 
@@ -424,26 +759,37 @@ let pingTimer = null;
 
 function connect() {
   if (port) return;
+  bridgeState = reconnectAttempts > 0 ? 'reconnecting' : 'connecting';
   try {
     port = chrome.runtime.connectNative(HOST);
   } catch (e) {
     lastError = String(e);
+    bridgeState = 'disconnected';
+    reconnectAttempts++;
     schedule();
     return;
   }
   port.onMessage.addListener(onMessage);
   port.onDisconnect.addListener(() => {
+    for (const job of jobs.values()) cancelJob(job).catch(() => {});
     lastError = (chrome.runtime.lastError && chrome.runtime.lastError.message) || 'disconnected';
     port = null;
+    bridgeState = 'reconnecting';
+    reconnectAttempts++;
     clearInterval(pingTimer);
     schedule();
   });
   detectBrowser().then((name) => {
     browserName = name;
-    port && port.postMessage({ event: 'hello', browser: name, extension: VERSION, id: chrome.runtime.id });
+    if (port) {
+      port.postMessage({ event: 'hello', browser: name, extension: VERSION, id: chrome.runtime.id });
+      backoff = 1000;
+      reconnectAttempts = 0;
+      lastConnectedAt = Date.now();
+      bridgeState = 'connected';
+      lastError = '';
+    }
   });
-  backoff = 1000;
-  lastError = '';
   // traffic on the port also counts as activity, so the worker is not put to sleep while connected
   clearInterval(pingTimer);
   pingTimer = setInterval(() => port && port.postMessage({ event: 'ping' }), 20000);

@@ -32,6 +32,19 @@ pub fn set_active(active: bool) {
     overlay::set_active(active);
 }
 
+pub fn dismiss_frame() -> Option<f64> {
+    overlay::dismiss_frame()
+}
+
+pub fn annotate(rect: Option<[i32; 4]>, label: Option<String>) {
+    overlay::annotate(rect, label);
+}
+
+#[allow(dead_code)]
+pub fn set_banner_override(text: Option<String>) {
+    overlay::set_banner_override(text);
+}
+
 pub fn enabled() -> bool {
     overlay::enabled()
 }
@@ -227,6 +240,8 @@ pub struct WinSurface {
     monitors: Vec<[i32; 4]>,
     glow: Vec<Layer>,
     banner: Option<Layer>,
+    annotation: Option<Layer>,
+    banner_override: Option<String>,
 }
 
 impl WinSurface {
@@ -245,27 +260,26 @@ impl WinSurface {
                 Sprite::new(screen, size, size, &overlay::render_cursor(size, s, Some((4.0 + 15.0 * f, 0.75 * (1.0 - f)))))
             })
             .collect();
-        Some(WinSurface { s, size, tip: (TIP * s) as i32, screen, cursor, normal, ripple, monitors: Vec::new(), glow: Vec::new(), banner: None })
+        Some(WinSurface {
+            s,
+            size,
+            tip: (TIP * s) as i32,
+            screen,
+            cursor,
+            normal,
+            ripple,
+            monitors: Vec::new(),
+            glow: Vec::new(),
+            banner: None,
+            annotation: None,
+            banner_override: None,
+        })
     }
 
-    /// (Re)build the per-monitor glow and the banner when the monitor layout changed.
-    unsafe fn build_frame(&mut self) {
-        let mons = monitors();
-        let rects: Vec<[i32; 4]> = mons.iter().map(|m| m.rect).collect();
-        if rects == self.monitors && !self.glow.is_empty() {
-            return;
-        }
-        self.glow.clear();
+    unsafe fn rebuild_banner(&mut self, mons: &[Mon]) {
         self.banner = None;
-        for m in &mons {
-            let (x, y, w, h) = (m.rect[0], m.rect[1], m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]);
-            if let Some(hwnd) = overlay_window(x, y, w, h) {
-                hide_from_capture(hwnd);
-                let sprite = Sprite::new(self.screen, w, h, &overlay::render_glow(w, h, self.s));
-                self.glow.push(Layer { hwnd, sprite, rect: [x, y, w, h] });
-            }
-        }
-        if let (Some(text), Some(m)) = (overlay::banner_text(), mons.iter().find(|m| m.primary).or(mons.first())) {
+        let text = self.banner_override.clone().or_else(overlay::banner_text);
+        if let (Some(text), Some(m)) = (text, mons.iter().find(|m| m.primary).or(mons.first())) {
             let (bw, bh) = overlay::banner_size(&text, self.s);
             let x = (m.work[0] + m.work[2] - bw) / 2;
             let y = m.work[1] + (10.0 * self.s) as i32;
@@ -276,6 +290,25 @@ impl WinSurface {
                 self.banner = Some(Layer { hwnd, sprite: Sprite::new(self.screen, bw, bh, &px), rect: [x, y, bw, bh] });
             }
         }
+    }
+
+    /// (Re)build the per-monitor glow and the banner when the monitor layout changed.
+    unsafe fn build_frame(&mut self) {
+        let mons = monitors();
+        let rects: Vec<[i32; 4]> = mons.iter().map(|m| m.rect).collect();
+        if rects == self.monitors && !self.glow.is_empty() {
+            return;
+        }
+        self.glow.clear();
+        for m in &mons {
+            let (x, y, w, h) = (m.rect[0], m.rect[1], m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]);
+            if let Some(hwnd) = overlay_window(x, y, w, h) {
+                hide_from_capture(hwnd);
+                let sprite = Sprite::new(self.screen, w, h, &overlay::render_glow(w, h, self.s));
+                self.glow.push(Layer { hwnd, sprite, rect: [x, y, w, h] });
+            }
+        }
+        self.rebuild_banner(&mons);
         self.monitors = rects;
     }
 }
@@ -327,6 +360,41 @@ impl Surface for WinSurface {
             }
             if let Some(b) = &self.banner {
                 b.push((banner.clamp(0.0, 1.0) * 255.0) as u8, false);
+            }
+        }
+    }
+
+    fn annotate(&mut self, rect: Option<[i32; 4]>, _label: Option<&str>) {
+        self.annotation = None;
+        let Some([l, t, r, b]) = rect else { return };
+        let pad = (4.0 * self.s).round() as i32;
+        let x = l - pad;
+        let y = t - pad;
+        let w = (r - l + pad * 2).clamp(12, 2400);
+        let h = (b - t + pad * 2).clamp(12, 1600);
+        unsafe {
+            if let Some(hwnd) = overlay_window(x, y, w, h) {
+                hide_from_capture(hwnd);
+                let px = overlay::render_target_box(w, h, self.s);
+                let layer = Layer { hwnd, sprite: Sprite::new(self.screen, w, h, &px), rect: [x, y, w, h] };
+                layer.push(240, true);
+                let _ = ShowWindow(layer.hwnd, SW_SHOWNOACTIVATE);
+                self.annotation = Some(layer);
+            }
+        }
+    }
+
+    fn set_banner_text(&mut self, text: Option<&str>) {
+        self.banner_override = text.map(String::from);
+        let mons = monitors();
+        unsafe {
+            self.rebuild_banner(&mons);
+            if let Some(b) = &self.banner {
+                let show = self.banner_override.is_some();
+                if show {
+                    b.push(255, true);
+                    let _ = ShowWindow(b.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
     }

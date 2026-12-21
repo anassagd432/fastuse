@@ -396,6 +396,13 @@ pub fn raise_app(pid: i32) -> bool {
     ok
 }
 
+/// Read the element's AXValue (or AXTitle/AXDescription) as text.
+pub fn value_of(el: &Owned) -> Option<String> {
+    copy_attr(el.0, "AXValue")
+        .and_then(|v| to_string(&v))
+        .or_else(|| copy_attr(el.0, "AXTitle").and_then(|v| to_string(&v)))
+}
+
 /// Set the element's AXValue to a string (text fields, text areas).
 pub fn set_value(el: &Owned, value: &str) -> Result<(), String> {
     focus(el);
