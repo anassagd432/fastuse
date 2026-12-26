@@ -9,7 +9,19 @@ use serde_json::{json, Value};
 use crate::control::{emit_progress, CancelToken, ProgressEvent, ProgressSink};
 use crate::metrics::{self, MetricRecord};
 use crate::playbook::expand_steps;
+use crate::policy::{ApprovalBroker, Decision, PolicyEngine};
+use crate::redact::Redactor;
 use crate::server::Server;
+use crate::terminal::{ExecRequest, ExecStatus, SandboxMode, TerminalKey, TerminalPool};
+
+#[derive(Default)]
+pub struct CoordinateCtx<'a> {
+    pub terminal: Option<&'a TerminalPool>,
+    pub policy: Option<&'a PolicyEngine>,
+    pub broker: Option<&'a dyn ApprovalBroker>,
+    pub redactor: Option<&'a Redactor>,
+    pub arrival_ms: Option<f64>,
+}
 
 pub fn execute(
     srv: &mut Server,
@@ -17,7 +29,26 @@ pub fn execute(
     cancel: Option<&CancelToken>,
     progress: Option<&ProgressSink>,
 ) -> Result<String, String> {
+    execute_with_ctx(srv, args, cancel, progress, &CoordinateCtx::default())
+}
+
+pub fn execute_with_ctx(
+    srv: &mut Server,
+    args: &Value,
+    cancel: Option<&CancelToken>,
+    progress: Option<&ProgressSink>,
+    ctx: &CoordinateCtx<'_>,
+) -> Result<String, String> {
     let t0 = Instant::now();
+    let arrival_ms = ctx.arrival_ms.unwrap_or(0.0);
+    let fallback_redactor;
+    let redactor = match ctx.redactor {
+        Some(r) => r,
+        None => {
+            fallback_redactor = Redactor::from_env();
+            &fallback_redactor
+        }
+    };
     let stages = args
         .get("stages")
         .and_then(|v| v.as_array())
@@ -40,14 +71,14 @@ pub fn execute(
     for (idx, stage) in stages.iter().enumerate() {
         if let Some(c) = cancel {
             if let Err(reason) = c.check() {
-                record_cross_app_metric("cancelled", total, t0.elapsed().as_secs_f64() * 1000.0);
-                return Err(format!("coordinate cancelled at stage {}: {reason}", idx + 1));
+                record_cross_app_metric("cancelled", total, arrival_ms, t0.elapsed().as_secs_f64() * 1000.0);
+                return Err(redactor.redact_str(&format!("coordinate cancelled at stage {}: {reason}", idx + 1)));
             }
         }
         let kind = stage
             .get("kind")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("stage {} missing `kind` (expected 'browser' or 'desktop')", idx + 1))?;
+            .ok_or_else(|| format!("stage {} missing `kind` (expected 'browser', 'desktop', or 'terminal')", idx + 1))?;
         let name = stage
             .get("name")
             .and_then(|v| v.as_str())
@@ -60,7 +91,7 @@ pub fn execute(
                 total,
                 tool: format!("stage:{kind}"),
                 phase: "transition".into(),
-                detail: name.to_string(),
+                detail: redactor.redact_str(name),
                 surface: "cross_app".into(),
             },
         );
@@ -75,44 +106,56 @@ pub fn execute(
         let stage_res = match kind {
             "browser" => run_browser_stage(srv, stage, &state_val, &mut state, cancel, progress),
             "desktop" => run_desktop_stage(srv, stage, &state_val, &mut state, cancel, progress),
-            other => Err(format!("unknown stage kind '{other}' (expected 'browser' or 'desktop')")),
+            "terminal" => run_terminal_stage(stage, &state_val, &mut state, cancel, ctx, redactor),
+            other => Err(format!("unknown stage kind '{other}' (expected 'browser', 'desktop', or 'terminal')")),
         };
 
         match stage_res {
             Ok(summary) => {
-                log.push(format!("[stage {}/{} {} ({kind})] ok: {summary}", idx + 1, total, name));
+                log.push(format!("[stage {}/{} {} ({kind})] ok: {}", idx + 1, total, name, redactor.redact_str(&summary)));
             }
             Err(e) => {
-                log.push(format!("[stage {}/{} {} ({kind})] FAILED: {e}", idx + 1, total, name));
-                let outcome = if e.contains("cancelled") {
+                let re = redactor.redact_str(&e);
+                log.push(format!("[stage {}/{} {} ({kind})] FAILED: {re}", idx + 1, total, name));
+                let outcome = if re.contains("cancelled") {
                     "cancelled"
-                } else if e.contains("AMBIGUOUS") || e.contains("ambiguous") {
+                } else if re.contains("AMBIGUOUS") || re.contains("ambiguous") {
                     "ambiguous"
                 } else {
                     "failed"
                 };
-                record_cross_app_metric(outcome, idx + 1, t0.elapsed().as_secs_f64() * 1000.0);
+                record_cross_app_metric(outcome, idx + 1, arrival_ms, t0.elapsed().as_secs_f64() * 1000.0);
+                let red_state = redact_state_json(&state, redactor);
                 return Err(format!(
-                    "coordinate stopped at stage {}/{} ({name}): {e}\ntrace:\n{}\nstate={}",
+                    "coordinate stopped at stage {}/{} ({name}): {re}\ntrace:\n{}\nstate={red_state}",
                     idx + 1,
                     total,
                     log.join("\n"),
-                    serde_json::to_string(&state).unwrap_or_default()
                 ));
             }
         }
     }
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    record_cross_app_metric("ok", total, ms);
+    record_cross_app_metric("ok", total, arrival_ms, ms);
+    let red_state = redact_state_json(&state, redactor);
     Ok(format!(
-        "coordinate: {total}/{total} stage(s) verified, {ms:.0} ms\n{}\nstate={}",
+        "coordinate: {total}/{total} stage(s) verified, {ms:.0} ms\n{}\nstate={red_state}",
         log.join("\n"),
-        serde_json::to_string(&state).unwrap_or_default()
     ))
 }
 
-fn record_cross_app_metric(outcome: &str, steps: usize, completion_ms: f64) {
+fn redact_state_json(state: &HashMap<String, String>, redactor: &Redactor) -> String {
+    let val = Value::Object(
+        state
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect(),
+    );
+    redactor.redact_json(&val).to_string()
+}
+
+fn record_cross_app_metric(outcome: &str, steps: usize, arrival_ms: f64, completion_ms: f64) {
     metrics::record(&MetricRecord {
         surface: "cross_app".into(),
         operation: "coordinate".into(),
@@ -121,9 +164,135 @@ fn record_cross_app_metric(outcome: &str, steps: usize, completion_ms: f64) {
         visibility: "na".into(),
         outcome: outcome.into(),
         steps,
+        arrival_ms,
         completion_ms,
         ..Default::default()
     });
+}
+
+fn run_terminal_stage(
+    stage: &Value,
+    state_val: &Value,
+    state: &mut HashMap<String, String>,
+    cancel: Option<&CancelToken>,
+    ctx: &CoordinateCtx<'_>,
+    redactor: &Redactor,
+) -> Result<String, String> {
+    let Some(pool) = ctx.terminal else {
+        return Err("terminal stage requires TerminalPool context".into());
+    };
+    let expanded_vec = expand_steps(&[stage.clone()], state_val, 0);
+    let expanded = expanded_vec.first().unwrap_or(stage);
+    let command = expanded
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("terminal stage requires non-empty `command`")?;
+
+    if let Some(policy) = ctx.policy {
+        let dec = policy.evaluate("terminal", expanded, false);
+        match dec {
+            Decision::Allow => {}
+            Decision::Deny(r) => return Err(format!("terminal policy denied: {r}")),
+            Decision::RequireApproval(risk) => {
+                let Some(broker) = ctx.broker else {
+                    return Err(format!("terminal stage requires approval ({}) but no broker attached", risk.as_str()));
+                };
+                let req = policy.build_approval_request(
+                    "coordinate",
+                    "terminal-stage",
+                    risk,
+                    "terminal",
+                    command,
+                    expanded,
+                    risk == crate::policy::RiskClass::Overwrite,
+                    false,
+                );
+                let outcome = broker.request_approval(&req);
+                PolicyEngine::enforce_outcome(&req, &outcome)?;
+            }
+        }
+    }
+
+    let workspace_root = expanded
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or("terminal stage requires `cwd` or readable current directory")?;
+    let sandbox_mode = match expanded.get("sandbox_mode").and_then(Value::as_str) {
+        Some(s) => SandboxMode::parse(s)?,
+        None => SandboxMode::Strict,
+    };
+    let allow_network = expanded
+        .get("allow_network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let res = pool.exec(&ExecRequest {
+        key: TerminalKey {
+            sandbox_mode,
+            workspace_root,
+            allow_network,
+        },
+        command: command.to_string(),
+        wait_ms: expanded.get("wait_ms").and_then(Value::as_u64),
+        timeout_ms: expanded.get("timeout_ms").and_then(Value::as_u64),
+        cancel: cancel.cloned(),
+        redactor: Some(std::sync::Arc::new(redactor.clone())),
+    })?;
+
+    if res.status == ExecStatus::Cancelled {
+        return Err("terminal stage cancelled".into());
+    }
+    if res.status == ExecStatus::TimedOut {
+        return Err("AMBIGUOUS: terminal stage timed out".into());
+    }
+    if res.status == ExecStatus::Running {
+        return Err(format!(
+            "AMBIGUOUS: terminal stage still running (operation_id={})",
+            res.operation_id
+        ));
+    }
+
+    if let Some(ext) = expanded.get("extract") {
+        if let Some(var) = ext.get("var").and_then(Value::as_str) {
+            state.insert(var.to_string(), res.stdout.trim().to_string());
+        }
+    }
+
+    if let Some(verify) = expanded.get("verify") {
+        if let Some(expected_rc) = verify.get("expect_exit_code").and_then(Value::as_i64) {
+            if res.exit_code != Some(expected_rc as i32) {
+                return Err(format!(
+                    "terminal verify failed: expected exit {expected_rc}, got {:?}",
+                    res.exit_code
+                ));
+            }
+        }
+        if let Some(t) = verify.get("expect_text").and_then(Value::as_str) {
+            if !res.stdout.contains(t) {
+                return Err(format!("terminal verify failed: stdout missing '{t}'"));
+            }
+        }
+        if let Some(t) = verify.get("expect_text_not").and_then(Value::as_str) {
+            if res.stdout.contains(t) {
+                return Err(format!("terminal verify failed: stdout contains forbidden '{t}'"));
+            }
+        }
+        verify_state_keys(verify, state)?;
+    } else if res.exit_code != Some(0) {
+        return Err(format!(
+            "terminal stage exited with {:?}: {}",
+            res.exit_code,
+            res.stderr.trim()
+        ));
+    }
+
+    Ok(format!(
+        "terminal exit={:?} ({}ms)",
+        res.exit_code, res.elapsed_ms
+    ))
 }
 
 fn run_browser_stage(

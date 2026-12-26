@@ -28,7 +28,10 @@ Traditional computer-use tools hijack your real mouse cursor, steal window focus
 * **Zero Screenshots — Instant Semantic DOM & UIA Map (`<15–40ms`):** Reads live web pages (prioritizing dialogs, inputs, `<main>`, and `<article>` posts/tweets/messages) and native OS windows directly into a compact semantic map. `screenshot` is excluded from default MCP tools so frontier models never waste 4–8 seconds and thousands of vision tokens analyzing images.
 * **Think Once, Execute Like Muscle Memory (`steps` + `items` + Macros):** Every step in `browser_act` and `act` auto-polls the live DOM/UIA (`60ms` interval, up to `3.5s`) for modals, drawers, or inputs to mount — so the agent chains an entire multi-screen flow in **one call** without pausing to think between steps. For repetitive workflows (cold outreach DMs, multi-query search, lead scraping), pass `items: [...]` + `{{var}}` templates (or replay a saved macro via `macro_name`) to execute 10–50 items in a single turn with **zero LLM turns in between**.
 * **Your Real Browser, Logged In:** Connects directly to **Brave, Chrome, or Edge** over a Chrome Native Messaging Host (`fastuse browser-open`), keeping your logins, cookies, and active tabs intact — with an embedded extension inside the single binary that hot-reloads automatically on `fastuse setup`.
-* **Scoped activity indicators:** Browser batches show a toolbar badge in FastUse tabs. Background desktop actions can show an independent cursor. The screen-edge banner appears during foreground desktop input.
+* **Scoped activity indicators:** Browser batches show a toolbar badge in FastUse tabs. Background desktop actions can show an independent cursor. On macOS and Windows, the screen-edge banner appears only during foreground desktop input (`--approve-tools` is CLI-only).
+* **Sandboxed Terminal & Autonomous Tasks (`terminal`, `task`):** Built-in `terminal` executes commands inside macOS Seatbelt strict isolation (deny-by-default SBPL, scrubbed env, paired per-command sentinels, process-group kill; Windows Job Object pending on Windows host). Built-in `task` provides a durable SQLite 9-state lifecycle, budgets, evidence-backed verification, crash-safe resume, and offline zero-script HTML trace replay (`fastuse trace`).
+* **Fail-Closed Guardrails & Human Approvals:** Default MCP calls deny mutating actions without explicit CLI `--approve-tools` or out-of-band human approval (`fastuse task respond` or non-focus-stealing `ConfirmCard`). Overwrites and credential access never auto-approve; MCP `task` omits `respond`/`approve_tools` and accepts loopback-only `endpoint` overrides.
+* **Live Duplex Voice Companion (`fastuse live`, `--features realtime`):** Optional pure-Rust WebSocket/TLS (`rustls` + `ring`, zero `tokio`) companion with Guide Mode (`halo`/`arrow`/`pin`/`path`/`pill` cues) and Takeover mode, `<150 ms` barge-in, adaptive AX/DOM delta streaming, and OpenAI/Gemini/local fallback.
 
 ---
 
@@ -197,8 +200,10 @@ Operates any Win32, WPF, WinUI, Cocoa, AppKit, or Electron desktop application:
 | `act` | Execute an end-to-end desktop workflow or multi-item playbook in one turn (`click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `wait`). Auto-waits up to 2s for menus/dialogs to open. Supports `items: [...]` + `{{var}}`, `macro_save` / `macro_name`, `optional: true`, `annotations: true`, `observe: false`, `diff: true`, and `filter`. |
 | `get_window_state` | Reads an app's UI hierarchy cleanly (`max_elements`, `filter`, `diff`, `details`) via event-driven incremental UIA (`< 20 ms` cold, sub-ms incremental) with zero vision tokens. |
 | `list_windows` | Lists all visible top-level windows with title, PID, process name, and bounds in `< 1 ms`. |
-| `coordinate` | Runs explicit `browser` and `desktop` stages in sequence with shared `{{state}}` extraction and strict transition checks. |
-| `workflow` | Records verified workflows with stable fallback selectors (`record_start`/`record_stop`), lists saved flows, and replays with exactly-once non-replay on ambiguous results. |
+| `coordinate` | Runs explicit `browser`, `desktop`, and `terminal` stages in sequence with shared `{{state}}` extraction and strict transition checks. |
+| `terminal` | Sandboxed shell execution (`exec`, `poll`, `cancel`, `write_stdin`, `list`, `close`) with macOS Seatbelt strict mode (Windows Job Object pending), redacted stdout/stderr, and policy gates. |
+| `task` | Durable autonomous task engine (`run`, `plan`, `status`, `list`, `events`, `pause`, `resume`, `replan`, `stop`, `trace`) with SQLite persistence, budgets, and evidence checks. Human approvals are strictly CLI/card-only (`fastuse task respond`). |
+| `workflow` | Records verified workflows with stable fallback selectors (`record_start`/`record_stop`), redacted secrets, lists saved flows, and replays with exactly-once non-replay on ambiguous results. |
 
 *(Note: Visual `screenshot` is hidden from default MCP tools so agents stay 100% on the fast semantic path; set `FASTUSE_SCREENSHOT=1` only if you need raw pixel capture for 3D canvas/games.)*
 
@@ -233,10 +238,21 @@ fastuse run --workflow my_saved_flow
 # Push-to-talk voice mode (explicit STT provider + transcript correction & confirmation)
 fastuse voice --stt-provider openai
 
-# Privacy-safe p50/p95 report & combined browser + desktop HTML dashboard
+# Privacy-safe p50/p95 report, combined HTML dashboard, and offline HTML task trace replay
 fastuse report
 fastuse dashboard --open
+fastuse trace <task_id> --open
+
+# Autonomous task management & out-of-band CLI approval (never exposed on MCP)
+fastuse task list
+fastuse task respond <approval_id> --decision approve
+fastuse --approve-tools --sandbox strict --policy policy.json
+
+# Optional live duplex voice + Guide Mode companion (build with --features realtime)
+fastuse live --provider auto
 ```
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for current M1 macOS measurements & pending verification notes, and [docs/WINDOWS_HANDOFF.md](docs/WINDOWS_HANDOFF.md) for Windows runtime handoff items.
 
 ---
 
@@ -268,7 +284,7 @@ fastuse dashboard --open
 * **Background-First & Focus Isolation:** Operations never steal focus unless `delivery_mode: "foreground"` is requested.
 * **Sensitive Site Blocklist:** Built-in refusal prevents automated reading or input on banking, payment, password manager, and credential domains (`paypal.com`, `stripe.com`, `accounts.google.com`, `1password.com`, `bitwarden.com`, etc.).
 * **Visual Accountability:** Always shows a translucent edge glow and cursor badge while an agent is interacting with your screen.
-* **Capture Privacy:** The overlay uses `WDA_EXCLUDEFROMCAPTURE` so screenshots captured for vision fallbacks stay clean.
+* **Capture Privacy:** The overlay is excluded from screen captures (`WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on macOS) so screenshots captured for vision fallbacks stay clean.
 
 ---
 

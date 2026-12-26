@@ -119,7 +119,18 @@ fn from_json(v: &Value) -> Option<MetricRecord> {
     })
 }
 
-/// Append one sanitized metric record to the local JSONL store.
+pub const DEFAULT_MAX_METRICS_BYTES: u64 = 10 * 1024 * 1024;
+
+fn max_metrics_bytes() -> u64 {
+    std::env::var("FASTUSE_METRICS_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 64)
+        .unwrap_or(DEFAULT_MAX_METRICS_BYTES)
+}
+
+/// Append one sanitized metric record to the local JSONL store, rotating to keep
+/// the newest complete JSONL tail within `FASTUSE_METRICS_MAX_BYTES` (default 10 MB).
 pub fn record(rec: &MetricRecord) {
     if std::env::var_os("FASTUSE_DISABLE_METRICS").is_some() {
         return;
@@ -128,9 +139,47 @@ pub fn record(rec: &MetricRecord) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let mut line = to_json(rec).to_string();
+    line.push('\n');
+    let max_bytes = max_metrics_bytes();
+
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", to_json(rec));
+        let _ = f.write_all(line.as_bytes());
     }
+    rotate_if_needed(&path, max_bytes);
+}
+
+fn rotate_if_needed(path: &Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    let cap = max_bytes as usize;
+    if data.len() <= cap {
+        return;
+    }
+    // Slice newest `cap` bytes and advance to the next newline so every line stays valid JSONL.
+    let tail_start = data.len() - cap;
+    let slice = &data[tail_start..];
+    let aligned = if tail_start > 0 && data[tail_start - 1] == b'\n' {
+        slice
+    } else if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+        &slice[nl + 1..]
+    } else {
+        // Last single record alone exceeds `cap`: preserve that newest line.
+        let prev_nl = data[..data.len().saturating_sub(1)]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        &data[prev_nl..]
+    };
+    let _ = crate::fsutil::atomic_write(path, aligned, true);
 }
 
 pub fn load_records(limit: usize) -> Vec<MetricRecord> {
@@ -319,7 +368,9 @@ pub fn render_text_report(s: &MetricsSummary) -> String {
 }
 
 pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> String {
+    let esc = crate::fsutil::html_escape;
     let stat_card = |title: &str, d: &Option<DistStats>, target_ms: Option<f64>| -> String {
+        let title_esc = esc(title);
         match d {
             Some(v) => {
                 let badge = match target_ms {
@@ -328,14 +379,14 @@ pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> Str
                     None => String::new(),
                 };
                 format!(
-                    "<div class='card'><div class='lbl'>{title} {badge}</div>\
+                    "<div class='card'><div class='lbl'>{title_esc} {badge}</div>\
                      <div class='val'>{:.1} <small>ms p50</small></div>\
                      <div class='sub'>p95: {:.1} ms &middot; n={} &middot; min {:.1} / max {:.1}</div></div>",
                     v.p50, v.p95, v.count, v.min, v.max
                 )
             }
             None => format!(
-                "<div class='card muted'><div class='lbl'>{title}</div><div class='val'>&mdash;</div><div class='sub'>No samples yet</div></div>"
+                "<div class='card muted'><div class='lbl'>{title_esc}</div><div class='val'>&mdash;</div><div class='sub'>No samples yet</div></div>"
             ),
         }
     };
@@ -350,8 +401,18 @@ pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> Str
             None => "—",
         };
         rows_html += &format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}ms</td><td>{fi}</td><td>{:.1}ms</td><td>{dm}</td><td>{inc}</td></tr>\n",
-            r.surface, r.operation, r.mode, r.bridge_state, r.visibility, r.outcome, r.steps, r.bridge_ready_ms, r.completion_ms
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}ms</td><td>{}</td><td>{:.1}ms</td><td>{}</td><td>{inc}</td></tr>\n",
+            esc(&r.surface),
+            esc(&r.operation),
+            esc(&r.mode),
+            esc(&r.bridge_state),
+            esc(&r.visibility),
+            esc(&r.outcome),
+            r.steps,
+            r.bridge_ready_ms,
+            esc(&fi),
+            r.completion_ms,
+            esc(&dm),
         );
     }
 
@@ -426,19 +487,20 @@ pub fn write_dashboard(out_path: Option<&Path>, limit: usize) -> Result<(PathBuf
     let summary = summarize(&recs);
     let html = render_html_dashboard(&summary, &recs);
     let dest = out_path.map(PathBuf::from).unwrap_or_else(dashboard_path);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&dest, html).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    crate::fsutil::atomic_write(&dest, html.as_bytes(), true)?;
     Ok((dest, summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn stats_and_privacy_safe_serialization() {
+        let _g = ENV_LOCK.lock().unwrap();
         let vals = vec![10.0, 20.0, 30.0, 40.0, 100.0];
         let d = calc_stats(&vals).unwrap();
         assert_eq!(d.count, 5);
@@ -479,6 +541,63 @@ mod tests {
         assert_eq!(sum.desktop_dismissal.as_ref().unwrap().p50, 12.4);
         let html = render_html_dashboard(&sum, &loaded);
         assert!(html.contains("FastUse Combined Performance Dashboard"));
+        std::env::remove_var("FASTUSE_METRICS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn dashboard_escapes_xss_payloads() {
+        let recs = vec![MetricRecord {
+            surface: "<script>alert(1)</script>".into(),
+            operation: "op\" onclick='x'".into(),
+            mode: "<b>m</b>".into(),
+            bridge_state: "warm`".into(),
+            visibility: "hidden<img src=x onerror=alert(1)>".into(),
+            outcome: "ok&done".into(),
+            ..Default::default()
+        }];
+        let sum = summarize(&recs);
+        let html = render_html_dashboard(&sum, &recs);
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&quot;"));
+        assert!(html.contains("&#x27;"));
+        assert!(html.contains("&#x60;"));
+        assert!(html.contains("ok&amp;done"));
+    }
+
+    #[test]
+    fn rotates_metrics_file_keeping_newest_valid_tail() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "fastuse-metrics-rot-{}.jsonl",
+            crate::fsutil::random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("FASTUSE_METRICS_PATH", &tmp);
+        std::env::set_var("FASTUSE_METRICS_MAX_BYTES", "700");
+
+        for i in 1..=30u64 {
+            record(&MetricRecord {
+                ts_ms: i,
+                surface: "browser".into(),
+                operation: "act".into(),
+                steps: i as usize,
+                completion_ms: i as f64,
+                ..Default::default()
+            });
+        }
+        let len = std::fs::metadata(&tmp).unwrap().len();
+        assert!(len <= 700, "expected rotated size <= 700, got {len}");
+        let loaded = load_records(0);
+        assert!(!loaded.is_empty());
+        assert_eq!(loaded.last().unwrap().ts_ms, 30);
+        // Every remaining line must parse cleanly as JSON.
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(raw.lines().count(), loaded.len());
+
+        std::env::remove_var("FASTUSE_METRICS_MAX_BYTES");
         std::env::remove_var("FASTUSE_METRICS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }

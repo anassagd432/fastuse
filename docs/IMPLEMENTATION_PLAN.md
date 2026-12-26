@@ -31,7 +31,7 @@ The primary acceptance test is a browser task in an inactive FastUse tab while t
 
 ## Benchmark and release gates
 
-Use the local Brave fixture and Windows test application from the original audit as the initial baseline. Record the browser visibility state, counts completed, focus changes, and p50 and p95 durations. Initial goals are under 150 ms for four simple hidden-tab clicks, under 500 ms for desktop frame dismissal, and no focus changes during background browser runs. For a Skydive comparison, run the same tasks on the same machine and compare completion rate, time to first useful action, total task time, and interruptions. MCP transport timings alone cannot establish that comparison.
+Use the local Brave fixture and Windows test application from the original audit as the initial baseline. Record the browser visibility state, counts completed, focus changes, and p50 and p95 durations. Initial goals are under 150 ms for four simple hidden-tab clicks, under 500 ms for desktop frame dismissal, and no focus changes during background browser runs. For a baseline comparison against another desktop agent, run the same tasks on the same machine and compare completion rate, time to first useful action, total task time, and interruptions. MCP transport timings alone cannot establish that comparison.
 
 Stage changes behind their normal entry points and test the packaged browser extension with the matching native binary before updating the installed copy. Prioritize ownership and input visibility before enabling more concurrency.
 
@@ -56,4 +56,4 @@ Stage changes behind their normal entry points and test the packaged browser ext
 | Push-to-talk voice mode | `fastuse voice` enforces explicit STT provider selection, clear listening banner/state, mic cancellation, transcript correction, and user confirmation before execution. |
 | Scoped visual fallback & automatic annotation cleanup | Opt-in `screenshot` supports background `<canvas>` capture without leaking personal tabs; browser/desktop annotations clean up automatically on exit/cancel. |
 
-All planned capabilities have been implemented and verified against local fixtures (`cargo test` 39/39, `fake_browser.py`, staged `background_regression.py` with Edge, `desktop_regression.py`, and CLI voice/bridge checks). Direct Skydive timing and end-to-end runner timing with a live model still require separate runs.
+All planned capabilities have been implemented and verified against local fixtures (`cargo test` 39/39, `fake_browser.py`, staged `background_regression.py` with Edge, `desktop_regression.py`, and CLI voice/bridge checks). Direct external baseline timing and end-to-end runner timing with a live model still require separate runs.

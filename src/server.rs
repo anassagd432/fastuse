@@ -1,17 +1,47 @@
 //! Tool logic, independent of the operating system. Talks to the OS only through `Platform`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::browser::{Browser, BrowserCallMeta};
-use crate::control::{emit_progress, CancelToken, ProgressEvent, ProgressSink};
+use crate::brain::provider::ModelProvider;
+use crate::brain::skills::SkillRegistry;
+use crate::brain::{
+    BrowserUseExecutor, Budget, ComputerUseExecutor, ExecutorBundle, ExecutorOutput,
+    ExecutorProfile, LocalTransport, Orchestrator, OrchestratorDeps, Planner, TaskSpec,
+    TerminalUseExecutor,
+};
+use crate::browser::{ActiveRequestSlot, Browser, BrowserCallMeta};
+#[cfg(feature = "realtime")]
+use crate::control::RequestRegistry;
+use crate::control::{
+    emit_progress, CancelToken, ProgressEvent, ProgressSink, TaskControl, TaskRegistry,
+};
+use crate::coordinator::{self, CoordinateCtx};
+use crate::fsutil;
 use crate::imaging::{self, Cache};
 use crate::metrics::{self, MetricRecord};
 use crate::platform::{CaptureTarget, ClickKind, Platform, TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery};
-use crate::playbook::{is_side_effect_tool, load_workflow_meta, save_verified_workflow, WorkflowLedger, WorkflowRecorder};
+use crate::playbook::{
+    is_side_effect_tool, load_workflow_meta, save_ledger, save_verified_workflow, WorkflowLedger,
+    WorkflowRecorder,
+};
+use crate::policy::{
+    ApprovalBroker, AutoApproveNonOverwriteBroker, Decision, DenyAllBroker, PolicyConfig,
+    PolicyEngine, RiskClass, UntrustedContent,
+};
+use crate::redact::Redactor;
+use crate::state_guard::{
+    begin_idempotent, finish_idempotent, request_sha256, IdempotencyCheck, StateGuard, TargetKey,
+};
+use crate::store::{IdempotencyState, SqliteStore, TaskStore};
+use crate::terminal::{
+    validate_workspace_root, ExecRequest, ExecStatus, SandboxMode, TerminalKey, TerminalPool,
+};
 
 #[derive(Default)]
 struct CallStats {
@@ -67,6 +97,283 @@ impl Drop for ForegroundGuard {
     }
 }
 
+pub struct ServerConfig {
+    pub approve_tools: bool,
+    pub policy_path: Option<PathBuf>,
+    pub sandbox_mode: SandboxMode,
+    pub workspace_root: Option<PathBuf>,
+    pub store_path: Option<PathBuf>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            approve_tools: false,
+            policy_path: None,
+            sandbox_mode: SandboxMode::Strict,
+            workspace_root: None,
+            store_path: None,
+        }
+    }
+}
+
+/// Validate and load an optional JSON policy configuration file (never accepts `approve_tools` from MCP).
+pub fn load_policy_config(
+    path: Option<&Path>,
+    approve_tools: bool,
+    workspace_root: Option<&Path>,
+) -> Result<PolicyConfig, String> {
+    let mut cfg = PolicyConfig::default();
+    if let Some(p) = path {
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| format!("read policy file {}: {e}", p.display()))?;
+        let v: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse policy file {}: {e}", p.display()))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| format!("policy file {} must be a JSON object", p.display()))?;
+        if let Some(roots) = obj.get("workspace_roots").and_then(Value::as_array) {
+            cfg.workspace_roots = roots
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(denied) = obj.get("denied_paths").and_then(Value::as_array) {
+            cfg.denied_paths = denied
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(b) = obj.get("allow_network").and_then(Value::as_bool) {
+            cfg.allow_network = b;
+        }
+        if let Some(b) = obj.get("allow_file_urls").and_then(Value::as_bool) {
+            cfg.allow_file_urls = b;
+        }
+        if let Some(b) = obj.get("allow_chrome_urls").and_then(Value::as_bool) {
+            cfg.allow_chrome_urls = b;
+        }
+        if let Some(ttl) = obj.get("max_approval_ttl_ms").and_then(Value::as_u64) {
+            cfg.max_approval_ttl_ms = ttl.clamp(1_000, 120_000);
+        }
+    }
+    if let Some(ws) = workspace_root {
+        let pb = ws.to_path_buf();
+        if !cfg.workspace_roots.contains(&pb) {
+            cfg.workspace_roots.push(pb);
+        }
+    }
+    cfg.approve_tools = approve_tools;
+    Ok(cfg)
+}
+
+/// Strictly allow loopback HTTP(S) endpoints (`127.0.0.1`, `::1`, `[::1]`) only.
+pub fn validate_loopback_endpoint(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| format!("endpoint must use http:// or https:// loopback URL, got '{trimmed}'"))?;
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
+        return Err(format!("invalid endpoint authority '{trimmed}'"));
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .ok_or_else(|| format!("unclosed IPv6 host in endpoint '{trimmed}'"))?;
+        let ip = &after_bracket[..close];
+        let trailing = &after_bracket[close + 1..];
+        if !trailing.is_empty() {
+            let port = trailing
+                .strip_prefix(':')
+                .ok_or_else(|| format!("invalid port in endpoint '{trimmed}'"))?;
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("invalid port in endpoint '{trimmed}'"));
+            }
+        }
+        format!("[{ip}]")
+    } else if authority == "::1" {
+        "::1".to_string()
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("invalid port in endpoint '{trimmed}'"));
+        }
+        h.to_string()
+    } else {
+        authority.to_string()
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "::1" | "[::1]") {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote endpoint '{host}' rejected; MCP endpoint overrides accept loopback URLs only (127.0.0.1, ::1, [::1])"
+        ))
+    }
+}
+
+struct BridgeExecCmd {
+    profile: ExecutorProfile,
+    tool: String,
+    args: Value,
+    cancel: Option<CancelToken>,
+    reply: mpsc::Sender<ExecutorOutput>,
+}
+
+struct ChannelExecutor {
+    profile: ExecutorProfile,
+    tx: Mutex<mpsc::Sender<BridgeExecCmd>>,
+}
+
+impl ChannelExecutor {
+    fn send(&self, tool: &str, args: &Value, cancel: Option<&CancelToken>) -> ExecutorOutput {
+        let (rtx, rrx) = mpsc::channel();
+        let cmd = BridgeExecCmd {
+            profile: self.profile,
+            tool: tool.to_string(),
+            args: args.clone(),
+            cancel: cancel.cloned(),
+            reply: rtx,
+        };
+        if self.tx.lock().map_or(true, |g| g.send(cmd).is_err()) {
+            return ExecutorOutput {
+                text: format!("executor channel closed for '{tool}'"),
+                is_error: true,
+                ..Default::default()
+            };
+        }
+        rrx.recv().unwrap_or_else(|_| ExecutorOutput {
+            text: format!("executor dropped reply for '{tool}'"),
+            is_error: true,
+            ..Default::default()
+        })
+    }
+}
+
+impl ComputerUseExecutor for ChannelExecutor {
+    fn execute(&self, tool: &str, args: &Value, cancel: Option<&CancelToken>) -> ExecutorOutput {
+        self.send(tool, args, cancel)
+    }
+}
+
+impl BrowserUseExecutor for ChannelExecutor {
+    fn execute(&self, tool: &str, args: &Value, cancel: Option<&CancelToken>) -> ExecutorOutput {
+        self.send(tool, args, cancel)
+    }
+}
+
+struct DirectTerminalExecutor {
+    terminal: Arc<TerminalPool>,
+    policy: Arc<PolicyEngine>,
+    broker: Arc<dyn ApprovalBroker>,
+    redactor: Arc<Redactor>,
+    sandbox_mode: SandboxMode,
+    workspace_root: Option<PathBuf>,
+}
+
+impl TerminalUseExecutor for DirectTerminalExecutor {
+    fn execute(&self, _tool: &str, args: &Value, cancel: Option<&CancelToken>) -> ExecutorOutput {
+        let cmd = args
+            .get("command")
+            .or_else(|| args.get("cmd"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let tainted = args.get("tainted").and_then(Value::as_bool).unwrap_or(false);
+        match self.policy.evaluate("terminal", args, tainted) {
+            Decision::Allow => {}
+            Decision::Deny(reason) => {
+                return ExecutorOutput {
+                    text: self.redactor.redact_str(&format!("denied by policy: {reason}")),
+                    is_error: true,
+                    ..Default::default()
+                };
+            }
+            Decision::RequireApproval(risk) => {
+                let req = self.policy.build_approval_request(
+                    "brain",
+                    "term-exec",
+                    risk,
+                    "terminal",
+                    &format!("terminal: {cmd}"),
+                    args,
+                    risk == RiskClass::Overwrite,
+                    tainted,
+                );
+                let out = self.broker.request_approval(&req);
+                if let Err(e) = PolicyEngine::enforce_outcome(&req, &out) {
+                    return ExecutorOutput {
+                        text: self.redactor.redact_str(&e),
+                        is_error: true,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        let raw_ws = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .or_else(|| self.workspace_root.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ws = match validate_workspace_root(&raw_ws) {
+            Ok(w) => w,
+            Err(e) => {
+                return ExecutorOutput {
+                    text: self.redactor.redact_str(&e),
+                    is_error: true,
+                    ..Default::default()
+                };
+            }
+        };
+        let allow_network = args.get("allow_network").and_then(Value::as_bool).unwrap_or(false)
+            && self.policy.config().allow_network;
+        let req = ExecRequest {
+            key: TerminalKey {
+                sandbox_mode: self.sandbox_mode,
+                workspace_root: ws,
+                allow_network,
+            },
+            command: cmd.to_string(),
+            wait_ms: args.get("wait_ms").and_then(Value::as_u64),
+            timeout_ms: args.get("timeout_ms").and_then(Value::as_u64),
+            cancel: cancel.cloned(),
+            redactor: Some(self.redactor.clone()),
+        };
+        match self.terminal.exec(&req) {
+            Ok(res) => {
+                let text = format!(
+                    "status={} exit={:?} stdout={}\nstderr={}",
+                    res.status.as_str(),
+                    res.exit_code,
+                    res.stdout,
+                    res.stderr
+                );
+                ExecutorOutput {
+                    text: self.redactor.redact_str(&text),
+                    exit_code: res.exit_code,
+                    is_error: matches!(res.status, ExecStatus::Failed | ExecStatus::TimedOut | ExecStatus::Cancelled)
+                        || res.exit_code.map_or(false, |c| c != 0),
+                    dispatched: true,
+                    ambiguous: matches!(res.status, ExecStatus::TimedOut | ExecStatus::Cancelled),
+                    tainted: UntrustedContent::from_raw("terminal_stdout", &res.stdout).tainted,
+                    ..Default::default()
+                }
+            }
+            Err(e) => ExecutorOutput {
+                text: self.redactor.redact_str(&e),
+                is_error: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 pub struct Server {
     p: Box<dyn Platform>,
     shots: Cache,
@@ -75,7 +382,20 @@ pub struct Server {
     snap: u64,
     snap_window: Option<(i64, String)>,
     last_trees: HashMap<i64, (String, String)>, // window_id -> (last_title, tree_text)
+    state_guard: StateGuard,
+    last_tainted: HashMap<i64, bool>,
     recorder: WorkflowRecorder,
+    store: Arc<SqliteStore>,
+    terminal: Arc<TerminalPool>,
+    tasks: Arc<TaskRegistry>,
+    policy: Arc<PolicyEngine>,
+    broker: Arc<dyn ApprovalBroker>,
+    redactor: Arc<Redactor>,
+    skills: Arc<SkillRegistry>,
+    sandbox_mode: SandboxMode,
+    workspace_root: Option<PathBuf>,
+    active_browser_req: Option<ActiveRequestSlot>,
+    active_task_id: Option<String>,
 }
 
 fn text(s: String) -> Value {
@@ -118,16 +438,285 @@ fn image(o: &imaging::Out) -> Value {
 }
 
 impl Server {
+    #[allow(dead_code)]
     pub fn new(p: Box<dyn Platform>) -> Self {
-        Self {
+        Self::with_config(p, ServerConfig::default()).expect("default ServerConfig")
+    }
+
+    pub fn with_config(p: Box<dyn Platform>, cfg: ServerConfig) -> Result<Self, String> {
+        let redactor = Arc::new(Redactor::from_env());
+        let policy_cfg = load_policy_config(
+            cfg.policy_path.as_deref(),
+            cfg.approve_tools,
+            cfg.workspace_root.as_deref(),
+        )?;
+        let policy = Arc::new(PolicyEngine::new(policy_cfg, (*redactor).clone()));
+        let broker: Arc<dyn ApprovalBroker> = if cfg.approve_tools {
+            Arc::new(AutoApproveNonOverwriteBroker)
+        } else {
+            Arc::new(DenyAllBroker)
+        };
+        let store_path = cfg
+            .store_path
+            .unwrap_or_else(|| crate::browser::data_dir().join("tasks.db"));
+        let store = if store_path == Path::new(":memory:") {
+            Arc::new(SqliteStore::open_in_memory()?)
+        } else {
+            match SqliteStore::open(&store_path) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    if cfg!(test) {
+                        Arc::new(SqliteStore::open_in_memory()?)
+                    } else {
+                        eprintln!("fastuse: warning: failed to open {} ({e}); using in-memory store", store_path.display());
+                        Arc::new(SqliteStore::open_in_memory()?)
+                    }
+                }
+            }
+        };
+        let _ = store.recover_interrupted();
+        let terminal = Arc::new(TerminalPool::new(redactor.clone()));
+        let tasks = Arc::new(TaskRegistry::default());
+        let skills = Arc::new(SkillRegistry::load_default());
+        let browser = Browser::with_redactor((*redactor).clone());
+        Ok(Self {
             p,
             shots: Cache::default(),
-            browser: Browser::new(),
+            browser,
             snap: 0,
             snap_window: None,
             last_trees: HashMap::new(),
+            state_guard: StateGuard::default(),
+            last_tainted: HashMap::new(),
             recorder: WorkflowRecorder::default(),
+            store,
+            terminal,
+            tasks,
+            policy,
+            broker,
+            redactor,
+            skills,
+            sandbox_mode: cfg.sandbox_mode,
+            workspace_root: cfg.workspace_root,
+            active_browser_req: None,
+            active_task_id: None,
+        })
+    }
+
+    pub fn store(&self) -> Arc<SqliteStore> {
+        self.store.clone()
+    }
+
+    pub fn terminal(&self) -> Arc<TerminalPool> {
+        self.terminal.clone()
+    }
+
+    pub fn tasks(&self) -> Arc<TaskRegistry> {
+        self.tasks.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn policy(&self) -> Arc<PolicyEngine> {
+        self.policy.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn broker(&self) -> Arc<dyn ApprovalBroker> {
+        self.broker.clone()
+    }
+
+    pub fn redactor(&self) -> Arc<Redactor> {
+        self.redactor.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn sandbox_mode(&self) -> SandboxMode {
+        self.sandbox_mode
+    }
+
+    #[allow(dead_code)]
+    pub fn set_broker(&mut self, broker: Arc<dyn ApprovalBroker>) {
+        self.broker = broker;
+    }
+
+    pub fn set_active_browser_req(&mut self, slot: Option<ActiveRequestSlot>) {
+        self.active_browser_req = slot;
+    }
+
+    #[allow(dead_code)]
+    pub fn browser_active_req_slot(&self) -> ActiveRequestSlot {
+        self.browser.active_req_slot()
+    }
+
+    fn is_window_tainted(&self, window_id: i64) -> bool {
+        self.last_tainted.get(&window_id).copied().unwrap_or(false)
+    }
+
+    fn authorize_step(
+        &self,
+        tool: &str,
+        args: &Value,
+        task_id: Option<&str>,
+        step_id: &str,
+        tainted_hint: bool,
+    ) -> Result<(), String> {
+        match self.policy.evaluate(tool, args, tainted_hint) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(reason) => Err(self.redactor.redact_str(&format!("denied by policy: {reason}"))),
+            Decision::RequireApproval(risk) => {
+                let is_ow = risk == RiskClass::Overwrite
+                    || args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                let summary = format!(
+                    "{tool} {}",
+                    args.get("command")
+                        .or_else(|| args.get("url"))
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                );
+                let req = self.policy.build_approval_request(
+                    task_id.unwrap_or("mcp"),
+                    step_id,
+                    risk,
+                    tool,
+                    summary.trim(),
+                    args,
+                    is_ow,
+                    tainted_hint,
+                );
+                let has_task = task_id
+                    .and_then(|tid| self.store.get_task(tid).ok().flatten())
+                    .is_some();
+                if has_task {
+                    let _ = self.store.insert_approval(&crate::store::ApprovalRecord {
+                        approval_id: req.approval_id.clone(),
+                        task_id: req.task_id.clone(),
+                        step_id: Some(req.step_id.clone()),
+                        risk: req.risk.as_str().into(),
+                        tool: req.tool.clone(),
+                        summary: req.summary.clone(),
+                        redacted_args_json: req.redacted_args.to_string(),
+                        is_overwrite: req.is_overwrite,
+                        tainted_hint: req.tainted_hint,
+                        outcome: None,
+                        decided_by: None,
+                        expires_at_ms: req.expires_at_ms,
+                        created_at_ms: fsutil::now_ms(),
+                        decided_at_ms: None,
+                    });
+                }
+                let outcome = self.broker.request_approval(&req);
+                if has_task {
+                    let _ = self.store.record_approval_outcome(
+                        &req.approval_id,
+                        outcome.as_str(),
+                        "broker",
+                        fsutil::now_ms(),
+                    );
+                }
+                PolicyEngine::enforce_outcome(&req, &outcome)
+                    .map_err(|e| self.redactor.redact_str(&e))
+            }
         }
+    }
+
+    fn policy_tool_for_browser_step(step: &Value) -> &'static str {
+        match step.get("tool").and_then(Value::as_str).unwrap_or("") {
+            "navigate" | "new_tab" => "browser_navigate",
+            "extract" | "wait" => "browser_state",
+            _ => "browser_act",
+        }
+    }
+
+    fn browser_act_gated(
+        &mut self,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+        progress: Option<&ProgressSink>,
+    ) -> Result<(String, BrowserCallMeta), String> {
+        let policy = self.policy.clone();
+        let broker = self.broker.clone();
+        let redactor = self.redactor.clone();
+        let store = self.store.clone();
+        let task_id = a
+            .get("task_id")
+            .and_then(Value::as_str)
+            .or(self.active_task_id.as_deref())
+            .map(String::from);
+        let active_req = self.active_browser_req.clone();
+        let mut step_idx = 0usize;
+        self.browser.act_with_gate(
+            a,
+            cancel,
+            progress,
+            active_req.as_ref(),
+            |step, tainted| {
+                step_idx += 1;
+                let ptool = Self::policy_tool_for_browser_step(step);
+                let step_id = format!("b-step-{step_idx}");
+                match policy.evaluate(ptool, step, tainted) {
+                    Decision::Allow => Ok(()),
+                    Decision::Deny(reason) => {
+                        Err(redactor.redact_str(&format!("denied by policy: {reason}")))
+                    }
+                    Decision::RequireApproval(risk) => {
+                        let is_ow = risk == RiskClass::Overwrite
+                            || step.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                        let summary = format!(
+                            "browser {} {}",
+                            step.get("tool").and_then(Value::as_str).unwrap_or("step"),
+                            step.get("url")
+                                .or_else(|| step.get("target"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                        );
+                        let req = policy.build_approval_request(
+                            task_id.as_deref().unwrap_or("mcp"),
+                            &step_id,
+                            risk,
+                            ptool,
+                            summary.trim(),
+                            step,
+                            is_ow,
+                            tainted,
+                        );
+                        let has_task = task_id
+                            .as_deref()
+                            .and_then(|tid| store.get_task(tid).ok().flatten())
+                            .is_some();
+                        if has_task {
+                            let _ = store.insert_approval(&crate::store::ApprovalRecord {
+                                approval_id: req.approval_id.clone(),
+                                task_id: req.task_id.clone(),
+                                step_id: Some(req.step_id.clone()),
+                                risk: req.risk.as_str().into(),
+                                tool: req.tool.clone(),
+                                summary: req.summary.clone(),
+                                redacted_args_json: req.redacted_args.to_string(),
+                                is_overwrite: req.is_overwrite,
+                                tainted_hint: req.tainted_hint,
+                                outcome: None,
+                                decided_by: None,
+                                expires_at_ms: req.expires_at_ms,
+                                created_at_ms: fsutil::now_ms(),
+                                decided_at_ms: None,
+                            });
+                        }
+                        let outcome = broker.request_approval(&req);
+                        if has_task {
+                            let _ = store.record_approval_outcome(
+                                &req.approval_id,
+                                outcome.as_str(),
+                                "broker",
+                                fsutil::now_ms(),
+                            );
+                        }
+                        PolicyEngine::enforce_outcome(&req, &outcome)
+                            .map_err(|e| redactor.redact_str(&e))
+                    }
+                }
+            },
+        )
     }
 
     pub fn platform_name(&self) -> &'static str {
@@ -186,7 +775,7 @@ impl Server {
         cancel: Option<&CancelToken>,
         progress: Option<&ProgressSink>,
     ) -> Result<(String, BrowserCallMeta), String> {
-        self.browser.act_with_ctrl(a, cancel, progress)
+        self.browser_act_gated(a, cancel, progress)
     }
 
     pub fn browser_state_stage(&mut self, a: &Value) -> Result<(String, BrowserCallMeta), String> {
@@ -205,8 +794,8 @@ impl Server {
         })
     }
 
-    /// Read the tree and start a new snapshot.
-    fn read(&mut self, w: &WindowInfo, max_elements: usize, max_depth: usize) -> Result<(TreeRead, String), String> {
+    /// Read the tree and start a new snapshot + per-window `state_id` (`d-w{wid}-s{seq}`).
+    fn read(&mut self, w: &WindowInfo, max_elements: usize, max_depth: usize) -> Result<(TreeRead, String, String), String> {
         if let Some((prev_id, prev_title)) = &self.snap_window {
             if *prev_id == w.id && *prev_title != w.title {
                 self.p.invalidate_cache(w.id);
@@ -215,7 +804,12 @@ impl Server {
         let r = self.p.read_tree(w, max_elements, max_depth)?;
         self.snap += 1;
         self.snap_window = Some((w.id, w.title.clone()));
-        Ok((r, format!("s{:08}", self.snap)))
+        let state_id = self
+            .state_guard
+            .issue(TargetKey::DesktopWindow(w.id), Some(&w.title));
+        let tainted = UntrustedContent::from_raw("desktop_ax", &r.text).tainted;
+        self.last_tainted.insert(w.id, tainted);
+        Ok((r, format!("s{:08}", self.snap), state_id))
     }
 
     /// "sNNNNNNNN:N" -> element index, only for the latest snapshot and unchanged window.
@@ -250,7 +844,7 @@ impl Server {
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
         let filter = arg_s(a, "filter");
-        let (r, sid) = self.read(w, max_el, max_depth)?;
+        let (r, sid, state_id) = self.read(w, max_el, max_depth)?;
         let compact = crate::platform::format_tree_compact(&r.text, details, filter);
         let prev = if diff {
             self.last_trees
@@ -277,11 +871,12 @@ impl Server {
         };
         let out = if details {
             format!(
-                "window_id={} pid={} elements={} snapshot_id={}{}\ntiming_ms: uia_build={:.1} walk={:.1} incremental={} reused={}\nelement_token for row [N] = {}:N\n\n{}",
+                "window_id={} pid={} elements={} snapshot_id={} state_id={}{}\ntiming_ms: uia_build={:.1} walk={:.1} incremental={} reused={}\nelement_token for row [N] = {}:N\n\n{}",
                 w.id,
                 w.pid,
                 r.count,
                 sid,
+                state_id,
                 if r.truncated { " truncated=true" } else { "" },
                 r.build_us as f64 / 1000.0,
                 r.walk_us as f64 / 1000.0,
@@ -292,10 +887,11 @@ impl Server {
             )
         } else {
             format!(
-                "window_id={} pid={} snapshot={} elements={}{} ({:.1}ms{})\n{}",
+                "window_id={} pid={} snapshot={} state_id={} elements={}{} ({:.1}ms{})\n{}",
                 w.id,
                 w.pid,
                 sid,
+                state_id,
                 r.count,
                 if r.truncated { " truncated=true" } else { "" },
                 (r.build_us + r.walk_us) as f64 / 1000.0,
@@ -383,6 +979,13 @@ impl Server {
     ) -> Result<(String, bool), String> {
         if let Some(c) = cancel {
             c.check()?;
+        }
+        // Post-expansion policy/approval gate before every desktop action (skipping non-mutating `wait`).
+        if name != "wait" {
+            let wid = arg_i(a, "window_id").unwrap_or(0);
+            let tainted = self.is_window_tainted(wid);
+            let task_id = arg_s(a, "task_id").or(self.active_task_id.as_deref());
+            self.authorize_step("act", a, task_id, &format!("d-{name}"), tainted)?;
         }
         let fg = arg_s(a, "delivery_mode") == Some("foreground");
         let caps = self.p.capabilities();
@@ -597,7 +1200,7 @@ impl Server {
                     let t0 = Instant::now();
                     let want_lc = want.to_lowercase();
                     loop {
-                        let (r, _) = self.read(&w, 250, 25)?;
+                        let (r, _, _) = self.read(&w, 250, 25)?;
                         if r.text.to_lowercase().contains(&want_lc) {
                             return Ok((format!("waited for text \"{want}\" ({:.0} ms)", t0.elapsed().as_secs_f64() * 1000.0), false));
                         }
@@ -619,7 +1222,7 @@ impl Server {
         let Some(v) = step.get("verify").filter(|x| x.is_object()) else {
             return Ok(());
         };
-        let (r, _) = self.read(w, 250, 25)?;
+        let (r, _, _) = self.read(w, 250, 25)?;
         if let Some(want) = v.get("expect_text").and_then(|x| x.as_str()) {
             if !r.text.contains(want) {
                 return Err(format!("post-action verification missing '{want}'"));
@@ -644,16 +1247,14 @@ impl Server {
         }
         let mut sels = Vec::new();
         if let Some(t) = arg_s(step, "target").or_else(|| arg_s(step, "element_token")) {
-            if let Ok(idx) = self.p.resolve_target(t) {
-                if let Some(val) = self.p.element_value(idx) {
-                    let _ = val;
-                }
+            if self.p.resolve_target(t).is_ok() {
                 sels.push(json!({"type": "role_name", "value": t}));
             } else {
                 sels.push(json!({"type": "name", "value": t}));
             }
         }
-        self.recorder.push_verified(step.clone(), &sels);
+        let redacted = self.redactor.redact_step_for_recording(step);
+        self.recorder.push_verified(redacted, &sels);
     }
 
     fn run_steps(
@@ -667,6 +1268,18 @@ impl Server {
         let pb = crate::playbook::resolve_playbook(a)?;
         let t0 = Instant::now();
         let mut tw = self.resolve(a)?;
+        if let Some(sid) = arg_s(a, "state_id") {
+            self.state_guard
+                .check_state_id(TargetKey::DesktopWindow(tw.id), sid)
+                .map_err(|e| format!("{e}; call get_window_state again"))?;
+        }
+        let wf_name = arg_s(a, "macro_name").unwrap_or("act").to_string();
+        let ledger_id = arg_s(a, "idempotency_key")
+            .or_else(|| arg_s(a, "task_id"))
+            .map(|k| format!("wf-{wf_name}-{k}"));
+        let task_id_opt = arg_s(a, "task_id")
+            .or(self.active_task_id.as_deref())
+            .map(String::from);
         self.show_agent(&tw);
         let batch_annotations = a.get("annotations").and_then(|v| v.as_bool()).unwrap_or(false);
         let _batch_ann_guard = if batch_annotations {
@@ -718,6 +1331,7 @@ impl Server {
         let mut any_failed = false;
         let mut items_ok = 0usize;
         let mut total_steps = 0usize;
+        let mut last_ledger: Option<WorkflowLedger> = None;
 
         for (b_idx, steps) in pb.batches.iter().enumerate() {
             total_steps += steps.len();
@@ -837,8 +1451,19 @@ impl Server {
             if !item_failed {
                 items_ok += 1;
             } else if !pb.continue_on_error || stats.cancelled || stats.ambiguous {
+                last_ledger = Some(ledger);
                 break;
             }
+            last_ledger = Some(ledger);
+        }
+        if let (Some(ref lid), Some(ref ledger)) = (&ledger_id, &last_ledger) {
+            let _ = save_ledger(
+                self.store.as_ref(),
+                lid,
+                &wf_name,
+                task_id_opt.as_deref(),
+                ledger,
+            );
         }
         stats.steps = total_steps;
         if let Some(g) = fg_guard {
@@ -1013,7 +1638,8 @@ impl Server {
                     if let Some(arr) = res.get("steps").and_then(|v| v.as_array()) {
                         for st in arr {
                             let sels = st.get("selectors").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                            self.recorder.push_verified(st.clone(), &sels);
+                            let red = self.redactor.redact_step_for_recording(st);
+                            self.recorder.push_verified(red, &sels);
                         }
                     }
                 }
@@ -1033,10 +1659,21 @@ impl Server {
                 let mut replay_args = a.clone();
                 replay_args["macro_name"] = json!(meta.name);
                 match meta.surface.as_str() {
-                    "browser" => self.browser.act_with_ctrl(&replay_args, cancel, progress).map(|(s, _)| s),
+                    "browser" => self.browser_act_gated(&replay_args, cancel, progress).map(|(s, _)| s),
                     "cross_app" => {
                         replay_args["stages"] = Value::Array(meta.steps);
-                        crate::coordinator::execute(self, &replay_args, cancel, progress)
+                        let term = self.terminal.clone();
+                        let pol = self.policy.clone();
+                        let brk = self.broker.clone();
+                        let red = self.redactor.clone();
+                        let ctx = CoordinateCtx {
+                            terminal: Some(term.as_ref()),
+                            policy: Some(pol.as_ref()),
+                            broker: Some(brk.as_ref()),
+                            redactor: Some(red.as_ref()),
+                            arrival_ms: None,
+                        };
+                        coordinator::execute_with_ctx(self, &replay_args, cancel, progress, &ctx)
                     }
                     "desktop" => {
                         let mut st = CallStats::default();
@@ -1047,7 +1684,7 @@ impl Server {
                             let mut st = CallStats::default();
                             self.run_steps(&replay_args, cancel, progress, &mut st, Instant::now())
                         } else {
-                            self.browser.act_with_ctrl(&replay_args, cancel, progress).map(|(s, _)| s)
+                            self.browser_act_gated(&replay_args, cancel, progress).map(|(s, _)| s)
                         }
                     }
                 }
@@ -1075,9 +1712,10 @@ impl Server {
     }
 
     pub fn call(&mut self, name: &str, a: &Value) -> Value {
-        self.call_with_ctrl(name, a, None, None)
+        self.call_with_opts(name, a, None, None, None)
     }
 
+    #[allow(dead_code)]
     pub fn call_with_ctrl(
         &mut self,
         name: &str,
@@ -1085,9 +1723,20 @@ impl Server {
         cancel: Option<&CancelToken>,
         progress: Option<&ProgressSink>,
     ) -> Value {
+        self.call_with_opts(name, a, cancel, progress, None)
+    }
+
+    pub fn call_with_opts(
+        &mut self,
+        name: &str,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+        progress: Option<&ProgressSink>,
+        arrival_ms: Option<f64>,
+    ) -> Value {
         let started = Instant::now();
         let mut stats = CallStats::default();
-        let mut result = self.dispatch(name, a, cancel, progress, &mut stats, started);
+        let mut result = self.authorize_and_dispatch(name, a, cancel, progress, &mut stats, started, arrival_ms);
         let completion_ms = started.elapsed().as_secs_f64() * 1000.0;
         let is_err = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -1109,7 +1758,7 @@ impl Server {
                 visibility: if stats.visibility.is_empty() { "na".into() } else { stats.visibility.clone() },
                 outcome: outcome.into(),
                 steps: stats.steps,
-                arrival_ms: 0.0,
+                arrival_ms: arrival_ms.unwrap_or(0.0),
                 bridge_ready_ms: stats.bridge_ready_ms,
                 first_injected_ms: stats.first_injected_ms,
                 completion_ms,
@@ -1122,6 +1771,7 @@ impl Server {
         }
 
         result["_meta"]["fastuse"] = json!({
+            "arrival_ms": arrival_ms,
             "service_ms": completion_ms,
             "first_injected_ms": stats.first_injected_ms,
             "dismissal_ms": stats.dismissal_ms,
@@ -1133,7 +1783,695 @@ impl Server {
         result
     }
 
-    fn dispatch(
+    fn handle_terminal(&self, a: &Value, cancel: Option<&CancelToken>) -> Result<String, String> {
+        let action = arg_s(a, "action").unwrap_or("exec");
+        let task_id = arg_s(a, "task_id").or(self.active_task_id.as_deref());
+        match action {
+            "list" => {
+                let infos = self.terminal.list();
+                let list: Vec<Value> = infos
+                    .into_iter()
+                    .map(|i| {
+                        json!({
+                            "session_id": i.session_id,
+                            "sandbox_mode": i.key.sandbox_mode.as_str(),
+                            "workspace_root": i.key.workspace_root.display().to_string(),
+                            "allow_network": i.key.allow_network,
+                            "sandbox_active": i.sandbox_active,
+                            "alive": i.alive,
+                            "busy": i.busy,
+                            "idle_ms": i.idle_ms,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+            }
+            "poll" => {
+                let op_id = arg_s(a, "operation_id").ok_or("terminal poll requires `operation_id`")?;
+                let wait_ms = a.get("wait_ms").and_then(Value::as_u64);
+                let res = self.terminal.poll(op_id, wait_ms, Some(&self.redactor))?;
+                Ok(Self::format_exec_result(&res))
+            }
+            "cancel" => {
+                let op_id = arg_s(a, "operation_id").ok_or("terminal cancel requires `operation_id`")?;
+                let res = self.terminal.cancel(op_id, "cancelled via MCP")?;
+                Ok(Self::format_exec_result(&res))
+            }
+            "close" => {
+                let sid = arg_s(a, "session_id").ok_or("terminal close requires `session_id`")?;
+                self.terminal.close(sid)?;
+                Ok(format!("closed terminal session {sid}"))
+            }
+            "write_stdin" => {
+                let op_id = arg_s(a, "operation_id").ok_or("terminal write_stdin requires `operation_id`")?;
+                let input = arg_s(a, "input").ok_or("terminal write_stdin requires `input`")?;
+                self.authorize_step("terminal", &json!({"command": input}), task_id, "term-stdin", false)?;
+                self.terminal.write_stdin(op_id, input)?;
+                Ok(format!("wrote {} byte(s) to {op_id}", input.len()))
+            }
+            "exec" => {
+                let command = arg_s(a, "command")
+                    .filter(|c| !c.trim().is_empty())
+                    .ok_or("terminal exec requires non-empty `command`")?;
+                self.authorize_step("terminal", a, task_id, "term-exec", false)?;
+                let raw_ws = arg_s(a, "cwd")
+                    .map(PathBuf::from)
+                    .or_else(|| self.workspace_root.clone())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let ws = validate_workspace_root(&raw_ws)?;
+                let allow_network = a.get("allow_network").and_then(Value::as_bool).unwrap_or(false);
+                if allow_network && !self.policy.config().allow_network {
+                    return Err("allow_network=true denied by policy configuration".into());
+                }
+                let idem_key = arg_s(a, "idempotency_key");
+                let req_sha = request_sha256("terminal", Some(&ws.display().to_string()), a);
+                if let Some(ik) = idem_key {
+                    match begin_idempotent(
+                        self.store.as_ref(),
+                        ik,
+                        task_id,
+                        Some(&ws.display().to_string()),
+                        "terminal",
+                        &req_sha,
+                        fsutil::now_ms(),
+                    )? {
+                        IdempotencyCheck::Acquired => {}
+                        IdempotencyCheck::Replay { response_json } => {
+                            return Ok(response_json.unwrap_or_else(|| "replayed (no stored output)".into()));
+                        }
+                        IdempotencyCheck::InFlight => {
+                            return Err(format!("idempotency_key '{ik}' is still in flight; refusing duplicate exec"));
+                        }
+                        IdempotencyCheck::Ambiguous => {
+                            return Err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                        }
+                        IdempotencyCheck::Conflict { .. } => {
+                            return Err(format!("idempotency_key '{ik}' conflicts with a different request payload"));
+                        }
+                    }
+                }
+                let exec_res = self.terminal.exec(&ExecRequest {
+                    key: TerminalKey {
+                        sandbox_mode: self.sandbox_mode,
+                        workspace_root: ws,
+                        allow_network,
+                    },
+                    command: command.to_string(),
+                    wait_ms: a.get("wait_ms").and_then(Value::as_u64),
+                    timeout_ms: a.get("timeout_ms").and_then(Value::as_u64),
+                    cancel: cancel.cloned(),
+                    redactor: Some(self.redactor.clone()),
+                });
+                match exec_res {
+                    Ok(res) => {
+                        let out = Self::format_exec_result(&res);
+                        if let Some(ik) = idem_key {
+                            let st = match res.status {
+                                ExecStatus::Completed if res.exit_code == Some(0) => IdempotencyState::Succeeded,
+                                ExecStatus::TimedOut | ExecStatus::Cancelled => IdempotencyState::Ambiguous,
+                                _ => IdempotencyState::Failed,
+                            };
+                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&out), fsutil::now_ms());
+                        }
+                        Ok(out)
+                    }
+                    Err(e) => {
+                        if let Some(ik) = idem_key {
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                IdempotencyState::Failed,
+                                Some(&self.redactor.redact_str(&e)),
+                                fsutil::now_ms(),
+                            );
+                        }
+                        Err(self.redactor.redact_str(&e))
+                    }
+                }
+            }
+            other => Err(format!("unknown terminal action '{other}'")),
+        }
+    }
+
+    fn format_exec_result(r: &crate::terminal::ExecResult) -> String {
+        serde_json::to_string_pretty(&json!({
+            "session_id": r.session_id,
+            "operation_id": r.operation_id,
+            "status": r.status.as_str(),
+            "exit_code": r.exit_code,
+            "stdout": r.stdout,
+            "stderr": r.stderr,
+            "truncated_stdout": r.truncated_stdout,
+            "truncated_stderr": r.truncated_stderr,
+            "elapsed_ms": r.elapsed_ms,
+            "sandbox_mode": r.sandbox_mode.as_str(),
+            "sandbox_active": r.sandbox_active,
+        }))
+        .unwrap_or_default()
+    }
+
+    fn run_orchestrator_scoped(
+        &mut self,
+        spec: &TaskSpec,
+        provider: Option<&dyn ModelProvider>,
+        task_ctrl: Option<Arc<TaskControl>>,
+        progress: Option<&ProgressSink>,
+        replan_parent: Option<&str>,
+        resume_id: Option<&str>,
+    ) -> Result<crate::brain::TaskOutcome, String> {
+        let (tx, rx) = mpsc::channel::<BridgeExecCmd>();
+        let tx = Arc::new(Mutex::new(tx));
+        let computer = Arc::new(ChannelExecutor {
+            profile: ExecutorProfile::ComputerUse,
+            tx: Mutex::new(tx.lock().unwrap().clone()),
+        });
+        let browser = Arc::new(ChannelExecutor {
+            profile: ExecutorProfile::BrowserUse,
+            tx: Mutex::new(tx.lock().unwrap().clone()),
+        });
+        drop(tx);
+        let terminal = Arc::new(DirectTerminalExecutor {
+            terminal: self.terminal.clone(),
+            policy: self.policy.clone(),
+            broker: self.broker.clone(),
+            redactor: self.redactor.clone(),
+            sandbox_mode: self.sandbox_mode,
+            workspace_root: self.workspace_root.clone(),
+        });
+        let deps = OrchestratorDeps {
+            store: self.store.clone(),
+            policy: self.policy.clone(),
+            broker: self.broker.clone(),
+            redactor: self.redactor.clone(),
+            skills: self.skills.clone(),
+            executors: ExecutorBundle {
+                computer: Some(computer),
+                browser: Some(browser),
+                terminal: Some(terminal),
+                transport: Arc::new(LocalTransport),
+            },
+            task_ctrl,
+            progress: progress.cloned(),
+        };
+        let orch = Orchestrator::new(deps);
+        let prev_task = self.active_task_id.clone();
+        self.active_task_id = spec.task_id.clone();
+        let outcome = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                if let Some(pid) = replan_parent {
+                    orch.replan_task(pid, &spec.goal, spec.clone(), provider)
+                } else if let Some(rid) = resume_id {
+                    orch.resume_task(rid, spec, provider)
+                } else {
+                    orch.run_task(spec, provider)
+                }
+            });
+            while let Ok(cmd) = rx.recv() {
+                let out = match cmd.profile {
+                    ExecutorProfile::BrowserUse => {
+                        let res = if cmd.tool == "browser_state" {
+                            self.browser.state_with_meta(&cmd.args)
+                        } else {
+                            self.browser_act_gated(&cmd.args, cmd.cancel.as_ref(), progress)
+                        };
+                        match res {
+                            Ok((txt, bm)) => ExecutorOutput {
+                                text: self.redactor.redact_str(&txt),
+                                state: bm.extracted,
+                                is_error: false,
+                                dispatched: cmd.tool != "browser_state",
+                                ambiguous: bm.ambiguous,
+                                tainted: bm.tainted,
+                                ..Default::default()
+                            },
+                            Err(e) => ExecutorOutput {
+                                text: self.redactor.redact_str(&e),
+                                is_error: true,
+                                ambiguous: e.contains("ambiguous") || e.contains("AMBIGUOUS"),
+                                ..Default::default()
+                            },
+                        }
+                    }
+                    ExecutorProfile::ComputerUse => {
+                        let mut st = CallStats::default();
+                        let res = self.authorize_and_dispatch(
+                            &cmd.tool,
+                            &cmd.args,
+                            cmd.cancel.as_ref(),
+                            progress,
+                            &mut st,
+                            Instant::now(),
+                            None,
+                        );
+                        let is_err = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let raw_txt = res
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        ExecutorOutput {
+                            text: self.redactor.redact_str(raw_txt),
+                            is_error: is_err,
+                            dispatched: !matches!(cmd.tool.as_str(), "list_windows" | "get_window_state"),
+                            ambiguous: st.ambiguous,
+                            tainted: UntrustedContent::from_raw("desktop_ax", raw_txt).tainted,
+                            ..Default::default()
+                        }
+                    }
+                    ExecutorProfile::TerminalUse => ExecutorOutput {
+                        text: "unexpected terminal route".into(),
+                        is_error: true,
+                        ..Default::default()
+                    },
+                };
+                let _ = cmd.reply.send(out);
+            }
+            handle.join().unwrap_or_else(|_| Err("task orchestrator panicked".into()))
+        });
+        self.active_task_id = prev_task;
+        outcome
+    }
+
+    fn handle_task(
+        &mut self,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+        progress: Option<&ProgressSink>,
+    ) -> Result<String, String> {
+        // Security: out-of-band human approval controls are NEVER callable via MCP `task`.
+        if a.get("approval_id").is_some() || a.get("decision").is_some() || a.get("approve_tools").is_some() {
+            return Err("approval controls (approval_id/decision/approve_tools) are forbidden on MCP task tool; use CLI `fastuse task respond`".into());
+        }
+        if let Some(ep) = arg_s(a, "endpoint") {
+            validate_loopback_endpoint(ep)?;
+        }
+        let action = arg_s(a, "action").unwrap_or("list");
+        match action {
+            "respond" => Err("task(respond) is forbidden via MCP; use CLI `fastuse task respond` out-of-band".into()),
+            "list" => {
+                let tasks = self.store.list_tasks(50)?;
+                let out: Vec<Value> = tasks
+                    .into_iter()
+                    .map(|t| {
+                        json!({
+                            "task_id": t.task_id,
+                            "title": self.redactor.redact_str(&t.title),
+                            "state": t.state.as_str(),
+                            "error": t.error.map(|e| self.redactor.redact_str(&e)),
+                            "updated_at_ms": t.updated_at_ms,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()))
+            }
+            "status" => {
+                let tid = arg_s(a, "task_id").ok_or("task status requires `task_id`")?;
+                let task = self
+                    .store
+                    .get_task(tid)?
+                    .ok_or_else(|| format!("task not found: {tid}"))?;
+                let steps = self.store.list_steps(tid)?;
+                let live = self.tasks.get(tid).map(|c| c.state().as_str().to_string());
+                Ok(serde_json::to_string_pretty(&json!({
+                    "task_id": task.task_id,
+                    "title": self.redactor.redact_str(&task.title),
+                    "state": task.state.as_str(),
+                    "live_state": live,
+                    "steps": steps.len(),
+                    "error": task.error.map(|e| self.redactor.redact_str(&e)),
+                    "updated_at_ms": task.updated_at_ms,
+                }))
+                .unwrap_or_default())
+            }
+            "events" => {
+                let tid = arg_s(a, "task_id").ok_or("task events requires `task_id`")?;
+                let evs = self.store.list_events(tid)?;
+                let out: Vec<Value> = evs
+                    .into_iter()
+                    .map(|e| {
+                        json!({
+                            "event_id": e.event_id,
+                            "step_id": e.step_id,
+                            "kind": e.kind,
+                            "payload": self.redactor.redact_str(&e.payload_json),
+                            "ts_ms": e.ts_ms,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()))
+            }
+            "pause" => {
+                let tid = arg_s(a, "task_id").ok_or("task pause requires `task_id`")?;
+                Ok(json!({"task_id": tid, "paused": self.tasks.pause(tid)}).to_string())
+            }
+            "resume" => {
+                let tid = arg_s(a, "task_id").ok_or("task resume requires `task_id`")?;
+                if self.tasks.resume(tid) {
+                    return Ok(json!({"task_id": tid, "resumed": true}).to_string());
+                }
+                let task = self
+                    .store
+                    .get_task(tid)?
+                    .ok_or_else(|| format!("task not found: {tid}"))?;
+                let mut spec = TaskSpec::new(&task.title);
+                spec.task_id = Some(tid.to_string());
+                spec.workspace_root = self.workspace_root.clone();
+                if let Some(b) = task.budget_json.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                    spec.budget = Budget::from_json(&b);
+                }
+                let ctrl = TaskControl::new(tid);
+                self.tasks.register(ctrl.clone());
+                let res = self.run_orchestrator_scoped(&spec, None, Some(ctrl), progress, None, Some(tid));
+                self.tasks.remove(tid);
+                let out = res?;
+                Ok(self.format_task_outcome(&out))
+            }
+            "stop" => {
+                let tid = arg_s(a, "task_id").ok_or("task stop requires `task_id`")?;
+                let note = arg_s(a, "note").unwrap_or("stopped via MCP");
+                Ok(json!({"task_id": tid, "stopped": self.tasks.stop(tid, note)}).to_string())
+            }
+            "replan" => {
+                let tid = arg_s(a, "task_id").ok_or("task replan requires `task_id`")?;
+                let note = arg_s(a, "note").or_else(|| arg_s(a, "goal")).unwrap_or("replan");
+                if self.tasks.redirect(tid, note) {
+                    return Ok(json!({"task_id": tid, "redirected": true}).to_string());
+                }
+                let mut spec = TaskSpec::new(note);
+                spec.workspace_root = self.workspace_root.clone();
+                if let Some(b) = a.get("budget") {
+                    spec.budget = Budget::from_json(b);
+                }
+                let out = self.run_orchestrator_scoped(&spec, None, None, progress, Some(tid), None)?;
+                Ok(self.format_task_outcome(&out))
+            }
+            "trace" => {
+                let tid = arg_s(a, "task_id").ok_or("task trace requires `task_id`")?;
+                if let Some(p_str) = arg_s(a, "out_path") {
+                    let p = PathBuf::from(p_str);
+                    match self.policy.check_path_access(&p, true) {
+                        Decision::Allow => {}
+                        Decision::Deny(r) => return Err(r),
+                        Decision::RequireApproval(risk) => {
+                            self.authorize_step("file_write", &json!({"path": p_str}), Some(tid), "trace-export", false)?;
+                            let _ = risk;
+                        }
+                    }
+                    let sha = crate::trace::export_trace_to_file(self.store.as_ref(), tid, &self.redactor, &p)?;
+                    Ok(json!({"task_id": tid, "out_path": p.display().to_string(), "sha256": sha}).to_string())
+                } else {
+                    let html = crate::trace::export_task_trace_html(self.store.as_ref(), tid, &self.redactor)?;
+                    Ok(json!({"task_id": tid, "bytes": html.len(), "csp": crate::trace::TRACE_CSP}).to_string())
+                }
+            }
+            "plan" => {
+                let goal = arg_s(a, "goal").ok_or("task plan requires `goal`")?;
+                let mut spec = TaskSpec::new(goal);
+                spec.workspace_root = self.workspace_root.clone();
+                let (steps, skill) = Planner::build_initial_plan(&spec, &self.skills);
+                let step_json: Vec<Value> = steps
+                    .iter()
+                    .map(|s| json!({"step_id": s.step_id, "executor": s.executor.as_str(), "tool": s.tool}))
+                    .collect();
+                Ok(serde_json::to_string_pretty(&json!({
+                    "goal": self.redactor.redact_str(goal),
+                    "deterministic_skill": skill,
+                    "steps": step_json,
+                }))
+                .unwrap_or_default())
+            }
+            "run" => {
+                let goal = arg_s(a, "goal").ok_or("task run requires `goal`")?;
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let tid = format!("task-{}", fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string()));
+                let mut spec = TaskSpec::new(goal);
+                spec.task_id = Some(tid.clone());
+                spec.workspace_root = self.workspace_root.clone();
+                if let Some(b) = a.get("budget") {
+                    spec.budget = Budget::from_json(b);
+                }
+                let ctrl = TaskControl::new(&tid);
+                self.tasks.register(ctrl.clone());
+                let res = {
+                    #[cfg(feature = "runner")]
+                    {
+                        let opts = crate::runner::RunOpts {
+                            task: goal.to_string(),
+                            provider: arg_s(a, "provider").map(String::from),
+                            model: arg_s(a, "model").map(String::from),
+                            gguf: arg_s(a, "gguf").map(String::from),
+                            endpoint: arg_s(a, "endpoint").map(String::from),
+                            mode: arg_s(a, "mode").map(String::from),
+                            max_turns: spec.budget.max_turns,
+                            ..Default::default()
+                        };
+                        let provider_opt = if self.skills.match_deterministic(goal).is_some() {
+                            None
+                        } else {
+                            Some(crate::brain::provider::RunnerModelProvider::from_opts(
+                                &opts,
+                                (*self.redactor).clone(),
+                            )?)
+                        };
+                        let prov_ref = provider_opt.as_ref().map(|p| p as &dyn ModelProvider);
+                        self.run_orchestrator_scoped(&spec, prov_ref, Some(ctrl), progress, None, None)
+                    }
+                    #[cfg(not(feature = "runner"))]
+                    {
+                        self.run_orchestrator_scoped(&spec, None, Some(ctrl), progress, None, None)
+                    }
+                };
+                self.tasks.remove(&tid);
+                let out = res?;
+                Ok(self.format_task_outcome(&out))
+            }
+            other => Err(format!("unknown task action '{other}'")),
+        }
+    }
+
+    fn format_task_outcome(&self, out: &crate::brain::TaskOutcome) -> String {
+        serde_json::to_string_pretty(&json!({
+            "task_id": out.task_id,
+            "parent_task_id": out.parent_task_id,
+            "state": out.state.as_str(),
+            "summary": self.redactor.redact_str(&out.summary),
+            "steps_executed": out.steps_executed,
+            "turns": out.turns,
+            "elapsed_ms": out.elapsed_ms,
+            "deterministic_skill": out.deterministic_skill,
+            "ambiguous_step_id": out.ambiguous_step_id,
+            "error": out.error.as_deref().map(|e| self.redactor.redact_str(e)),
+        }))
+        .unwrap_or_default()
+    }
+
+    #[cfg(feature = "runner")]
+    fn handle_delegate(
+        &mut self,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+        progress: Option<&ProgressSink>,
+    ) -> Result<String, String> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let goal = arg_s(a, "task")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("delegate requires non-empty `task`")?;
+        if let Some(ep) = arg_s(a, "endpoint") {
+            validate_loopback_endpoint(ep)?;
+        }
+        let mut spec = TaskSpec::new(goal);
+        let tid = format!("del-{}", fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string()));
+        spec.task_id = Some(tid.clone());
+        spec.workspace_root = self.workspace_root.clone();
+        if let Some(mt) = a.get("max_turns").and_then(Value::as_u64) {
+            spec.budget.max_turns = mt.clamp(1, 50) as usize;
+        }
+        let opts = crate::runner::RunOpts {
+            task: goal.to_string(),
+            provider: arg_s(a, "provider").map(String::from),
+            model: arg_s(a, "model").map(String::from),
+            gguf: arg_s(a, "gguf").map(String::from),
+            endpoint: arg_s(a, "endpoint").map(String::from),
+            max_turns: spec.budget.max_turns,
+            ..Default::default()
+        };
+        let provider_opt = if self.skills.match_deterministic(goal).is_some() {
+            None
+        } else {
+            Some(crate::brain::provider::RunnerModelProvider::from_opts(
+                &opts,
+                (*self.redactor).clone(),
+            )?)
+        };
+        let ctrl = TaskControl::new(&tid);
+        self.tasks.register(ctrl.clone());
+        let res = self.run_orchestrator_scoped(
+            &spec,
+            provider_opt.as_ref().map(|p| p as &dyn ModelProvider),
+            Some(ctrl),
+            progress,
+            None,
+            None,
+        );
+        self.tasks.remove(&tid);
+        let out = res?;
+        Ok(self.format_task_outcome(&out))
+    }
+
+    #[cfg(feature = "realtime")]
+    pub fn run_live_cli(&mut self, args: &[String]) -> i32 {
+        use crate::realtime::{self, LiveDeps, LiveHostHooks, SessionMode};
+        let task_ctrl = TaskControl::new("live-session");
+        self.tasks.register(task_ctrl.clone());
+        let deps = LiveDeps {
+            store: self.store.clone(),
+            policy: self.policy.clone(),
+            broker: self.broker.clone(),
+            redactor: self.redactor.clone(),
+            task_ctrl: task_ctrl.clone(),
+            req_reg: Arc::new(RequestRegistry::default()),
+        };
+        let (tx, rx) = mpsc::channel::<LiveBridgeMsg>();
+        let tx_read = tx.clone();
+        let tx_cap = tx.clone();
+        let tx_tool = tx.clone();
+        let tx_guide = tx.clone();
+        let tx_clear = tx.clone();
+        let mut tool_decls = Vec::new();
+        for t in crate::tools::live_guide_tools() {
+            tool_decls.push(crate::realtime::provider::RealtimeToolDecl {
+                name: t["name"].as_str().unwrap_or("").to_string(),
+                description: t["description"].as_str().unwrap_or("").to_string(),
+                parameters: t["inputSchema"].clone(),
+            });
+        }
+        let hooks = LiveHostHooks {
+            read_tree: Box::new(move || {
+                let (rtx, rrx) = mpsc::channel();
+                tx_read.send(LiveBridgeMsg::ReadTree(rtx)).map_err(|_| "live host closed".to_string())?;
+                rrx.recv().map_err(|_| "live host dropped".to_string())?
+            }),
+            capture_frame: Box::new(move || {
+                let (rtx, rrx) = mpsc::channel();
+                tx_cap.send(LiveBridgeMsg::Capture(rtx)).map_err(|_| "live host closed".to_string())?;
+                rrx.recv().map_err(|_| "live host dropped".to_string())?
+            }),
+            dispatch_tool: Box::new(move |name, args, mode, epoch, cancel| {
+                if mode == SessionMode::Guide && !matches!(name, "guide_show" | "guide_clear" | "list_windows" | "get_window_state" | "browser_state") {
+                    return Err(format!("tool '{name}' blocked in GUIDE mode; press [t] to switch to TAKEOVER"));
+                }
+                let (rtx, rrx) = mpsc::channel();
+                tx_tool
+                    .send(LiveBridgeMsg::Tool {
+                        name: name.to_string(),
+                        args: args.clone(),
+                        epoch,
+                        cancel: cancel.clone(),
+                        reply: rtx,
+                    })
+                    .map_err(|_| "live host closed".to_string())?;
+                rrx.recv().map_err(|_| "live host dropped".to_string())?
+            }),
+            tool_decls,
+            show_guide: Box::new(move |cues| {
+                let _ = tx_guide.send(LiveBridgeMsg::ShowGuide(cues));
+            }),
+            clear_guide: Box::new(move || {
+                let _ = tx_clear.send(LiveBridgeMsg::ClearGuide);
+            }),
+        };
+        drop(tx);
+        let args_owned = args.to_vec();
+        let rc = std::thread::scope(|s| {
+            let worker = s.spawn(move || realtime::run_cli_with_hooks(&args_owned, deps, hooks));
+            let mut max_epoch = 0u64;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    LiveBridgeMsg::ReadTree(rtx) => {
+                        let res = self
+                            .browser
+                            .state_with_meta(&json!({}))
+                            .map(|(t, _)| t)
+                            .or_else(|_| Ok::<String, String>(self.window_context_hint()));
+                        let _ = rtx.send(res);
+                    }
+                    LiveBridgeMsg::Capture(rtx) => {
+                        let res = if !crate::tools::screenshot_enabled() {
+                            Ok(None)
+                        } else {
+                            match self.capture(CaptureTarget::Desktop, &json!({"max_dim": 768, "quality": 50})) {
+                                Ok(o) => Ok(Some((o.jpeg, o.w, o.h))),
+                                Err(_) => Ok(None),
+                            }
+                        };
+                        let _ = rtx.send(res);
+                    }
+                    LiveBridgeMsg::ShowGuide(cues) => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        crate::overlay::set_guide(cues);
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        let _ = cues;
+                    }
+                    LiveBridgeMsg::ClearGuide => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        crate::overlay::set_guide(Vec::new());
+                        let _ = crate::browser::guide_clear(None, Some("default"));
+                    }
+                    LiveBridgeMsg::Tool { name, args, epoch, cancel, reply } => {
+                        if epoch < max_epoch || cancel.is_cancelled() {
+                            let _ = reply.send(Err("dropped stale epoch tool call".into()));
+                            continue;
+                        }
+                        max_epoch = epoch;
+                        let out = match name.as_str() {
+                            "guide_clear" => {
+                                #[cfg(any(windows, target_os = "macos"))]
+                                crate::overlay::set_guide(Vec::new());
+                                let _ = crate::browser::guide_clear(arg_i(&args, "tab"), arg_s(&args, "session_id"));
+                                Ok(json!({"cleared": true}))
+                            }
+                            "guide_show" => {
+                                let cues = args.get("cues").and_then(Value::as_array).cloned().unwrap_or_default();
+                                if arg_s(&args, "surface") == Some("browser") {
+                                    crate::browser::guide_set(
+                                        arg_i(&args, "tab"),
+                                        arg_s(&args, "session_id"),
+                                        &cues,
+                                        args.get("ttl_ms").and_then(Value::as_u64),
+                                    )
+                                } else {
+                                    Ok(json!({"shown": cues.len()}))
+                                }
+                            }
+                            _ => {
+                                let res = self.call_with_opts(&name, &args, Some(&cancel), None, None);
+                                if res.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                                    let msg = res["content"][0]["text"].as_str().unwrap_or("tool error");
+                                    Err(self.redactor.redact_str(msg))
+                                } else {
+                                    Ok(self.redactor.redact_json(&res))
+                                }
+                            }
+                        };
+                        let _ = reply.send(out);
+                    }
+                }
+            }
+            worker.join().unwrap_or(1)
+        });
+        self.tasks.remove("live-session");
+        rc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_and_dispatch(
         &mut self,
         name: &str,
         a: &Value,
@@ -1141,7 +2479,18 @@ impl Server {
         progress: Option<&ProgressSink>,
         stats: &mut CallStats,
         call_t0: Instant,
+        arrival_ms: Option<f64>,
     ) -> Value {
+        // Security: never allow model-supplied `approve_tools` overrides.
+        if a.get("approve_tools").is_some() {
+            return err("approve_tools cannot be set via MCP tool arguments (CLI flag only)".into());
+        }
+        // Reject remote `endpoint` overrides on any tool accepting an endpoint.
+        if let Some(ep) = arg_s(a, "endpoint") {
+            if let Err(e) = validate_loopback_endpoint(ep) {
+                return err(e);
+            }
+        }
         match name {
             "list_windows" => {
                 let with_exe = a.get("exe").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1181,6 +2530,15 @@ impl Server {
             "get_window_state" => {
                 stats.surface = Some("desktop".into());
                 stats.mode = "read".into();
+                let want_shot = a.get("screenshot").and_then(|v| v.as_bool()).unwrap_or(false);
+                if want_shot {
+                    if !crate::tools::screenshot_enabled() {
+                        return err("get_window_state screenshot=true requires FASTUSE_SCREENSHOT=1".into());
+                    }
+                    if let Err(e) = self.authorize_step("screenshot", a, arg_s(a, "task_id"), "gws-shot", false) {
+                        return err(e);
+                    }
+                }
                 let w = match self.resolve(a) {
                     Ok(w) => w,
                     Err(e) => return err(e),
@@ -1190,7 +2548,7 @@ impl Server {
                     Err(e) => return err(e),
                 };
                 let mut content = vec![json!({"type":"text","text": t})];
-                if a.get("screenshot").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if want_shot {
                     match self.capture(CaptureTarget::Window(w.id), a) {
                         Ok(o) => content.push(image(&o)),
                         Err(e) => content.push(json!({"type":"text","text":format!("screenshot error: {e}")})),
@@ -1201,6 +2559,9 @@ impl Server {
             "screenshot" => {
                 if !crate::tools::screenshot_enabled() {
                     return err("screenshot is opt-in (set FASTUSE_SCREENSHOT=1 to enable visual fallback)".into());
+                }
+                if let Err(e) = self.authorize_step("screenshot", a, arg_s(a, "task_id"), "shot", false) {
+                    return err(e);
                 }
                 if (a.get("tab").is_some() || a.get("session_id").is_some() || a.get("selector").is_some())
                     && a.get("window").is_none()
@@ -1250,7 +2611,36 @@ impl Server {
             "browser_act" => {
                 stats.surface = Some("browser".into());
                 stats.mode = "background".into();
-                match self.browser.act_with_ctrl(a, cancel, progress) {
+                let idem_key = arg_s(a, "idempotency_key");
+                let req_sha = request_sha256("browser_act", arg_s(a, "state_id"), a);
+                if let Some(ik) = idem_key {
+                    match begin_idempotent(
+                        self.store.as_ref(),
+                        ik,
+                        arg_s(a, "task_id"),
+                        arg_s(a, "state_id"),
+                        "browser_act",
+                        &req_sha,
+                        fsutil::now_ms(),
+                    ) {
+                        Ok(IdempotencyCheck::Acquired) => {}
+                        Ok(IdempotencyCheck::Replay { response_json }) => {
+                            return text(response_json.unwrap_or_else(|| "replayed".into()));
+                        }
+                        Ok(IdempotencyCheck::InFlight) => {
+                            return err(format!("idempotency_key '{ik}' is still in flight"));
+                        }
+                        Ok(IdempotencyCheck::Ambiguous) => {
+                            stats.ambiguous = true;
+                            return err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                        }
+                        Ok(IdempotencyCheck::Conflict { .. }) => {
+                            return err(format!("idempotency_key '{ik}' conflicts with prior request"));
+                        }
+                        Err(e) => return err(e),
+                    }
+                }
+                match self.browser_act_gated(a, cancel, progress) {
                     Ok((s, bm)) => {
                         stats.bridge_ready_ms = bm.bridge_ready_ms;
                         stats.bridge_state = bm.bridge_state;
@@ -1260,15 +2650,18 @@ impl Server {
                         stats.ambiguous = bm.ambiguous;
                         stats.cancelled = bm.cancelled;
                         if self.recorder.active {
-                            for rep in &bm.step_reports {
-                                if rep["ok"].as_bool() == Some(true) {
-                                    let idx = rep["index"].as_u64().unwrap_or(0) as usize;
-                                    if let Some(step_val) = a.get("steps").and_then(|v| v.as_array()).and_then(|arr| arr.get(idx)) {
-                                        let sels = rep.get("selectors").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                                        self.recorder.push_verified(step_val.clone(), &sels);
-                                    }
-                                }
+                            // Fixed: record directly from expanded pb.batches[b_idx][step_idx], already redacted.
+                            for (red_step, sels) in &bm.recorded_steps {
+                                self.recorder.push_verified(red_step.clone(), sels);
                             }
+                        }
+                        if let Some(ik) = idem_key {
+                            let st = if bm.ambiguous {
+                                IdempotencyState::Ambiguous
+                            } else {
+                                IdempotencyState::Succeeded
+                            };
+                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&s), fsutil::now_ms());
                         }
                         text(s)
                     }
@@ -1279,40 +2672,112 @@ impl Server {
                         if e.contains("AMBIGUOUS") || e.contains("ambiguous") {
                             stats.ambiguous = true;
                         }
+                        if let Some(ik) = idem_key {
+                            let st = if stats.ambiguous {
+                                IdempotencyState::Ambiguous
+                            } else {
+                                IdempotencyState::Failed
+                            };
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                st,
+                                Some(&self.redactor.redact_str(&e)),
+                                fsutil::now_ms(),
+                            );
+                        }
                         err(e)
                     }
                 }
             }
-            "coordinate" => match crate::coordinator::execute(self, a, cancel, progress) {
-                Ok(s) => text(s),
-                Err(e) => err(e),
-            },
+            "coordinate" => {
+                stats.surface = Some("cross_app".into());
+                let term = self.terminal.clone();
+                let pol = self.policy.clone();
+                let brk = self.broker.clone();
+                let red = self.redactor.clone();
+                let ctx = CoordinateCtx {
+                    terminal: Some(term.as_ref()),
+                    policy: Some(pol.as_ref()),
+                    broker: Some(brk.as_ref()),
+                    redactor: Some(red.as_ref()),
+                    arrival_ms,
+                };
+                match coordinator::execute_with_ctx(self, a, cancel, progress, &ctx) {
+                    Ok(s) => text(s),
+                    Err(e) => err(e),
+                }
+            }
             "workflow" => match self.handle_workflow(a, cancel, progress) {
                 Ok(s) => text(s),
                 Err(e) => err(e),
             },
             "act" | "run_steps" => {
                 stats.surface = Some("desktop".into());
+                let idem_key = arg_s(a, "idempotency_key");
+                let req_sha = request_sha256("act", arg_s(a, "state_id"), a);
+                if let Some(ik) = idem_key {
+                    match begin_idempotent(
+                        self.store.as_ref(),
+                        ik,
+                        arg_s(a, "task_id"),
+                        arg_s(a, "state_id"),
+                        "act",
+                        &req_sha,
+                        fsutil::now_ms(),
+                    ) {
+                        Ok(IdempotencyCheck::Acquired) => {}
+                        Ok(IdempotencyCheck::Replay { response_json }) => {
+                            return text(response_json.unwrap_or_else(|| "replayed".into()));
+                        }
+                        Ok(IdempotencyCheck::InFlight) => {
+                            return err(format!("idempotency_key '{ik}' is still in flight"));
+                        }
+                        Ok(IdempotencyCheck::Ambiguous) => {
+                            stats.ambiguous = true;
+                            return err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                        }
+                        Ok(IdempotencyCheck::Conflict { .. }) => {
+                            return err(format!("idempotency_key '{ik}' conflicts with prior request"));
+                        }
+                        Err(e) => return err(e),
+                    }
+                }
                 match self.run_steps(a, cancel, progress, stats, call_t0) {
-                    Ok(s) => text(s),
-                    Err(e) => err(e),
+                    Ok(s) => {
+                        if let Some(ik) = idem_key {
+                            let st = if stats.ambiguous {
+                                IdempotencyState::Ambiguous
+                            } else {
+                                IdempotencyState::Succeeded
+                            };
+                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&s), fsutil::now_ms());
+                        }
+                        text(s)
+                    }
+                    Err(e) => {
+                        if let Some(ik) = idem_key {
+                            let st = if stats.ambiguous {
+                                IdempotencyState::Ambiguous
+                            } else {
+                                IdempotencyState::Failed
+                            };
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                st,
+                                Some(&self.redactor.redact_str(&e)),
+                                fsutil::now_ms(),
+                            );
+                        }
+                        err(e)
+                    }
                 }
             }
-            #[cfg(feature = "runner")]
-            "delegate" => match crate::runner::delegate(self, a) {
-                Ok(s) => text(s),
-                Err(e) => err(e),
-            },
-            other => {
-                stats.surface = Some("desktop".into());
-                stats.mode = if arg_s(a, "delivery_mode") == Some("foreground") || other == "hotkey" {
-                    "foreground"
-                } else {
-                    "background"
-                }
-                .into();
-                match self.act_inner(other, a, cancel, None, true, stats, call_t0) {
-                    Ok((s, _)) => text(s),
+            "terminal" => {
+                stats.surface = Some("terminal".into());
+                match self.handle_terminal(a, cancel) {
+                    Ok(s) => text(s),
                     Err(e) => {
                         if e.contains("cancelled") {
                             stats.cancelled = true;
@@ -1321,10 +2786,246 @@ impl Server {
                     }
                 }
             }
+            "task" => {
+                stats.surface = Some("task".into());
+                match self.handle_task(a, cancel, progress) {
+                    Ok(s) => text(s),
+                    Err(e) => {
+                        if e.contains("cancelled") {
+                            stats.cancelled = true;
+                        }
+                        err(e)
+                    }
+                }
+            }
+            #[cfg(feature = "runner")]
+            "delegate" => {
+                stats.surface = Some("task".into());
+                match self.handle_delegate(a, cancel, progress) {
+                    Ok(s) => text(s),
+                    Err(e) => err(e),
+                }
+            }
+            other => err(format!("unknown tool '{other}'")),
         }
     }
 }
 
+#[cfg(feature = "realtime")]
+enum LiveBridgeMsg {
+    ReadTree(mpsc::Sender<Result<String, String>>),
+    Capture(mpsc::Sender<Result<Option<(Vec<u8>, usize, usize)>, String>>),
+    ShowGuide(Vec<crate::overlay::GuideCue>),
+    ClearGuide,
+    Tool {
+        name: String,
+        args: Value,
+        epoch: u64,
+        cancel: CancelToken,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
+}
+
 fn fg_step(args: &Value, tool: &str) -> bool {
     arg_s(args, "delivery_mode") == Some("foreground") || tool == "hotkey"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Capabilities, Rect};
+
+    struct StubPlatform;
+    impl Platform for StubPlatform {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                background_input: true,
+                foreground_input: true,
+                window_capture: false,
+                desktop_capture: false,
+                overlay_cursor: false,
+            }
+        }
+        fn exe_name(&self, _pid: u32) -> String {
+            "stub".into()
+        }
+        fn move_cursor(&self, _x: i32, _y: i32, _click: bool) {}
+        fn list_windows(&self) -> Vec<WindowInfo> {
+            vec![WindowInfo {
+                id: 77,
+                pid: 123,
+                title: "Fixture App".into(),
+                rect: Rect { left: 0, top: 0, right: 640, bottom: 480 },
+                minimized: false,
+            }]
+        }
+        fn find_window(&self, q: &WindowQuery) -> Option<WindowInfo> {
+            self.list_windows()
+                .into_iter()
+                .find(|w| q.id.map_or(true, |id| w.id == id))
+        }
+        fn read_tree(&mut self, _w: &WindowInfo, _max: usize, _depth: usize) -> Result<TreeRead, String> {
+            Ok(TreeRead {
+                text: "- [0] Button \"Submit\" @(10,10,50,20)".into(),
+                count: 1,
+                truncated: false,
+                build_us: 100,
+                walk_us: 50,
+                incremental: false,
+                reused_nodes: 0,
+            })
+        }
+        fn element_count(&self) -> usize {
+            1
+        }
+        fn element_center(&self, _i: usize) -> Option<(i32, i32)> {
+            Some((35, 20))
+        }
+        fn element_rect(&self, _i: usize) -> Option<[i32; 4]> {
+            Some([10, 10, 60, 30])
+        }
+        fn element_value(&self, _i: usize) -> Option<String> {
+            Some("val".into())
+        }
+        fn resolve_target(&self, _t: &str) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn click_element(&mut self, _i: usize) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn click_point(&mut self, _w: &WindowInfo, _x: i32, _y: i32, _k: ClickKind, _fg: bool) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn set_value(&mut self, _i: usize, _v: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&mut self, _w: Option<&WindowInfo>, _el: Option<usize>, _t: &str, _fg: bool) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn press_key(&mut self, _w: &WindowInfo, _k: &str) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn hotkey(&mut self, _w: &WindowInfo, _k: &str) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn scroll(&mut self, _w: &WindowInfo, _el: Option<usize>, _d: &str, _a: i32) -> Result<String, String> {
+            Ok("stub".into())
+        }
+        fn grab(&mut self, _t: CaptureTarget, _s: bool) -> Result<imaging::Frame, String> {
+            Err("no grab".into())
+        }
+    }
+
+    fn test_server(approve_tools: bool) -> Server {
+        Server::with_config(
+            Box::new(StubPlatform),
+            ServerConfig {
+                approve_tools,
+                store_path: Some(PathBuf::from(":memory:")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn get_window_state_screenshot_refused_when_env_unset() {
+        std::env::remove_var("FASTUSE_SCREENSHOT");
+        let mut srv = test_server(true);
+        let res = srv.call("get_window_state", &json!({"window_id": 77, "screenshot": true}));
+        assert_eq!(res["isError"], true);
+        assert!(res["content"][0]["text"].as_str().unwrap().contains("FASTUSE_SCREENSHOT"));
+    }
+
+    #[test]
+    fn raw_tool_bypass_removed_and_approve_tools_rejected() {
+        let mut srv = test_server(true);
+        for raw in ["click", "hotkey", "type_text", "press_key"] {
+            let res = srv.call(raw, &json!({"window_id": 77, "keys": "ctrl+a"}));
+            assert_eq!(res["isError"], true, "raw tool `{raw}` bypassed allowlist");
+            assert!(res["content"][0]["text"].as_str().unwrap().contains("unknown tool"));
+        }
+        let esc = srv.call("act", &json!({"window_id": 77, "approve_tools": true, "steps": []}));
+        assert_eq!(esc["isError"], true);
+        assert!(esc["content"][0]["text"].as_str().unwrap().contains("approve_tools"));
+    }
+
+    #[test]
+    fn task_respond_and_remote_endpoint_rejected() {
+        let mut srv = test_server(true);
+        let r = srv.call("task", &json!({"action": "respond", "approval_id": "a1", "decision": "approve"}));
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("forbidden"));
+
+        for bad in [
+            "http://evil.example/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1@evil.example/v1",
+        ] {
+            assert!(validate_loopback_endpoint(bad).is_err(), "accepted remote {bad}");
+            let tr = srv.call("task", &json!({"action": "run", "goal": "hi", "endpoint": bad}));
+            assert_eq!(tr["isError"], true);
+        }
+        for ok in [
+            "http://127.0.0.1:11434/v1",
+            "https://127.0.0.1:8443",
+            "http://[::1]:8080/v1",
+            "http://::1",
+        ] {
+            assert!(validate_loopback_endpoint(ok).is_ok(), "rejected loopback {ok}");
+        }
+    }
+
+    #[test]
+    fn macro_and_items_expansion_hit_policy_engine_post_expansion() {
+        let _g = crate::playbook::MACROS_ENV_LOCK.lock().unwrap();
+        let tmp = fsutil::private_temp_dir()
+            .unwrap()
+            .join(format!("srv-macro-{}", fsutil::random_hex(4).unwrap()));
+        fsutil::private_dir(&tmp).unwrap();
+        std::env::set_var("FASTUSE_MACROS_DIR", &tmp);
+        crate::playbook::save_macro(
+            "danger_overwrite",
+            &[json!({"tool": "click", "target": "Submit", "overwrite": true})],
+        )
+        .unwrap();
+
+        let mut srv = test_server(true); // even with --approve-tools!
+        let macro_res = srv.call("act", &json!({"window_id": 77, "macro_name": "danger_overwrite"}));
+        assert_eq!(macro_res["isError"], true);
+        let msg = macro_res["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("overwrite"), "expected overwrite gate, got: {msg}");
+
+        // Browser items expansion with file:// URL must be blocked post-expansion!
+        let items_res = srv.call(
+            "browser_act",
+            &json!({
+                "items": [{"u": "file:///etc/passwd"}],
+                "steps": [{"tool": "navigate", "url": "{{u}}"}]
+            }),
+        );
+        assert_eq!(items_res["isError"], true);
+        let bmsg = items_res["content"][0]["text"].as_str().unwrap();
+        assert!(bmsg.contains("file://") || bmsg.contains("denied"), "expected URL block, got: {bmsg}");
+
+        std::env::remove_var("FASTUSE_MACROS_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_state_guard_issues_and_validates_per_window_ids() {
+        let mut srv = test_server(true);
+        let r = srv.call("get_window_state", &json!({"window_id": 77}));
+        let body = r["content"][0]["text"].as_str().unwrap();
+        assert!(body.contains("state_id=d-w77-s1"), "missing state_id in: {body}");
+        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1").is_ok());
+        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(88), "d-w77-s1").is_err());
+        let _ = srv.call("get_window_state", &json!({"window_id": 77}));
+        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1").is_err());
+        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s2").is_ok());
+    }
 }

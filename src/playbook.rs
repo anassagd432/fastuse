@@ -212,15 +212,89 @@ pub fn save_macro(name: &str, steps: &[Value]) -> Result<PathBuf, String> {
     save_verified_workflow(name, "auto", steps, false)
 }
 
+impl StepExecState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StepExecState::Pending => "pending",
+            StepExecState::Dispatched => "dispatched",
+            StepExecState::Verified => "verified",
+            StepExecState::SkippedOptional => "skipped_optional",
+            StepExecState::LookupFailed => "lookup_failed",
+            StepExecState::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "pending" => Ok(StepExecState::Pending),
+            "dispatched" => Ok(StepExecState::Dispatched),
+            "verified" => Ok(StepExecState::Verified),
+            "skipped_optional" => Ok(StepExecState::SkippedOptional),
+            "lookup_failed" => Ok(StepExecState::LookupFailed),
+            "ambiguous" => Ok(StepExecState::Ambiguous),
+            other => Err(format!("unknown step exec state: {other}")),
+        }
+    }
+}
+
+pub fn save_ledger(
+    store: &dyn crate::store::TaskStore,
+    ledger_id: &str,
+    workflow_name: &str,
+    task_id: Option<&str>,
+    ledger: &WorkflowLedger,
+) -> Result<(), String> {
+    let payload = json!({
+        "states": ledger.states.iter().map(StepExecState::as_str).collect::<Vec<_>>(),
+        "ambiguous_step": ledger.ambiguous_step,
+    })
+    .to_string();
+    store.upsert_workflow_ledger(
+        ledger_id,
+        workflow_name,
+        task_id,
+        &payload,
+        crate::fsutil::now_ms(),
+    )
+}
+
+pub fn load_ledger(
+    store: &dyn crate::store::TaskStore,
+    ledger_id: &str,
+) -> Result<Option<WorkflowLedger>, String> {
+    let Some(raw) = store.get_workflow_ledger(ledger_id)? else {
+        return Ok(None);
+    };
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("corrupt workflow ledger: {e}"))?;
+    let arr = v
+        .get("states")
+        .and_then(Value::as_array)
+        .ok_or("workflow ledger missing `states`")?;
+    let mut states = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or("workflow ledger state must be string")?;
+        states.push(StepExecState::parse(s)?);
+    }
+    let ambiguous_step = v
+        .get("ambiguous_step")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    Ok(Some(WorkflowLedger {
+        states,
+        ambiguous_step,
+    }))
+}
+
 pub fn save_verified_workflow(name: &str, surface: &str, steps: &[Value], verified: bool) -> Result<PathBuf, String> {
     let clean = sanitize_macro_name(name)?;
     let dir = macros_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create macros dir: {e}"))?;
+    crate::fsutil::private_dir(&dir)?;
     let path = dir.join(format!("{clean}.json"));
     let created_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let redactor = crate::redact::Redactor::from_env();
     let sanitized: Vec<Value> = steps
         .iter()
         .map(|s| {
@@ -229,7 +303,8 @@ pub fn save_verified_workflow(name: &str, surface: &str, steps: &[Value], verifi
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            sanitize_step_for_recording(s, &sels)
+            let clean_step = sanitize_step_for_recording(s, &sels);
+            redactor.redact_step_for_recording(&clean_step)
         })
         .collect();
     let body = serde_json::to_string_pretty(&json!({
@@ -241,7 +316,7 @@ pub fn save_verified_workflow(name: &str, surface: &str, steps: &[Value], verifi
         "steps": sanitized,
     }))
     .map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("cannot write macro '{clean}': {e}"))?;
+    crate::fsutil::atomic_write(&path, body.as_bytes(), true)?;
     Ok(path)
 }
 
@@ -353,25 +428,53 @@ fn val_to_str(v: &Value) -> String {
     }
 }
 
+fn lookup_placeholder(key: &str, item: &Value, index: usize) -> Option<String> {
+    if key == "index" {
+        return Some((index + 1).to_string());
+    }
+    match item {
+        Value::Object(map) => {
+            if let Some(sub) = key.strip_prefix("item.") {
+                map.get(sub).map(val_to_str)
+            } else {
+                map.get(key).map(val_to_str)
+            }
+        }
+        other => {
+            if key == "item" || key == "value" {
+                Some(val_to_str(other))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Single-pass `{{var}}` expander: replacement values are never re-scanned.
 fn expand_str(template: &str, item: &Value, index: usize) -> String {
     if !template.contains("{{") {
         return template.to_string();
     }
-    let mut out = template.replace("{{index}}", &(index + 1).to_string());
-    match item {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let s = val_to_str(v);
-                out = out.replace(&format!("{{{{{k}}}}}"), &s);
-                out = out.replace(&format!("{{{{item.{k}}}}}"), &s);
-            }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let key = &after_open[..close];
+        if let Some(val) = lookup_placeholder(key, item, index) {
+            out.push_str(&val);
+        } else {
+            out.push_str("{{");
+            out.push_str(key);
+            out.push_str("}}");
         }
-        other => {
-            let s = val_to_str(other);
-            out = out.replace("{{item}}", &s);
-            out = out.replace("{{value}}", &s);
-        }
+        rest = &after_open[close + 2..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -483,6 +586,9 @@ pub fn resolve_playbook(a: &Value) -> Result<Playbook, String> {
 }
 
 #[cfg(test)]
+pub(crate) static MACROS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -522,6 +628,7 @@ mod tests {
 
     #[test]
     fn saves_and_replays_macro_with_items() {
+        let _g = MACROS_ENV_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!("fastuse-macros-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::env::set_var("FASTUSE_MACROS_DIR", &tmp);
@@ -576,5 +683,43 @@ mod tests {
         ledger.mark_ambiguous(0);
         assert!(!ledger.safe_to_replay(0, true));
         assert!(!ledger.safe_to_replay(1, false)); // whole ledger halted on ambiguous step
+    }
+
+    #[test]
+    fn expand_str_is_single_pass_no_double_expansion() {
+        let item = json!({"a": "{{b}}", "b": "INJECTED", "c": "ok"});
+        assert_eq!(expand_str("{{a}}", &item, 0), "{{b}}");
+        assert_eq!(expand_str("{{a}}-{{b}}-{{c}}", &item, 0), "{{b}}-INJECTED-ok");
+        assert_eq!(expand_str("{{item.a}}", &item, 0), "{{b}}");
+        assert_eq!(expand_str("{{missing}} {{unclosed", &item, 0), "{{missing}} {{unclosed");
+        assert_eq!(expand_str("#{{index}}:{{a}}", &item, 4), "#5:{{b}}");
+    }
+
+    #[test]
+    fn persists_workflow_ledger_and_redacts_saved_steps() {
+        let _g = MACROS_ENV_LOCK.lock().unwrap();
+        let store = crate::store::SqliteStore::open_in_memory().unwrap();
+        let mut ledger = WorkflowLedger::new(3);
+        ledger.mark_verified(0);
+        ledger.mark_dispatched(1);
+        ledger.mark_ambiguous(1);
+        save_ledger(&store, "led-1", "demo_wf", None, &ledger).unwrap();
+        let loaded = load_ledger(&store, "led-1").unwrap().unwrap();
+        assert_eq!(loaded.states, ledger.states);
+        assert_eq!(loaded.ambiguous_step, Some(1));
+        assert!(!loaded.safe_to_replay(2, false));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fastuse-pb-redact-{}",
+            crate::fsutil::random_hex(4).unwrap()
+        ));
+        std::env::set_var("FASTUSE_MACROS_DIR", &tmp);
+        let steps = vec![json!({"tool": "fill", "target": "Password", "text": "hunter2_secret"})];
+        save_verified_workflow("secret_wf", "browser", &steps, true).unwrap();
+        let raw = std::fs::read_to_string(tmp.join("secret_wf.json")).unwrap();
+        assert!(!raw.contains("hunter2_secret"));
+        assert!(raw.contains("[REDACTED]"));
+        std::env::remove_var("FASTUSE_MACROS_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

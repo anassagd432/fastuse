@@ -16,7 +16,7 @@ pub fn tools() -> Value {
                 "provider": {"type": "string", "enum": ["auto", "ollama", "llamacpp", "gguf", "openai", "gemini"]},
                 "model": {"type": "string", "description": "Model name (e.g. qwen2.5:7b, llama3.2, gpt-4o-mini, gemini-2.5-flash)"},
                 "gguf": {"type": "string", "description": "Local .gguf model file path (spawns llama-server automatically)"},
-                "endpoint": {"type": "string", "description": "OpenAI-compatible base URL (e.g. http://127.0.0.1:11434/v1)"},
+                "endpoint": {"type": "string", "description": "OpenAI-compatible loopback base URL only (127.0.0.1 / ::1 / [::1], e.g. http://127.0.0.1:11434/v1)"},
                 "max_turns": {"type": "integer", "description": "Max runner turns (default: 10)"}
             },
             "required": ["task"]
@@ -57,7 +57,10 @@ pub fn base_tools() -> Vec<Value> {
                    "filter":{"type":"string","description":"substring filter on returned elements"},
                    "details":{"type":"boolean","description":"include bounds @(x,y,w,h) and ids"},
                    "annotations":{"type":"boolean","description":"show scoped target highlight box with automatic cleanup"},
-                   "max_elements":{"type":"integer"}})),
+                   "max_elements":{"type":"integer"},
+                   "state_id":{"type":"string","description":"Optional per-window freshness guard ID (d-w{wid}-s{seq})"},
+                   "idempotency_key":{"type":"string","description":"Optional SHA-256 ledger key preventing duplicate side effects"},
+                   "task_id":{"type":"string","description":"Optional parent autonomous task ID"}})),
         tool("get_window_state",
             "Read window semantic UI tree (<20ms, zero screenshots/vision tokens). Use filter for large UIs or diff:true after edits.",
             json!({"window":win,"window_id":{"type":"integer"},"pid":{"type":"integer"},
@@ -85,24 +88,46 @@ pub fn base_tools() -> Vec<Value> {
                    "diff":{"type":"boolean","description":"return only changed page elements"},
                    "filter":{"type":"string","description":"substring or '|'-separated filter on returned elements"},
                    "details":{"type":"boolean","description":"include bounds, ids, and all open tabs"},
-                   "max_elements":{"type":"integer"},"text":{"type":"boolean"},"annotations":{"type":"boolean"},"timing":{"type":"boolean"}})),
+                   "max_elements":{"type":"integer"},"text":{"type":"boolean"},"annotations":{"type":"boolean"},"timing":{"type":"boolean"},
+                   "state_id":{"type":"string","description":"Optional per-tab freshness guard ID (b-t{tid}-s{seq})"},
+                   "idempotency_key":{"type":"string","description":"Optional SHA-256 ledger key preventing duplicate side effects"},
+                   "task_id":{"type":"string","description":"Optional parent autonomous task ID"}})),
         tool("browser_state",
             "Read an owned or explicitly shared tab as a live DOM snapshot as a compact semantic map (<15ms, zero screenshots). Dialogs, inputs, and <main> are prioritized automatically. Pass filter:'search|message|send' to jump straight to target controls.",
             json!({"tab":{"type":"integer"},"session_id":{"type":"string","description":"Optional named background browser session"} ,"max_elements":{"type":"integer"},"text":{"type":"boolean"},
                    "filter":{"type":"string"},"diff":{"type":"boolean"},"details":{"type":"boolean"}})),
         tool("coordinate",
-            "Execute explicit browser and desktop stages in sequence, passing extracted {{state}} variables between stages and stopping on unclear or failed transitions.",
+            "Execute explicit browser, desktop, and terminal stages in sequence, passing extracted {{state}} variables between stages and stopping on unclear or failed transitions.",
             json!({"stages":{"type":"array","items":{"type":"object","properties":{
                        "name":{"type":"string"},
-                       "kind":{"type":"string","enum":["browser","desktop"]},
+                       "kind":{"type":"string","enum":["browser","desktop","terminal"]},
                        "tab":{"type":"integer"},"session_id":{"type":"string"},
                        "window":{"type":"string"},"window_id":{"type":"integer"},"pid":{"type":"integer"},
+                       "command":{"type":"string"},"cwd":{"type":"string"},
+                       "allow_network":{"type":"boolean"},"timeout_ms":{"type":"integer"},"wait_ms":{"type":"integer"},
                        "steps":{"type":"array"},
                        "extract":{"type":"object"},
                        "verify":{"type":"object"},
                        "annotations":{"type":"boolean"}
                    },"required":["kind"]}},
                    "initial_state":{"type":"object"}})),
+        tool("terminal",
+            "Sandboxed shell execution (macOS Seatbelt strict by default, redacted stdout/stderr, process-group timeout/cancel). Policy-gated: read-only commands allowed; writes/network/overwrites require approval.",
+            json!({"action":{"type":"string","enum":["exec","poll","cancel","write_stdin","list","close"]},
+                   "command":{"type":"string"},"session_id":{"type":"string"},"operation_id":{"type":"string"},
+                   "input":{"type":"string"},"cwd":{"type":"string"},
+                   "wait_ms":{"type":"integer"},"timeout_ms":{"type":"integer"},
+                   "allow_network":{"type":"boolean"},
+                   "idempotency_key":{"type":"string"},"task_id":{"type":"string"}})),
+        tool("task",
+            "Autonomous task planner/orchestrator and durable task control. Human approvals are CLI/card-only (out-of-band). `endpoint` accepts loopback URLs only (127.0.0.1 / ::1 / [::1]).",
+            json!({"action":{"type":"string","enum":["run","plan","status","list","events","pause","resume","replan","stop","trace"]},
+                   "task_id":{"type":"string"},"goal":{"type":"string"},
+                   "provider":{"type":"string","enum":["auto","ollama","llamacpp","gguf","openai","gemini"]},
+                   "model":{"type":"string"},"gguf":{"type":"string"},
+                   "endpoint":{"type":"string","description":"Loopback URL only (127.0.0.1 / ::1 / [::1])"},
+                   "mode":{"type":"string","enum":["auto","browser","desktop","terminal","workflow"]},
+                   "budget":{"type":"object"},"note":{"type":"string"},"out_path":{"type":"string"}})),
         tool("workflow",
             "Record verified workflows with stable selectors, list saved workflows, or replay with safe exactly-once recovery.",
             json!({"action":{"type":"string","enum":["record_start","record_stop","save","replay","list","status"]},
@@ -119,6 +144,40 @@ pub fn base_tools() -> Vec<Value> {
                    "max_dim":{"type":"integer"},"quality":{"type":"integer"},"max_age_ms":{"type":"integer"}})));
     }
     list
+}
+
+/// Guide overlay helper tool schemas exposed ONLY in `live` mode (excluded from default MCP `tools()`).
+#[cfg_attr(not(feature = "realtime"), allow(dead_code))]
+pub fn live_guide_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "guide_show",
+            "description": "Show ephemeral non-blocking Guide Mode cues (halo, arrow, pin, path, pill) on desktop or an allowed browser tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "surface": {"type": "string", "enum": ["desktop", "browser"]},
+                    "tab": {"type": "integer"},
+                    "session_id": {"type": "string"},
+                    "ttl_ms": {"type": "integer"},
+                    "cues": {"type": "array", "items": {"type": "object"}}
+                },
+                "required": ["cues"]
+            }
+        }),
+        json!({
+            "name": "guide_clear",
+            "description": "Clear active Guide Mode cues on desktop or the scoped browser tab/session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "surface": {"type": "string", "enum": ["desktop", "browser", "all"]},
+                    "tab": {"type": "integer"},
+                    "session_id": {"type": "string"}
+                }
+            }
+        }),
+    ]
 }
 
 pub fn instructions(platform: &str) -> String {
@@ -138,14 +197,52 @@ mod tests {
     #[test]
     fn tools_are_well_formed() {
         let t = tools();
-        let names: Vec<&str> = t["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        let list = t["tools"].as_array().unwrap();
+        let names: Vec<&str> = list.iter().map(|x| x["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"act"));
         assert!(names.contains(&"browser_act"));
+        assert!(names.contains(&"terminal"));
+        assert!(names.contains(&"task"));
         assert!(!names.contains(&"screenshot"));
-        for tool in t["tools"].as_array().unwrap() {
+        assert!(!names.contains(&"guide_show"));
+        assert!(!names.contains(&"guide_clear"));
+        for tool in list {
             assert!(tool["description"].as_str().map_or(false, |d| !d.is_empty()));
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+        let coord = list.iter().find(|x| x["name"] == "coordinate").unwrap();
+        let kinds = coord["inputSchema"]["properties"]["stages"]["items"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(kinds.iter().any(|k| k == "terminal"));
+        for name in ["act", "browser_act"] {
+            let props = &list.iter().find(|x| x["name"] == name).unwrap()["inputSchema"]["properties"];
+            assert!(props.get("state_id").is_some());
+            assert!(props.get("idempotency_key").is_some());
+            assert!(props.get("task_id").is_some());
+        }
+    }
+
+    #[test]
+    fn task_schema_excludes_approval_and_respond_controls() {
+        let t = tools();
+        let list = t["tools"].as_array().unwrap();
+        let task = list.iter().find(|x| x["name"] == "task").unwrap();
+        let actions = task["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(!actions.iter().any(|v| v == "respond"));
+        let props = task["inputSchema"]["properties"].as_object().unwrap();
+        for forbidden in ["approval_id", "decision", "approve_tools"] {
+            assert!(!props.contains_key(forbidden), "task schema leaked `{forbidden}`");
+        }
+        assert!(task["description"].as_str().unwrap().contains("loopback"));
+        let serialized = serde_json::to_string(&t).unwrap();
+        assert!(!serialized.contains("approve_tools"));
+        let live_tools = live_guide_tools();
+        let live_names: Vec<&str> = live_tools
+            .iter()
+            .map(|x| x["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(live_names, vec!["guide_show", "guide_clear"]);
     }
 
     #[test]

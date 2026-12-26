@@ -195,8 +195,9 @@ fn spawn_llama_server(gguf_path: &str) -> Result<(String, LlamaGuard), String> {
         .map_err(|e| format!("failed to inspect local port: {e}"))?
         .port();
 
+    let ctx_size = crate::brain::provider::recommended_context_size().to_string();
     let mut child = Command::new(&server_bin)
-        .args(["-m", gguf_path, "--host", "127.0.0.1", "--port", &port.to_string(), "--jinja", "-c", "8192", "-ngl", "99"])
+        .args(["-m", gguf_path, "--host", "127.0.0.1", "--port", &port.to_string(), "--jinja", "-c", &ctx_size, "-ngl", "99"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -221,15 +222,15 @@ fn spawn_llama_server(gguf_path: &str) -> Result<(String, LlamaGuard), String> {
     Err("timed out waiting 45s for llama-server /health to become ready".into())
 }
 
-struct ResolvedTarget {
-    provider: Provider,
-    endpoint: String,
-    model: String,
-    api_key: Option<String>,
+pub(crate) struct ResolvedTarget {
+    pub(crate) provider: Provider,
+    pub(crate) endpoint: String,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<String>,
     _guard: Option<LlamaGuard>,
 }
 
-fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
+pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
     let req_prov = opts
         .provider
         .clone()
@@ -586,8 +587,10 @@ fn run_openai_compat(
     mode: &str,
     task_text: &str,
     context_hint: &str,
+    cancel: Option<&crate::control::CancelToken>,
 ) -> Result<RunOutcome, String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let redactor = crate::redact::Redactor::from_env();
     let url = format!("{}/chat/completions", target.endpoint.trim_end_matches('/'));
     let tools = openai_tools(mode);
     let sys_msg = if context_hint.is_empty() {
@@ -609,6 +612,9 @@ fn run_openai_compat(
     let mut turns = 0usize;
 
     while turns < opts.max_turns {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         turns += 1;
         let body = json!({
             "model": target.model,
@@ -627,11 +633,14 @@ fn run_openai_compat(
         let v: Value = match req.send_json(&body) {
             Ok(r) => r.into_json().map_err(|e| format!("bad JSON from {}: {e}", target.endpoint))?,
             Err(ureq::Error::Status(code, r)) => {
-                let b = r.into_string().unwrap_or_default();
+                let b = redactor.redact_str(&r.into_string().unwrap_or_default());
                 return Err(format!("HTTP {code} from {}: {}", target.endpoint, b.chars().take(500).collect::<String>()));
             }
-            Err(e) => return Err(format!("request to {} failed: {e}", target.endpoint)),
+            Err(e) => return Err(format!("request to {} failed: {}", target.endpoint, redactor.redact_str(&e.to_string()))),
         };
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         model_ms += ms;
         tin += v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
@@ -666,7 +675,7 @@ fn run_openai_compat(
                 text_content
             };
             if opts.verbose {
-                eprintln!("turn {turns}: {} ({ms:.0}ms) -> done", target.model);
+                eprintln!("turn {turns}: {} ({ms:.0}ms) -> done", redactor.redact_str(&target.model));
             }
             break;
         }
@@ -689,6 +698,9 @@ fn run_openai_compat(
         }
 
         for (cid, name, args) in parsed_calls {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let t = Instant::now();
             if matches!(name.as_str(), "act" | "browser_act" | "coordinate") {
                 first_action_dispatch_ms.get_or_insert(t_all.elapsed().as_secs_f64() * 1000.0);
@@ -705,7 +717,8 @@ fn run_openai_compat(
             let (txt, is_err) = text_of(&out);
             calls.push(name.clone());
             if opts.verbose {
-                eprintln!("turn {turns}: {name}({args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
+                let red_args = redactor.redact_json(&args);
+                eprintln!("turn {turns}: {name}({red_args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
             }
             messages.push(json!({
                 "role": "tool",
@@ -741,10 +754,12 @@ fn run_gemini(
     mode: &str,
     task_text: &str,
     context_hint: &str,
+    cancel: Option<&crate::control::CancelToken>,
 ) -> Result<RunOutcome, String> {
     let key = target.api_key.as_deref().ok_or("missing Gemini API key")?;
     let decls = gemini_tools(mode);
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let redactor = crate::redact::Redactor::from_env();
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", target.model);
     let sys_msg = if context_hint.is_empty() {
         SYSTEM.to_string()
@@ -763,6 +778,9 @@ fn run_gemini(
     let mut turns = 0usize;
 
     while turns < opts.max_turns {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         turns += 1;
         let mut body = json!({
             "systemInstruction": {"parts":[{"text": sys_msg}]},
@@ -781,7 +799,7 @@ fn run_gemini(
         let v: Value = match resp {
             Ok(r) => r.into_json().unwrap_or(Value::Null),
             Err(ureq::Error::Status(code, r)) => {
-                let b = r.into_string().unwrap_or_default();
+                let b = redactor.redact_str(&r.into_string().unwrap_or_default());
                 if code == 400 && use_think && b.to_lowercase().contains("think") {
                     use_think = false;
                     turns -= 1;
@@ -789,8 +807,11 @@ fn run_gemini(
                 }
                 return Err(format!("HTTP {code}: {}", b.chars().take(500).collect::<String>()));
             }
-            Err(e) => return Err(format!("request failed: {e}")),
+            Err(e) => return Err(format!("request failed: {}", redactor.redact_str(&e.to_string()))),
         };
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         model_ms += ms;
         tin += v["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
@@ -811,6 +832,9 @@ fn run_gemini(
         contents.push(content.clone());
         let mut resp_parts = Vec::new();
         for p in &fcs {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let fc = &p["functionCall"];
             let name = fc["name"].as_str().unwrap_or("");
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -830,7 +854,8 @@ fn run_gemini(
             let (txt, is_err) = text_of(&out);
             calls.push(name.to_string());
             if opts.verbose {
-                eprintln!("turn {turns}: {name}({args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
+                let red_args = redactor.redact_json(&args);
+                eprintln!("turn {turns}: {name}({red_args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
             }
             let mut fr = json!({"name": name, "response": if is_err { json!({"error": txt}) } else { json!({"result": txt}) }});
             if let Some(id) = fc.get("id") {
@@ -861,6 +886,17 @@ fn run_gemini(
 }
 
 pub fn execute(srv: &mut crate::server::Server, opts: &RunOpts) -> Result<RunOutcome, String> {
+    execute_with_cancel(srv, opts, None)
+}
+
+pub fn execute_with_cancel(
+    srv: &mut crate::server::Server,
+    opts: &RunOpts,
+    cancel: Option<&crate::control::CancelToken>,
+) -> Result<RunOutcome, String> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     if let Some(det) = try_deterministic_route(srv, opts) {
         return det;
     }
@@ -900,9 +936,9 @@ pub fn execute(srv: &mut crate::server::Server, opts: &RunOpts) -> Result<RunOut
     let context_hint = ctx_parts.join(" | ");
 
     let mut outcome = match target.provider {
-        Provider::Gemini => run_gemini(srv, &target, opts, mode, task_text, &context_hint),
+        Provider::Gemini => run_gemini(srv, &target, opts, mode, task_text, &context_hint, cancel),
         Provider::Ollama | Provider::LlamaCpp | Provider::OpenAiCompat => {
-            run_openai_compat(srv, &target, opts, mode, task_text, &context_hint)
+            run_openai_compat(srv, &target, opts, mode, task_text, &context_hint, cancel)
         }
     }?;
     outcome.model_setup_ms = setup_ms;

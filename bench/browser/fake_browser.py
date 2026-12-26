@@ -52,7 +52,16 @@ with tempfile.TemporaryDirectory(prefix="fastuse-fake-host-") as data_dir:
     threading.Thread(target=fake_extension, daemon=True).start()
     time.sleep(0.5)
 
-    m = MCP([exe], env)
+    # Default MCP server is fail-closed: mutating browser_act must be denied without --approve-tools.
+    m_deny = MCP([exe], env)
+    _, deny_txt, _, deny_err = m_deny.call(
+        "browser_act",
+        {"steps": [{"tool": "click", "target": "Go"}], "observe": False},
+    )
+    m_deny.close()
+    assert deny_err, f"expected fail-closed denial without --approve-tools, got: {deny_txt}"
+
+    m = MCP([exe, "--approve-tools"], env)
     ms, text, _, is_err = m.call("browser_state", {"details": True})
     print(f"first browser_state: {ms:.1f} ms, error={is_err}")
     print(text)

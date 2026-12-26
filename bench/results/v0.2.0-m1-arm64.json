@@ -1,0 +1,56 @@
+{
+  "version": "0.2.0-rc (feat/v0.2)",
+  "baseline_commit": "4bda04e",
+  "captured_at": "2026-12-26T09:44:43.870168+00:00",
+  "host": {
+    "os": "macOS-27.4-arm64-arm-64bit",
+    "arch": "arm64",
+    "disk_free_bytes": 14401454080,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+  },
+  "release_binaries_bytes": {
+    "baseline_v0_1_2_installed": 3217088,
+    "no_default_features_pre_memfix": 3868800,
+    "default_runner": 5732032,
+    "all_features_runner_realtime_pre_memfix": 6049392
+  },
+  "tests": {
+    "no_default_features_pre_memfix": "93 passed; 0 failed (0.58s)",
+    "default_runner_parallel": "101 passed; 0 failed (0.90s)",
+    "all_features_parallel": "120 passed; 0 failed (0.58s)",
+    "fake_browser_py": "PASS (default deny verified; --approve-tools browser_act=0.7ms, 1 progress event, 20 reads p50=0.8ms max=0.9ms, host_rc=0, leftover_hosts=0)"
+  },
+  "doctor": {
+    "accessibility": "granted",
+    "screen_recording": "granted",
+    "seatbelt_sandbox": "ok",
+    "sqlite_task_store": "ok (173048 B)",
+    "policy_config": "ok"
+  },
+  "seatbelt_startup_overhead": {
+    "usr_bin_true": {
+      "n": 15,
+      "p50_ms": 3.18,
+      "p95_ms": 3.37,
+      "min_ms": 2.91,
+      "max_ms": 4.15
+    },
+    "sandbox_exec_usr_bin_true": {
+      "n": 15,
+      "p50_ms": 14.95,
+      "p95_ms": 15.26,
+      "min_ms": 14.79,
+      "max_ms": 15.28
+    },
+    "delta_p50_ms": 11.77
+  },
+  "unverified_locally": [
+    "Windows 11 runtime (Job Object + CreateRestrictedToken, Win32 overlay/audio, install.ps1)",
+    "Live cloud OpenAI Realtime / Gemini Live API keys",
+    "Live Playwright background_regression.py against rebuilt binary",
+    "macOS screencapture onto pre-created empty 0o600 TempCapture file",
+    "Remote GitHub Actions CI (macos-latest billing lock)",
+    "Xcode xcrun license plist inside strict Seatbelt (/usr/bin/git, /usr/bin/python3 exit 69; /opt/homebrew/bin/node works via absolute path)",
+    "cargo clippy --all-targets --locked -- -D warnings (63 style lints: unnecessary_map_or / type_complexity)"
+  ]
+}

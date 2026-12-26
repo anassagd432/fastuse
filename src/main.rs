@@ -1,7 +1,7 @@
+mod brain;
 mod browser;
 mod control;
 mod coordinator;
-#[allow(dead_code)]
 mod fsutil;
 mod imaging;
 mod metrics;
@@ -9,22 +9,20 @@ mod metrics;
 mod overlay;
 mod platform;
 mod playbook;
-#[allow(dead_code)]
 mod policy;
-#[allow(dead_code)]
+#[cfg(feature = "realtime")]
+mod realtime;
 mod redact;
 #[cfg(feature = "runner")]
 mod runner;
 mod server;
 mod setup;
-#[allow(dead_code)]
 mod state_guard;
-#[allow(dead_code)]
 mod store;
+mod terminal;
 mod tools;
-#[allow(dead_code)]
 mod trace;
-#[cfg(feature = "runner")]
+#[cfg(any(feature = "runner", feature = "realtime"))]
 mod voice;
 
 use std::io::{BufRead, Write};
@@ -35,6 +33,144 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::control::{CancelToken, ProgressEvent, ProgressSink, RequestRegistry};
+use crate::store::TaskStore;
+use crate::terminal::SandboxMode;
+
+struct GlobalOpts {
+    approve_tools: bool,
+    policy_path: Option<PathBuf>,
+    sandbox_mode: SandboxMode,
+    workspace_root: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+fn parse_global_opts(raw: &[String]) -> Result<GlobalOpts, String> {
+    let mut approve_tools = false;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut sandbox_mode = SandboxMode::Strict;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut rest = Vec::with_capacity(raw.len());
+    if let Some(first) = raw.first() {
+        rest.push(first.clone());
+    }
+    let mut i = 1usize;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--approve-tools" => approve_tools = true,
+            "--policy" => {
+                i += 1;
+                let p = raw.get(i).ok_or("--policy requires a file path")?;
+                policy_path = Some(PathBuf::from(p));
+            }
+            "--sandbox" => {
+                i += 1;
+                let s = raw.get(i).ok_or("--sandbox requires strict|auto|off")?;
+                sandbox_mode = SandboxMode::parse(s)?;
+            }
+            "--workspace" => {
+                i += 1;
+                let w = raw.get(i).ok_or("--workspace requires a directory path")?;
+                workspace_root = Some(PathBuf::from(w));
+            }
+            _ => rest.push(raw[i].clone()),
+        }
+        i += 1;
+    }
+    Ok(GlobalOpts {
+        approve_tools,
+        policy_path,
+        sandbox_mode,
+        workspace_root,
+        args: rest,
+    })
+}
+
+#[cfg(unix)]
+mod signal_teardown {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+
+    use crate::browser::{self, ActiveRequestSlot};
+    use crate::control::TaskRegistry;
+    use crate::terminal::TerminalPool;
+
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    static PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_signal(_sig: i32) {
+        let fd = PIPE_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b: u8 = 1;
+            // Async-signal-safe: single 1-byte pipe write only (no mutexes, allocs, or dispatch).
+            unsafe {
+                let _ = write(fd, &b as *const u8, 1);
+            }
+        }
+    }
+
+    pub fn install(
+        terminal: Arc<TerminalPool>,
+        tasks: Arc<TaskRegistry>,
+        active_browser: ActiveRequestSlot,
+    ) {
+        let mut fds = [0i32; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        let rfd = fds[0];
+        let wfd = fds[1];
+        PIPE_WRITE_FD.store(wfd, Ordering::SeqCst);
+        unsafe {
+            signal(SIGINT, handle_signal);
+            signal(SIGTERM, handle_signal);
+        }
+        let _ = std::thread::Builder::new()
+            .name("fu-sig-teardown".into())
+            .spawn(move || {
+                let mut byte = 0u8;
+                loop {
+                    let n = unsafe { read(rfd, &mut byte as *mut u8, 1) };
+                    if n > 0 {
+                        break;
+                    }
+                    if n == 0 {
+                        return;
+                    }
+                    // Retry on EINTR
+                }
+                tasks.stop_all("signal shutdown");
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let _ = crate::overlay::clear_all_sync(250);
+                }
+                terminal.close_all();
+                let active_req = active_browser.lock().ok().and_then(|g| g.clone());
+                if let Some((rid, sid)) = active_req {
+                    let _ = browser::cancel_request(Some(&rid), sid.as_deref());
+                }
+                std::process::exit(130);
+            });
+    }
+}
+
+fn install_panic_overlay_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let _ = crate::overlay::clear_all_sync(250);
+        }
+        default_hook(info);
+    }));
+}
 
 fn print_help() {
     println!(
@@ -52,12 +188,21 @@ fastuse browser-open [flags] [url] Launch Chromium browser with fastuse extensio
 fastuse browser-uninstall          Remove native messaging registration\n  \
 fastuse models                     Inspect local Ollama / llama-server (GGUF) backends\n  \
 fastuse run [opts] \"task\"          Run autonomous task via Ollama, GGUF, OpenAI, or Gemini\n      \
+--approve-tools                Allow non-overwrite tool actions without prompt (CLI only)\n      \
+--policy <path>                Load JSON policy config file\n      \
+--sandbox <strict|auto|off>    Terminal sandbox mode (default: strict)\n      \
 --provider <name>              auto | ollama | gguf | llamacpp | openai | gemini\n      \
 --model <name>                 Model ID (e.g. qwen2.5:7b, llama3.2, gpt-4o-mini)\n      \
---mode <mode>                  auto | browser | desktop | workflow\n      \
+--mode <mode>                  auto | browser | desktop | terminal | workflow\n      \
 --workflow <name>              Run a saved workflow deterministically\n      \
+--budget '<json>'              Override task budget limits\n      \
+--resume <task_id>             Resume an interrupted task\n      \
+--trace <path>                 Export offline HTML trace after completion\n      \
 --gguf <path>                  Local .gguf model path (spawns llama-server)\n      \
---endpoint <url>               Custom OpenAI-compatible base URL\n  \
+--endpoint <url>               Custom OpenAI-compatible loopback base URL\n  \
+fastuse task <action> [id] [flags] Manage tasks (list|status|events|pause|resume|replan|stop|trace|plan|run|respond)\n  \
+fastuse trace <task_id> [--out p] [--open] Export self-contained offline HTML task trace\n  \
+fastuse live [opts]                Live duplex voice/vision companion (requires --features realtime)\n  \
 fastuse voice --stt-provider <p>   Push-to-talk voice session (openai | whisper-cpp | gemini | command)\n  \
 fastuse report [--json] [--html]   Show combined browser + desktop p50/p95 metrics report\n  \
 fastuse dashboard [--out path]     Generate combined HTML performance dashboard\n  \
@@ -160,6 +305,390 @@ fn handle_report_cmd(args: &[String]) -> i32 {
     0
 }
 
+fn open_path(dest: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", &dest.display().to_string()])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dest).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(dest).spawn();
+}
+
+fn handle_trace_cmd(srv: &server::Server, args: &[String]) -> i32 {
+    let Some(task_id) = args.first().filter(|a| !a.starts_with('-')) else {
+        eprintln!("usage: fastuse trace <task_id> [--out path] [--open]");
+        return 2;
+    };
+    let mut out_path: Option<PathBuf> = None;
+    let mut open_after = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_path = Some(PathBuf::from(p));
+                }
+            }
+            "--open" => open_after = true,
+            other => {
+                eprintln!("fastuse trace: unknown option '{other}'");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let dest = out_path.unwrap_or_else(|| browser::data_dir().join("traces").join(format!("{task_id}.html")));
+    match trace::export_trace_to_file(srv.store().as_ref(), task_id, srv.redactor().as_ref(), &dest) {
+        Ok(sha) => {
+            println!("Trace written to {} (sha256={sha})", dest.display());
+            if open_after {
+                open_path(&dest);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("fastuse trace: {e}");
+            1
+        }
+    }
+}
+
+fn handle_task_cmd(srv: &mut server::Server, args: &[String]) -> i32 {
+    let action = args.first().map(String::as_str).unwrap_or("list");
+    if action == "respond" {
+        // Out-of-band human approval lives EXCLUSIVELY on the CLI, never MCP.
+        let Some(approval_id) = args.get(1).filter(|s| !s.starts_with('-')) else {
+            eprintln!("usage: fastuse task respond <approval_id> --decision approve|approve-task|deny [--task <id>]");
+            return 2;
+        };
+        let mut decision = None::<String>;
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--decision" => {
+                    i += 1;
+                    decision = args.get(i).cloned();
+                }
+                "--task" => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let outcome = match decision.as_deref() {
+            Some("approve" | "approved_once") => "approved_once",
+            Some("approve-task" | "approved_task_scope") => "approved_task_scope",
+            Some("deny" | "denied") => "denied",
+            _ => {
+                eprintln!("--decision must be approve, approve-task, or deny");
+                return 2;
+            }
+        };
+        return match srv.store().record_approval_outcome(approval_id, outcome, "cli", fsutil::now_ms()) {
+            Ok(()) => {
+                println!("{}", json!({"approval_id": approval_id, "outcome": outcome, "decided_by": "cli"}));
+                0
+            }
+            Err(e) => {
+                eprintln!("fastuse task respond: {e}");
+                1
+            }
+        };
+    }
+    if action == "trace" {
+        return handle_trace_cmd(srv, &args[1..]);
+    }
+    let mut payload = json!({"action": action});
+    let mut i = 1usize;
+    if let Some(pos) = args.get(1).filter(|s| !s.starts_with('-')) {
+        match action {
+            "run" | "plan" => payload["goal"] = json!(pos),
+            _ => payload["task_id"] = json!(pos),
+        }
+        i = 2;
+    }
+    while i < args.len() {
+        match args[i].as_str() {
+            "--goal" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["goal"] = json!(v);
+                }
+            }
+            "--note" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["note"] = json!(v);
+                }
+            }
+            "--provider" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["provider"] = json!(v);
+                }
+            }
+            "--model" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["model"] = json!(v);
+                }
+            }
+            "--gguf" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["gguf"] = json!(v);
+                }
+            }
+            "--endpoint" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["endpoint"] = json!(v);
+                }
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["mode"] = json!(v);
+                }
+            }
+            "--budget" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if let Ok(b) = serde_json::from_str::<Value>(v) {
+                        payload["budget"] = b;
+                    } else {
+                        eprintln!("fastuse task: invalid --budget JSON");
+                        return 2;
+                    }
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    payload["out_path"] = json!(v);
+                }
+            }
+            other => {
+                eprintln!("fastuse task: unknown option '{other}'");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let res = srv.call("task", &payload);
+    if let Some(items) = res.get("content").and_then(Value::as_array) {
+        for item in items {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                println!("{t}");
+            }
+        }
+    }
+    if res.get("isError").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 }
+}
+
+fn try_fast_path_control(
+    name: &str,
+    args: &Value,
+    store: &Arc<store::SqliteStore>,
+    terminal: &Arc<terminal::TerminalPool>,
+    tasks: &Arc<control::TaskRegistry>,
+    redactor: &Arc<redact::Redactor>,
+) -> Option<Value> {
+    let ok_text = |s: String| json!({"content":[{"type":"text","text":s}]});
+    let err_text = |s: String| json!({"content":[{"type":"text","text":s}],"isError":true});
+    match name {
+        "terminal" => match args.get("action").and_then(Value::as_str).unwrap_or("") {
+            "list" => {
+                let list: Vec<Value> = terminal
+                    .list()
+                    .into_iter()
+                    .map(|i| {
+                        json!({
+                            "session_id": i.session_id,
+                            "sandbox_mode": i.key.sandbox_mode.as_str(),
+                            "workspace_root": i.key.workspace_root.display().to_string(),
+                            "allow_network": i.key.allow_network,
+                            "sandbox_active": i.sandbox_active,
+                            "alive": i.alive,
+                            "busy": i.busy,
+                            "idle_ms": i.idle_ms,
+                        })
+                    })
+                    .collect();
+                Some(ok_text(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())))
+            }
+            "poll" => {
+                let Some(op_id) = args.get("operation_id").and_then(Value::as_str) else {
+                    return Some(err_text("terminal poll requires `operation_id`".into()));
+                };
+                let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
+                Some(match terminal.poll(op_id, wait_ms, Some(redactor.as_ref())) {
+                    Ok(r) => ok_text(
+                        serde_json::to_string_pretty(&json!({
+                            "session_id": r.session_id,
+                            "operation_id": r.operation_id,
+                            "status": r.status.as_str(),
+                            "exit_code": r.exit_code,
+                            "stdout": r.stdout,
+                            "stderr": r.stderr,
+                            "elapsed_ms": r.elapsed_ms,
+                            "sandbox_active": r.sandbox_active,
+                        }))
+                        .unwrap_or_default(),
+                    ),
+                    Err(e) => err_text(redactor.redact_str(&e)),
+                })
+            }
+            "cancel" => {
+                let Some(op_id) = args.get("operation_id").and_then(Value::as_str) else {
+                    return Some(err_text("terminal cancel requires `operation_id`".into()));
+                };
+                Some(match terminal.cancel(op_id, "cancelled via fast-path") {
+                    Ok(r) => ok_text(json!({"operation_id": r.operation_id, "status": r.status.as_str()}).to_string()),
+                    Err(e) => err_text(redactor.redact_str(&e)),
+                })
+            }
+            _ => None,
+        },
+        "task" => {
+            if args.get("approval_id").is_some()
+                || args.get("decision").is_some()
+                || args.get("approve_tools").is_some()
+            {
+                return Some(err_text(
+                    "approval controls are forbidden on MCP task tool; use CLI `fastuse task respond`".into(),
+                ));
+            }
+            match args.get("action").and_then(Value::as_str).unwrap_or("") {
+                "list" => Some(match store.list_tasks(50) {
+                    Ok(ts) => {
+                        let out: Vec<Value> = ts
+                            .into_iter()
+                            .map(|t| {
+                                json!({
+                                    "task_id": t.task_id,
+                                    "title": redactor.redact_str(&t.title),
+                                    "state": t.state.as_str(),
+                                    "error": t.error.map(|e| redactor.redact_str(&e)),
+                                    "updated_at_ms": t.updated_at_ms,
+                                })
+                            })
+                            .collect();
+                        ok_text(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()))
+                    }
+                    Err(e) => err_text(redactor.redact_str(&e)),
+                }),
+                "status" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task status requires `task_id`".into()));
+                    };
+                    Some(match store.get_task(tid) {
+                        Ok(Some(t)) => {
+                            let steps = store.list_steps(tid).map(|v| v.len()).unwrap_or(0);
+                            let live = tasks.get(tid).map(|c| c.state().as_str().to_string());
+                            ok_text(
+                                serde_json::to_string_pretty(&json!({
+                                    "task_id": t.task_id,
+                                    "title": redactor.redact_str(&t.title),
+                                    "state": t.state.as_str(),
+                                    "live_state": live,
+                                    "steps": steps,
+                                    "error": t.error.map(|e| redactor.redact_str(&e)),
+                                    "updated_at_ms": t.updated_at_ms,
+                                }))
+                                .unwrap_or_default(),
+                            )
+                        }
+                        Ok(None) => err_text(format!("task not found: {tid}")),
+                        Err(e) => err_text(redactor.redact_str(&e)),
+                    })
+                }
+                "events" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task events requires `task_id`".into()));
+                    };
+                    Some(match store.list_events(tid) {
+                        Ok(evs) => {
+                            let out: Vec<Value> = evs
+                                .into_iter()
+                                .map(|e| {
+                                    json!({
+                                        "event_id": e.event_id,
+                                        "step_id": e.step_id,
+                                        "kind": e.kind,
+                                        "payload": redactor.redact_str(&e.payload_json),
+                                        "ts_ms": e.ts_ms,
+                                    })
+                                })
+                                .collect();
+                            ok_text(serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".into()))
+                        }
+                        Err(e) => err_text(redactor.redact_str(&e)),
+                    })
+                }
+                "pause" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task pause requires `task_id`".into()));
+                    };
+                    Some(ok_text(json!({"task_id": tid, "paused": tasks.pause(tid)}).to_string()))
+                }
+                "resume" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task resume requires `task_id`".into()));
+                    };
+                    if tasks.resume(tid) {
+                        Some(ok_text(json!({"task_id": tid, "resumed": true}).to_string()))
+                    } else {
+                        None // Let worker thread resume interrupted task from SQLite.
+                    }
+                }
+                "stop" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task stop requires `task_id`".into()));
+                    };
+                    let note = args.get("note").and_then(Value::as_str).unwrap_or("stopped via MCP");
+                    Some(ok_text(json!({"task_id": tid, "stopped": tasks.stop(tid, note)}).to_string()))
+                }
+                "replan" => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task replan requires `task_id`".into()));
+                    };
+                    let note = args
+                        .get("note")
+                        .or_else(|| args.get("goal"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("replan");
+                    if tasks.redirect(tid, note) {
+                        Some(ok_text(json!({"task_id": tid, "redirected": true}).to_string()))
+                    } else {
+                        None // Let worker thread spawn child replan task.
+                    }
+                }
+                "trace" if args.get("out_path").is_none() => {
+                    let Some(tid) = args.get("task_id").and_then(Value::as_str) else {
+                        return Some(err_text("task trace requires `task_id`".into()));
+                    };
+                    Some(match trace::export_task_trace_html(store.as_ref(), tid, redactor.as_ref()) {
+                        Ok(html) => ok_text(
+                            json!({"task_id": tid, "bytes": html.len(), "csp": trace::TRACE_CSP}).to_string(),
+                        ),
+                        Err(e) => err_text(redactor.redact_str(&e)),
+                    })
+                }
+                "respond" => Some(err_text(
+                    "task(respond) is forbidden via MCP; use CLI `fastuse task respond` out-of-band".into(),
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn id_key(v: &Value) -> String {
     match v {
         Value::String(s) => format!("s:{s}"),
@@ -220,24 +749,91 @@ fn main() {
 }
 
 fn app(p: Box<dyn platform::Platform>) -> i32 {
-    let mut srv = server::Server::new(p);
+    install_panic_overlay_hook();
+    let raw_argv: Vec<String> = std::env::args().collect();
+    let gopts = match parse_global_opts(&raw_argv) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("fastuse: {e}");
+            return 2;
+        }
+    };
+    let argv = gopts.args;
+    let srv_cfg = server::ServerConfig {
+        approve_tools: gopts.approve_tools,
+        policy_path: gopts.policy_path.clone(),
+        sandbox_mode: gopts.sandbox_mode,
+        workspace_root: gopts.workspace_root.clone(),
+        store_path: None,
+    };
+    let mut srv = match server::Server::with_config(p, srv_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fastuse: {e}");
+            return 1;
+        }
+    };
     let instructions = tools::instructions(srv.platform_name());
+    let shared_browser_slot: browser::ActiveRequestSlot = Arc::new(Mutex::new(None));
+    #[cfg(unix)]
+    signal_teardown::install(srv.terminal(), srv.tasks(), shared_browser_slot.clone());
 
-    if std::env::args().nth(1).as_deref() == Some("doctor") {
-        println!("{}\n{}", srv.doctor(), browser::doctor());
+    let sub = argv.get(1).map(String::as_str);
+    if sub == Some("doctor") {
+        let seatbelt = match terminal::probe_seatbelt() {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("unavailable ({e})"),
+        };
+        let sqlite_ok = match srv.store().list_tasks(1) {
+            Ok(_) => format!("ok ({} B)", srv.store().db_size_bytes()),
+            Err(e) => format!("error ({e})"),
+        };
+        let policy_ok = match server::load_policy_config(
+            gopts.policy_path.as_deref(),
+            gopts.approve_tools,
+            gopts.workspace_root.as_deref(),
+        ) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("error ({e})"),
+        };
+        println!(
+            "{}\n{}\nSecurity & Store:\n  seatbelt sandbox: {seatbelt}\n  sqlite task store: {sqlite_ok}\n  policy config: {policy_ok}",
+            srv.doctor(),
+            browser::doctor()
+        );
         return 0;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("demo") {
+    if sub == Some("demo") {
         srv.demo();
         return 0;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("call") {
-        let name = std::env::args().nth(2).unwrap_or_default();
-        let raw = std::env::args().nth(3).unwrap_or_else(|| "{}".into());
-        let args: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-        let res = srv.call(&name, &args);
+    if sub == Some("trace") {
+        return handle_trace_cmd(&srv, &argv[2..]);
+    }
+
+    if sub == Some("task") {
+        return handle_task_cmd(&mut srv, &argv[2..]);
+    }
+
+    if sub == Some("live") {
+        #[cfg(feature = "realtime")]
+        {
+            return srv.run_live_cli(&argv[2..]);
+        }
+        #[cfg(not(feature = "realtime"))]
+        {
+            eprintln!("fastuse live requires rebuilding with `--features realtime`");
+            return 1;
+        }
+    }
+
+    if sub == Some("call") {
+        let name = argv.get(2).map(String::as_str).unwrap_or_default();
+        let raw = argv.get(3).map(String::as_str).unwrap_or("{}");
+        let args: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+        let res = srv.call(name, &args);
         if let Some(items) = res.get("content").and_then(|c| c.as_array()) {
             for item in items {
                 if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
@@ -252,9 +848,9 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
         return if res.get("isError").and_then(|b| b.as_bool()).unwrap_or(false) { 1 } else { 0 };
     }
 
-    if std::env::args().nth(1).as_deref() == Some("coordinate") {
-        let raw = std::env::args().nth(2).unwrap_or_else(|| "{}".into());
-        let args: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    if sub == Some("coordinate") {
+        let raw = argv.get(2).map(String::as_str).unwrap_or("{}");
+        let args: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         let res = srv.call("coordinate", &args);
         if let Some(items) = res.get("content").and_then(|c| c.as_array()) {
             for item in items {
@@ -268,20 +864,70 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
 
     #[cfg(feature = "runner")]
     {
-        let argv: Vec<String> = std::env::args().collect();
-        if argv.get(1).map(|s| s.as_str()) == Some("run") {
-            return runner::run(&mut srv, &argv[2..]);
+        if sub == Some("run") {
+            let run_args = &argv[2..];
+            let has_task_flags = run_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--budget" | "--resume" | "--trace"));
+            if has_task_flags {
+                let mut action = "run".to_string();
+                let mut task_args = vec![];
+                let mut resume_id = None::<String>;
+                let mut trace_out = None::<PathBuf>;
+                let mut i = 0usize;
+                while i < run_args.len() {
+                    match run_args[i].as_str() {
+                        "--resume" => {
+                            i += 1;
+                            action = "resume".to_string();
+                            resume_id = run_args.get(i).cloned();
+                        }
+                        "--trace" => {
+                            i += 1;
+                            trace_out = run_args.get(i).map(PathBuf::from);
+                        }
+                        other => task_args.push(other.to_string()),
+                    }
+                    i += 1;
+                }
+                let mut forwarded = vec![action];
+                if let Some(rid) = resume_id {
+                    forwarded.push(rid);
+                }
+                forwarded.extend(task_args);
+                let rc = handle_task_cmd(&mut srv, &forwarded);
+                if let Some(dest) = trace_out {
+                    if let Ok(tasks) = srv.store().list_tasks(1) {
+                        if let Some(last) = tasks.first() {
+                            let _ = trace::export_trace_to_file(
+                                srv.store().as_ref(),
+                                &last.task_id,
+                                srv.redactor().as_ref(),
+                                &dest,
+                            );
+                        }
+                    }
+                }
+                return rc;
+            }
+            return runner::run(&mut srv, run_args);
         }
-        if argv.get(1).map(|s| s.as_str()) == Some("voice") {
+        if sub == Some("voice") {
             return voice::run_cli(&mut srv, &argv[2..]);
         }
     }
 
-    // Async MCP JSON-RPC dispatcher supporting live cancellation (`notifications/cancelled`)
-    // and step-level `notifications/progress` streaming.
+    // Async MCP JSON-RPC dispatcher supporting live cancellation (`notifications/cancelled`),
+    // reader-thread fast-path control ops, and step-level `notifications/progress` streaming.
     let registry = Arc::new(RequestRegistry::default());
-    let (tx, rx) = mpsc::channel::<(Value, CancelToken, Instant)>();
+    let (tx, rx) = mpsc::channel::<(Value, CancelToken, Instant, browser::ActiveRequestSlot)>();
+    let out = Arc::new(Mutex::new(std::io::stdout()));
     let reg_reader = registry.clone();
+    let out_reader = out.clone();
+    let store_reader = srv.store();
+    let term_reader = srv.terminal();
+    let tasks_reader = srv.tasks();
+    let red_reader = srv.redactor();
 
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -308,38 +954,76 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                 continue;
             }
             let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let call_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let call_args = params.get("arguments").cloned().unwrap_or(json!({}));
+
+            // Fast-path non-UI control ops directly on the reader thread (never blocked behind UI/browser work).
+            if method == "tools/call" {
+                if let Some(res) = try_fast_path_control(
+                    &call_name,
+                    &call_args,
+                    &store_reader,
+                    &term_reader,
+                    &tasks_reader,
+                    &red_reader,
+                ) {
+                    if let Ok(mut w) = out_reader.lock() {
+                        let _ = writeln!(w, "{}", json!({"jsonrpc":"2.0","id":id,"result":res}));
+                        let _ = w.flush();
+                    }
+                    continue;
+                }
+            }
+
             let token = CancelToken::new();
-            let call_name = req
-                .get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .to_string();
-            let session_id = req
-                .get("params")
-                .and_then(|p| p.get("arguments"))
-                .and_then(|a| a.get("session_id"))
-                .and_then(|s| s.as_str())
-                .map(String::from);
-            let cancel_hook: Option<Box<dyn Fn(&str) + Send>> = if matches!(call_name.as_str(), "browser_act" | "coordinate") {
-                Some(Box::new(move |_| {
-                    let sid = session_id.clone();
-                    std::thread::spawn(move || {
-                        let _ = browser::cancel_request(None, sid.as_deref());
-                    });
-                }))
-            } else {
-                None
+            let req_slot: browser::ActiveRequestSlot = Arc::new(Mutex::new(None));
+            let slot_for_hook = req_slot.clone();
+            let session_id = call_args.get("session_id").and_then(|s| s.as_str()).map(String::from);
+            let op_id = call_args.get("operation_id").and_then(|s| s.as_str()).map(String::from);
+            let task_id = call_args.get("task_id").and_then(|s| s.as_str()).map(String::from);
+            let term_c = term_reader.clone();
+            let tasks_c = tasks_reader.clone();
+
+            let cancel_hook: Option<Box<dyn Fn(&str) + Send>> = match call_name.as_str() {
+                "browser_act" | "coordinate" | "task" | "act" | "terminal" => {
+                    let cname = call_name.clone();
+                    Some(Box::new(move |reason| {
+                        // Never call browser::cancel_request(None, None)!
+                        if matches!(cname.as_str(), "browser_act" | "coordinate" | "task") {
+                            let active = slot_for_hook.lock().ok().and_then(|g| g.clone());
+                            if let Some((rid, sid)) = active {
+                                std::thread::spawn(move || {
+                                    let _ = browser::cancel_request(Some(&rid), sid.as_deref());
+                                });
+                            } else if let Some(sid) = session_id.clone() {
+                                std::thread::spawn(move || {
+                                    let _ = browser::cancel_request(None, Some(&sid));
+                                });
+                            }
+                        }
+                        if cname == "task" {
+                            if let Some(ref tid) = task_id {
+                                tasks_c.stop(tid, reason);
+                            }
+                        }
+                        if cname == "terminal" {
+                            if let Some(ref oid) = op_id {
+                                let _ = term_c.cancel(oid, reason);
+                            }
+                        }
+                    }))
+                }
+                _ => None,
             };
             reg_reader.register(id_key(&id), token.clone(), cancel_hook);
-            if tx.send((req, token, Instant::now())).is_err() {
+            if tx.send((req, token, Instant::now(), req_slot)).is_err() {
                 break;
             }
         }
     });
 
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    while let Ok((req, token, arrived_at)) = rx.recv() {
+    while let Ok((req, token, arrived_at, req_slot)) = rx.recv() {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let key = id_key(&id);
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -384,8 +1068,18 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                         }) as ProgressSink
                     });
                 let arrival_ms = arrived_at.elapsed().as_secs_f64() * 1000.0;
-                let mut res = srv.call_with_ctrl(name, &args, Some(&token), progress_sink.as_ref());
-                res["_meta"]["fastuse"]["arrival_ms"] = json!(arrival_ms);
+                // Mirror active browser slot to signal teardown watcher as well.
+                let mirror_slot = req_slot.clone();
+                srv.set_active_browser_req(Some(req_slot));
+                let res = srv.call_with_opts(name, &args, Some(&token), progress_sink.as_ref(), Some(arrival_ms));
+                srv.set_active_browser_req(None);
+                if let Ok(mut g) = shared_browser_slot.lock() {
+                    if let Ok(mg) = mirror_slot.lock() {
+                        *g = mg.clone();
+                    } else {
+                        *g = None;
+                    }
+                }
                 res
             }
             "ping" => json!({}),

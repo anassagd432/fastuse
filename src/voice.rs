@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -165,6 +165,117 @@ pub fn encode_wav(pcm: &[u8], sample_rate: u32, channels: u16, bits_per_sample: 
     out
 }
 
+/// Split an STT command line into fixed argv tokens without invoking any shell.
+///
+/// Prevents shell metacharacter injection (`;`, `&&`, `|`, `$(...)`, `` ` ``) because
+/// tokens are passed directly to `Command::new(&argv[0]).args(&argv[1..])`.
+pub fn split_command_argv(cmd: &str) -> Result<Vec<String>, String> {
+    let mut argv = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    return Err("unterminated escape in --stt-cmd".into());
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' if !cfg!(windows) => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    has_token = true;
+                } else {
+                    return Err("unterminated escape in --stt-cmd".into());
+                }
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    argv.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return Err("unclosed quote in --stt-cmd".into());
+    }
+    if has_token {
+        argv.push(cur);
+    }
+    if argv.is_empty() {
+        return Err("--stt-cmd cannot be empty".into());
+    }
+    Ok(argv)
+}
+
+/// RAII guard guaranteeing `overlay::set_banner_override(None)` runs on scope exit.
+pub struct BannerGuard {
+    active: bool,
+}
+
+impl BannerGuard {
+    pub fn new(enabled: bool) -> Self {
+        Self { active: enabled }
+    }
+
+    pub fn set(&mut self, text: impl Into<String>) {
+        if self.active {
+            crate::overlay::set_banner_override(Some(text.into()));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if self.active {
+            crate::overlay::set_banner_override(None);
+        }
+    }
+}
+
+impl Drop for BannerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::overlay::set_banner_override(None);
+        }
+    }
+}
+
 pub struct ProviderTranscriber {
     pub provider: SttProvider,
     pub model: Option<String>,
@@ -173,29 +284,45 @@ pub struct ProviderTranscriber {
 
 impl Transcriber for ProviderTranscriber {
     fn transcribe(&self, wav_bytes: &[u8]) -> Result<String, String> {
+        let redactor = crate::redact::Redactor::from_env();
         match &self.provider {
             SttProvider::Mock(text) => Ok(text.clone()),
             SttProvider::Command(cmd) => {
-                let tmp = std::env::temp_dir().join(format!("fastuse-ptt-{}.wav", std::process::id()));
-                std::fs::write(&tmp, wav_bytes).map_err(|e| format!("cannot write temp wav: {e}"))?;
-                #[cfg(windows)]
-                let out = {
-                    use std::os::windows::process::CommandExt;
-                    Command::new("cmd")
-                        .raw_arg(format!("/d /c {cmd} \"{}\"", tmp.display()))
-                        .output()
-                };
-                #[cfg(not(windows))]
-                let out = Command::new("sh")
-                    .args(["-c", &format!("{cmd} \"{}\"", tmp.display())])
-                    .output();
-                let _ = std::fs::remove_file(&tmp);
-                let out = out.map_err(|e| format!("STT command failed: {e}"))?;
+                let argv = split_command_argv(cmd)?;
+                let tmp_dir = crate::fsutil::private_temp_dir()?;
+                let (mut file, guard) =
+                    crate::fsutil::create_private_temp(&tmp_dir, "fastuse-ptt-", ".wav")?;
+                file.write_all(wav_bytes)
+                    .map_err(|e| format!("cannot write temp wav: {e}"))?;
+                drop(file);
+
+                let wav_path = guard.path().to_string_lossy().into_owned();
+                let mut replaced = false;
+                let mut exec_args: Vec<String> = Vec::with_capacity(argv.len());
+                for arg in &argv[1..] {
+                    if arg.contains("{file}") {
+                        replaced = true;
+                        exec_args.push(arg.replace("{file}", &wav_path));
+                    } else {
+                        exec_args.push(arg.clone());
+                    }
+                }
+                if !replaced {
+                    exec_args.push(wav_path);
+                }
+
+                // Fixed-argv execution: zero shell (`sh -c` / `cmd /d /c`).
+                let out = Command::new(&argv[0])
+                    .args(&exec_args)
+                    .output()
+                    .map_err(|e| format!("STT command failed: {}", redactor.redact_str(&e.to_string())))?;
+                drop(guard);
+
                 if !out.status.success() {
                     return Err(format!(
                         "STT command exited with {}: {}",
                         out.status,
-                        String::from_utf8_lossy(&out.stderr)
+                        redactor.redact_str(&String::from_utf8_lossy(&out.stderr))
                     ));
                 }
                 Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -287,6 +414,7 @@ fn transcribe_openai_multipart(
 mod win_mic {
     use super::*;
     use std::ffi::c_void;
+    use std::time::Instant;
 
     #[repr(C)]
     struct WaveFormatEx {
@@ -430,27 +558,53 @@ impl AudioCapturer for FileAudioCapturer {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "realtime"))]
+mod mac_mic {
+    use super::*;
+
+    pub struct MacAudioQueueCapturer {
+        pub max_seconds: u64,
+    }
+
+    impl AudioCapturer for MacAudioQueueCapturer {
+        fn capture_push_to_talk(&mut self, cancel: &Arc<AtomicBool>) -> Result<CapturedAudio, String> {
+            let pcm = crate::realtime::audio::mac_audio::capture_macos_ptt(self.max_seconds, cancel)?;
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(CapturedAudio::Cancelled);
+            }
+            let bytes = crate::realtime::audio::pcm_i16_to_le_bytes(&pcm);
+            Ok(CapturedAudio::Wav(encode_wav(&bytes, 16_000, 1, 16)))
+        }
+    }
+}
+
 pub struct TerminalVoiceUi {
+    pub banner: BannerGuard,
     pub auto_confirm: bool,
-    pub show_overlay: bool,
+}
+
+impl TerminalVoiceUi {
+    pub fn new(auto_confirm: bool, show_overlay: bool) -> Self {
+        Self {
+            banner: BannerGuard::new(show_overlay),
+            auto_confirm,
+        }
+    }
 }
 
 impl VoicePromptUi for TerminalVoiceUi {
     fn on_phase(&mut self, phase: ListeningPhase, message: &str) {
         eprintln!("[VOICE:{:?}] {message}", phase);
-        if self.show_overlay {
-            match phase {
-                ListeningPhase::Listening => {
-                    crate::overlay::set_banner_override(Some(
-                        "FastUse Voice: Listening (Enter to send, Esc to cancel)".into(),
-                    ));
-                }
-                ListeningPhase::Transcribing => {
-                    crate::overlay::set_banner_override(Some("FastUse Voice: Transcribing...".into()));
-                }
-                _ => {
-                    crate::overlay::set_banner_override(None);
-                }
+        match phase {
+            ListeningPhase::Listening => {
+                self.banner
+                    .set("FastUse Voice: Listening (Enter to send, Esc to cancel)");
+            }
+            ListeningPhase::Transcribing => {
+                self.banner.set("FastUse Voice: Transcribing...");
+            }
+            _ => {
+                self.banner.clear();
             }
         }
     }
@@ -494,6 +648,7 @@ impl VoicePromptUi for TerminalVoiceUi {
 }
 
 /// CLI `fastuse voice` entry point.
+#[cfg(feature = "runner")]
 pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     let mut stt_provider: Option<String> = None;
     let mut stt_model: Option<String> = None;
@@ -549,7 +704,7 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut ui = TerminalVoiceUi { auto_confirm, show_overlay: true };
+    let mut ui = TerminalVoiceUi::new(auto_confirm, true);
 
     let outcome = if let Some(file) = audio_file {
         let mut cap = FileAudioCapturer { path: std::path::PathBuf::from(file) };
@@ -561,12 +716,19 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
             let mut cap = win_mic::WinMicCapturer { max_seconds: max_secs };
             run_ptt_session(&mut cap, &transcriber, &mut ui, &cancel)
         }
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "macos", feature = "realtime"))]
+        {
+            println!("Listening (macOS AudioQueue)... Press Enter when done speaking, or 'c' + Enter to cancel.");
+            let mut cap = mac_mic::MacAudioQueueCapturer { max_seconds: max_secs };
+            run_ptt_session(&mut cap, &transcriber, &mut ui, &cancel)
+        }
+        #[cfg(not(any(windows, all(target_os = "macos", feature = "realtime"))))]
         {
             let _ = max_secs;
-            Err("live microphone capture requires Windows winmm or pass --audio-file <path.wav>".to_string())
+            Err("live microphone capture requires Windows winmm, macOS built with --features realtime, or --audio-file <path.wav>".to_string())
         }
     };
+    drop(ui);
 
     match outcome {
         Ok(VoiceOutcome::CancelledDuringCapture | VoiceOutcome::CancelledAtConfirmation { .. }) => 0,
@@ -686,5 +848,41 @@ mod tests {
                 corrected: true
             }
         );
+    }
+
+    #[test]
+    fn command_stt_splits_fixed_argv_and_blocks_shell_injection() {
+        let argv = split_command_argv("/usr/bin/whisper -m \"my model.bin\" --file '{file}'").unwrap();
+        assert_eq!(
+            argv,
+            vec!["/usr/bin/whisper", "-m", "my model.bin", "--file", "{file}"]
+        );
+        assert!(split_command_argv("").is_err());
+        assert!(split_command_argv("echo \"unclosed").is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = crate::fsutil::private_temp_dir().unwrap();
+            let marker = dir.join(format!("stt-inj-{}-{}", std::process::id(), crate::fsutil::now_ms()));
+            let injected = format!("/bin/echo ok; touch {}", marker.display());
+            let tr = ProviderTranscriber {
+                provider: SttProvider::Command(injected),
+                model: None,
+                endpoint: None,
+            };
+            let wav = encode_wav(&[0u8; 32], 16000, 1, 16);
+            // Fixed-argv passes "ok;" "touch" "<marker>" as literal arguments to /bin/echo.
+            let out = tr.transcribe(&wav).unwrap();
+            assert!(out.starts_with("ok; touch "));
+            assert!(!marker.exists(), "shell injection executed!");
+        }
+    }
+
+    #[test]
+    fn banner_guard_drops_cleanly() {
+        let mut g = BannerGuard::new(true);
+        g.set("Listening");
+        g.clear();
+        drop(g);
     }
 }
