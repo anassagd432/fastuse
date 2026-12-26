@@ -1,17 +1,29 @@
 mod browser;
 mod control;
 mod coordinator;
+#[allow(dead_code)]
+mod fsutil;
 mod imaging;
 mod metrics;
 #[cfg(any(windows, target_os = "macos"))]
 mod overlay;
 mod platform;
 mod playbook;
+#[allow(dead_code)]
+mod policy;
+#[allow(dead_code)]
+mod redact;
 #[cfg(feature = "runner")]
 mod runner;
 mod server;
 mod setup;
+#[allow(dead_code)]
+mod state_guard;
+#[allow(dead_code)]
+mod store;
 mod tools;
+#[allow(dead_code)]
+mod trace;
 #[cfg(feature = "runner")]
 mod voice;
 

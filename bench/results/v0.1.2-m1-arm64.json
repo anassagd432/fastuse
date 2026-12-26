@@ -1,0 +1,18 @@
+{
+  "baseline_version": "0.1.2",
+  "commit": "a51a1ef",
+  "captured_at": "2026-12-26T09:19:18.809484+00:00",
+  "host": {
+    "os": "macOS 27.4 (26D5036l)",
+    "arch": "arm64",
+    "ram_bytes": 8589934592,
+    "disk_free_bytes": 16436695040,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+  },
+  "installed_binary": {
+    "path": "~/.local/bin/fastuse",
+    "version_output": "fastuse 0.1.2",
+    "size_bytes": 3217088
+  },
+  "notes": "Read-only baseline snapshot on Apple M1 Air (8 GB RAM). No writes to ~/.fastuse. Smoke benchmark omitted pre-build to avoid targeting missing target/release/fastuse."
+}
