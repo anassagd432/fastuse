@@ -4,11 +4,11 @@
 #
 # Downloads the release zip, verifies its SHA256 against SHA256SUMS, installs to
 # %LOCALAPPDATA%\Programs\fastuse, adds it to User PATH, registers the browser native host
-# + extension, and installs Antigravity skill & routing rules.
+# + extension, and runs `fastuse setup` (single source of truth for MCP configs, skills, and rules).
 
 param(
     [string]$Repo = $(if ($env:FASTUSE_REPO) { $env:FASTUSE_REPO } else { "anassagd432/fastuse" }),
-    [string]$Version = "latest",
+    [string]$Version = $(if ($env:FASTUSE_VERSION) { $env:FASTUSE_VERSION } else { "latest" }),
     [switch]$NoAgy
 )
 
@@ -26,16 +26,35 @@ try {
     Invoke-WebRequest "$base/$zipName" -OutFile (Join-Path $tmp $zipName) -UseBasicParsing
     Invoke-WebRequest "$base/SHA256SUMS" -OutFile (Join-Path $tmp "SHA256SUMS") -UseBasicParsing
 
-    $want = (Get-Content (Join-Path $tmp "SHA256SUMS") | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1) -split "\s+" | Select-Object -First 1
+    $want = $null
+    foreach ($line in (Get-Content (Join-Path $tmp "SHA256SUMS"))) {
+        $parts = $line.Trim() -split "\s+"
+        if ($parts.Count -ge 2 -and $parts[1].TrimStart('*') -ceq $zipName) {
+            $want = $parts[0]
+            break
+        }
+    }
     $got = (Get-FileHash (Join-Path $tmp $zipName) -Algorithm SHA256).Hash
-    if (-not $want -or $want.ToLower() -ne $got.ToLower()) { throw "SHA256 mismatch for $zipName (expected '$want', got '$got'). Refusing to install." }
+    if (-not $want -or $want -notmatch '^[0-9a-fA-F]{64}$' -or $want.ToLower() -ne $got.ToLower()) {
+        throw "SHA256 mismatch for $zipName (expected '$want', got '$got'). Refusing to install."
+    }
     Write-Host "==> checksum verified"
 
     $stage = Join-Path $tmp "x"
     Expand-Archive (Join-Path $tmp $zipName) -DestinationPath $stage -Force
     New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item (Join-Path $stage "*") $dir -Recurse -Force
+
+    # Handle locked fastuse.exe on update by renaming the running binary aside before copying.
     $exe = Join-Path $dir "fastuse.exe"
+    $exeOld = "$exe.old"
+    if (Test-Path $exeOld) {
+        Remove-Item $exeOld -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $exe) {
+        $backup = if (Test-Path $exeOld) { "$exeOld." + [guid]::NewGuid().ToString("N").Substring(0, 8) } else { $exeOld }
+        Move-Item -Path $exe -Destination $backup -Force
+    }
+    Copy-Item (Join-Path $stage "*") $dir -Recurse -Force
 
     # Ensure %LOCALAPPDATA%\Programs\fastuse is on User PATH
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -61,6 +80,10 @@ try {
     Write-Host "Next steps:"
     Write-Host "  1. Open a connected browser (if needed):  fastuse browser-open"
     Write-Host "  2. Verify health & local models:          fastuse doctor; fastuse models"
+
+    $ErrorActionPreference = "Continue"
+    & $exe doctor | Out-Host
+    $global:LASTEXITCODE = 0
 }
 finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

@@ -16,17 +16,45 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     if (signal.aborted) throw new Error('browser task cancelled');
   }
 
-  function cleanupOverlay() {
+  function cleanupActionOverlay() {
     try {
       const ui = globalThis.__fastuseOverlay;
-      if (ui?.timer) clearTimeout(ui.timer);
-      if (ui?.host?.isConnected) ui.host.remove();
-      document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
-      globalThis.__fastuseOverlay = null;
+      if (!ui) return;
+      if (ui.timer) {
+        clearTimeout(ui.timer);
+        ui.timer = null;
+      }
+      if (ui.frame) ui.frame.style.opacity = '0';
+      if (ui.box) ui.box.style.opacity = '0';
+      if (ui.tag) ui.tag.style.opacity = '0';
+      if (ui.cur) ui.cur.style.opacity = '0';
+      if (ui.ring) ui.ring.classList.remove('pop');
+      ui.actionActive = false;
+      if (!ui.guideActive) {
+        if (ui.guideTimer) {
+          clearTimeout(ui.guideTimer);
+          ui.guideTimer = null;
+        }
+        if (ui.host?.isConnected) ui.host.remove();
+        document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
+        globalThis.__fastuseOverlay = null;
+      }
     } catch (e) { /* ignore */ }
   }
 
-  window.addEventListener('pagehide', cleanupOverlay, { once: true });
+  if (!globalThis.__fastusePagehideHooked) {
+    globalThis.__fastusePagehideHooked = true;
+    window.addEventListener('pagehide', () => {
+      try {
+        const ui = globalThis.__fastuseOverlay;
+        if (ui?.timer) clearTimeout(ui.timer);
+        if (ui?.guideTimer) clearTimeout(ui.guideTimer);
+        if (ui?.host?.isConnected) ui.host.remove();
+        document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
+        globalThis.__fastuseOverlay = null;
+      } catch (e) { /* ignore */ }
+    });
+  }
 
   function waitUntil(check, limit) {
     checkCancelled();
@@ -84,41 +112,81 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
   }
 
   function ensureOverlay() {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
     let ui = globalThis.__fastuseOverlay;
-    if (!ui || !ui.host || !ui.host.isConnected) {
+    if (!ui || !ui.host || !ui.host.isConnected || !ui.root) {
       const host = document.createElement('div');
       host.setAttribute('data-fastuse-overlay', '1');
       host.setAttribute('aria-hidden', 'true');
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
       const root = host.attachShadow({ mode: 'closed' });
-      root.innerHTML = `
-        <style>
-          .frame { position:fixed; inset:0; pointer-events:none; box-shadow:inset 0 0 28px rgba(47,107,255,0.42), inset 0 0 2px rgba(47,107,255,0.85); transition:opacity .2s ease; opacity:0; }
-          .pill { position:fixed; top:10px; left:50%; transform:translateX(-50%); background:rgba(29,66,158,0.92); border:1px solid rgba(151,181,255,0.65); color:#fff; font:600 12px/28px system-ui,-apple-system,sans-serif; padding:0 16px; border-radius:999px; box-shadow:0 4px 14px rgba(0,0,0,0.22); white-space:nowrap; }
-          .box { position:fixed; pointer-events:none; border:2px solid #2F6BFF; background:rgba(47,107,255,0.10); border-radius:6px; box-shadow:0 0 0 2px rgba(255,255,255,0.7); opacity:0; transition:all .12s ease; }
-          .tag { position:fixed; pointer-events:none; background:#1D429E; color:#fff; font:600 11px/18px system-ui,-apple-system,sans-serif; padding:0 7px; border-radius:4px; opacity:0; white-space:nowrap; }
-          .cur { position:fixed; left:0; top:0; width:28px; height:28px; pointer-events:none; opacity:0; transition:transform .14s cubic-bezier(.22,1,.36,1), opacity .2s ease; filter:drop-shadow(0 2px 5px rgba(47,107,255,0.55)); }
-          .ring { position:fixed; left:0; top:0; width:26px; height:26px; margin:-13px 0 0 -13px; border:2px solid #2F6BFF; border-radius:50%; opacity:0; pointer-events:none; }
-          .ring.pop { animation:fu-pop .28s ease-out; }
-          @keyframes fu-pop { 0% { transform:translate(var(--x),var(--y)) scale(.35); opacity:.85; } 100% { transform:translate(var(--x),var(--y)) scale(1.45); opacity:0; } }
-        </style>
-        <div class="frame"><div class="pill">FastUse scoped tab execution</div></div>
-        <div class="box"></div>
-        <div class="tag"></div>
-        <div class="ring"></div>
-        <svg class="cur" viewBox="0 0 24 24"><path d="M2 2 L2 19 L6.2 14.8 L9.3 21.5 L12.2 20.2 L9.2 13.5 L15 13.5 Z" fill="#2F6BFF" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
-      `;
+      const style = document.createElement('style');
+      style.textContent = [
+        '.frame{position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 28px rgba(47,107,255,0.42),inset 0 0 2px rgba(47,107,255,0.85);transition:opacity .2s ease;opacity:0;}',
+        '.pill{position:fixed;top:10px;left:50%;transform:translateX(-50%);background:rgba(29,66,158,0.92);border:1px solid rgba(151,181,255,0.65);color:#fff;font:600 12px/28px system-ui,-apple-system,sans-serif;padding:0 16px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,0.22);white-space:nowrap;}',
+        '.box{position:fixed;pointer-events:none;border:2px solid #2F6BFF;background:rgba(47,107,255,0.10);border-radius:6px;box-shadow:0 0 0 2px rgba(255,255,255,0.7);opacity:0;transition:all .12s ease;}',
+        '.tag{position:fixed;pointer-events:none;background:#1D429E;color:#fff;font:600 11px/18px system-ui,-apple-system,sans-serif;padding:0 7px;border-radius:4px;opacity:0;white-space:nowrap;}',
+        '.cur{position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;opacity:0;transition:transform .14s cubic-bezier(.22,1,.36,1),opacity .2s ease;filter:drop-shadow(0 2px 5px rgba(47,107,255,0.55));}',
+        '.ring{position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border:2px solid #2F6BFF;border-radius:50%;opacity:0;pointer-events:none;}',
+        '.ring.pop{animation:fu-pop .28s ease-out;}',
+        '.fu-guide{position:fixed;inset:0;pointer-events:none;overflow:hidden;}',
+        '.fu-svg{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;}',
+        '.fu-pin{position:fixed;transform:translate(-50%,-50%);min-width:24px;height:24px;padding:0 6px;border-radius:999px;background:#2F6BFF;border:2px solid #fff;color:#fff;font:700 12px/20px system-ui,-apple-system,sans-serif;text-align:center;box-shadow:0 3px 10px rgba(0,0,0,0.28);pointer-events:none;}',
+        '.fu-pill{position:fixed;max-width:280px;background:rgba(15,23,42,0.92);border:1px solid rgba(151,181,255,0.65);color:#fff;font:600 12px/1.35 system-ui,-apple-system,sans-serif;padding:5px 10px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,0.26);pointer-events:none;word-break:break-word;}',
+        '@keyframes fu-pop{0%{transform:translate(var(--x),var(--y)) scale(.35);opacity:.85;}100%{transform:translate(var(--x),var(--y)) scale(1.45);opacity:0;}}',
+        '@keyframes fu-pulse{0%,100%{opacity:.95;}50%{opacity:.4;}}',
+        '.fu-pulse{animation:fu-pulse 1.3s ease-in-out infinite;}',
+      ].join('');
+      const guideLayer = document.createElement('div');
+      guideLayer.className = 'fu-guide';
+      root.appendChild(style);
+      root.appendChild(guideLayer);
       (document.documentElement || document.body).appendChild(host);
       ui = globalThis.__fastuseOverlay = {
         host,
-        frame: root.querySelector('.frame'),
-        box: root.querySelector('.box'),
-        tag: root.querySelector('.tag'),
-        cur: root.querySelector('.cur'),
-        ring: root.querySelector('.ring'),
+        root,
+        guideLayer,
+        guideActive: false,
+        guideTimer: null,
+        actionActive: false,
         timer: null,
       };
     }
+    if (!ui.frame) {
+      const frame = document.createElement('div');
+      frame.className = 'frame';
+      const pill = document.createElement('div');
+      pill.className = 'pill';
+      pill.textContent = 'FastUse scoped tab execution';
+      frame.appendChild(pill);
+      const box = document.createElement('div');
+      box.className = 'box';
+      const tag = document.createElement('div');
+      tag.className = 'tag';
+      const ring = document.createElement('div');
+      ring.className = 'ring';
+      const cur = document.createElementNS(SVG_NS, 'svg');
+      cur.setAttribute('class', 'cur');
+      cur.setAttribute('viewBox', '0 0 24 24');
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', 'M2 2 L2 19 L6.2 14.8 L9.3 21.5 L12.2 20.2 L9.2 13.5 L15 13.5 Z');
+      path.setAttribute('fill', '#2F6BFF');
+      path.setAttribute('stroke', '#fff');
+      path.setAttribute('stroke-width', '1.6');
+      path.setAttribute('stroke-linejoin', 'round');
+      cur.appendChild(path);
+      ui.root.appendChild(frame);
+      ui.root.appendChild(box);
+      ui.root.appendChild(tag);
+      ui.root.appendChild(ring);
+      ui.root.appendChild(cur);
+      ui.frame = frame;
+      ui.box = box;
+      ui.tag = tag;
+      ui.ring = ring;
+      ui.cur = cur;
+    }
+    ui.actionActive = true;
     return ui;
   }
 
@@ -335,10 +403,11 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     return { el: best, idx: 'live', m: { role: hit.info.role, name: hit.info.name, id: hit.info.id }, info: hit.info };
   }
 
-  function snapshotValidForRefs() {
+  function snapshotValidForRefs(strictDom = false) {
     if (!S || !S.meta || !S.refs) return false;
     if (S.url && S.url !== location.href) return false;
     if (S.navSeq !== undefined && S.navSeq !== (globalThis.__fastuseNavSeq || 0)) return false;
+    if (strictDom && S.domRev !== undefined && S.domRev !== (globalThis.__fastuseDomRev || 0)) return false;
     return true;
   }
 
@@ -394,16 +463,27 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
   }
 
   function resolveOnce(step) {
+    const strictState = step.strict_state === true;
     const tok = step.element_token !== undefined ? step.element_token : step.ref;
-    if (tok !== undefined && tok !== null && snapshotValidForRefs()) {
-      const s = String(tok);
-      const parts = s.includes(':') ? s.split(':') : [S.snap, s];
-      if (parts[0] === S.snap) {
-        const idx = parseInt(parts[1], 10);
-        const el = S.refs[idx];
-        if (isAlive(el)) return { el, idx, m: S.meta[idx], usedSelector: 'element_token' };
+    const hasToken = tok !== undefined && tok !== null;
+    const allowFallback = !strictState && (step.allow_fallback === true || step.fallback === true);
+    if (hasToken) {
+      if (snapshotValidForRefs(strictState)) {
+        const s = String(tok);
+        const parts = s.includes(':') ? s.split(':') : [S.snap, s];
+        if (parts[0] === S.snap) {
+          const idx = parseInt(parts[1], 10);
+          const el = S.refs[idx];
+          const meta = S.meta[idx];
+          const tagMatches = !strictState || !meta?.tag || meta.tag === el?.tagName;
+          if (isAlive(el) && tagMatches) {
+            return { el, idx, m: meta, usedSelector: 'element_token' };
+          }
+        }
       }
+      if (!allowFallback) return null;
     }
+    if (strictState && S && !snapshotValidForRefs(true)) return null;
     if (step.selector) {
       const live = findInLiveDom(step.target || '', step.selector);
       if (live) return { ...live, usedSelector: `css:${step.selector}` };
@@ -430,12 +510,24 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     if (!hasTarget) return null;
     const isOpt = !!(step.optional || step.if_present);
     const limit = Math.min(Math.max(Number(step.timeout_ms || step.timeout || (isOpt ? 800 : 3500)), 0), 15000);
-    const token = step.element_token ?? step.ref;
-    if (token !== undefined && !step.selector && !step.target && (!Array.isArray(step.selectors) || !step.selectors.length) && !resolveOnce(step)) {
+    const strictState = step.strict_state === true;
+    const token = step.element_token !== undefined ? step.element_token : step.ref;
+    const hasToken = token !== undefined && token !== null;
+    const allowFallback = !strictState && (step.allow_fallback === true || step.fallback === true);
+    if ((hasToken && !allowFallback) && !resolveOnce(step)) {
       if (S && ((S.url && S.url !== location.href) || (S.navSeq !== undefined && S.navSeq !== (globalThis.__fastuseNavSeq || 0)))) {
         throw new Error('stale element reference after navigation. Read the tab again for a current token.');
       }
+      if (strictState && S && S.domRev !== undefined && S.domRev !== (globalThis.__fastuseDomRev || 0)) {
+        throw new Error('stale element reference after DOM mutation (strict_state). Read the tab again for a current token.');
+      }
       throw new Error('stale element reference. Read the tab again for a current token.');
+    }
+    if (strictState && S && !snapshotValidForRefs(true)) {
+      if ((S.url && S.url !== location.href) || (S.navSeq !== undefined && S.navSeq !== (globalThis.__fastuseNavSeq || 0))) {
+        throw new Error('stale element reference after navigation (strict_state). Read the tab again for a current state.');
+      }
+      throw new Error('stale element reference after DOM mutation (strict_state). Read the tab again for a current state.');
     }
     const resolved = await waitUntil(() => resolveOnce(step), limit);
     checkCancelled();
@@ -489,11 +581,44 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     } else el.click();
   }
 
-  function guardSecret(el) {
+  const SECRET_LABEL_RE = /(?:^|[^a-z0-9])(?:tokens?|api.?key|secrets?|passwords?|passwd|cvv|cvc|ssn|otp)(?:[^a-z0-9]|$)/i;
+
+  function secretFieldReason(el) {
+    if (!el || !el.getAttribute) return '';
     const ty = lc(el.type || '');
-    const ac = lc(el.getAttribute && el.getAttribute('autocomplete'));
-    if (ty === 'password') throw new Error('refusing to type into a password field: ask the user to enter it');
-    if (ac.includes('cc-') || ac.includes('one-time-code')) throw new Error('refusing to type into a payment or one-time-code field: ask the user to enter it');
+    const ac = lc(el.getAttribute('autocomplete') || '');
+    if (ty === 'password') return 'password';
+    if (ac.includes('cc-') || ac.includes('one-time-code')) return 'payment or one-time-code';
+    const parts = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('aria-placeholder'),
+      el.getAttribute('name'),
+      el.getAttribute('data-testid'),
+      el.getAttribute('title'),
+      el.id,
+    ];
+    if (el.labels && el.labels.length) {
+      for (const l of el.labels) parts.push(l.textContent || '');
+    }
+    const ids = el.getAttribute('aria-labelledby');
+    if (ids) {
+      const root = el.getRootNode && el.getRootNode();
+      for (const id of ids.split(/\s+/)) {
+        const ref = root && root.getElementById ? root.getElementById(id) : null;
+        if (ref) parts.push(ref.textContent || '');
+      }
+    }
+    const norm = parts.filter(Boolean).join(' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+    if (SECRET_LABEL_RE.test(norm)) return 'secret-labeled';
+    return '';
+  }
+
+  function guardSecret(el) {
+    const reason = secretFieldReason(el);
+    if (reason === 'password') throw new Error('refusing to type into a password field: ask the user to enter it');
+    if (reason === 'payment or one-time-code') throw new Error('refusing to type into a payment or one-time-code field: ask the user to enter it');
+    if (reason) throw new Error('refusing to type into a secret-labeled field: ask the user to enter it');
   }
 
   function setText(el, text, append) {
@@ -511,6 +636,7 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
       return;
     }
     if (el.isContentEditable) {
+      guardSecret(el);
       markInjected();
       el.focus({ preventScroll: true });
       const d = el.ownerDocument;
@@ -768,7 +894,258 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     return { log, failed: false, ambiguous: false, done: steps.length, stepReports, extracted, timing: { first_injected_ms: firstInjectedMs }, visibility: document.visibilityState || 'unknown' };
   } finally {
     globalThis.__fastuseActionsRunning = false;
-    cleanupOverlay();
+    cleanupActionOverlay();
+  }
+}
+
+export function setGuideOverlay(cues, ttlMs, expectedOrigin) {
+  if (expectedOrigin && location.origin !== expectedOrigin) {
+    throw new Error('tab navigated before guide overlay');
+  }
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const clampedTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0
+    ? Math.min(Math.max(Math.round(Number(ttlMs)), 500), 60000)
+    : 15000;
+  const clampCoord = (v) => (Number.isFinite(Number(v)) ? Math.max(-10000, Math.min(10000, Math.round(Number(v)))) : 0);
+  const clampSize = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.min(10000, Math.round(Number(v)))) : 0);
+  const cut = (s, n) => {
+    const str = String(s ?? '');
+    return str.length > n ? str.slice(0, n - 1) + '…' : str;
+  };
+  const safeColor = (c, fallback = '#2F6BFF') => {
+    if (Array.isArray(c) && c.length === 3 && c.every((n) => Number.isFinite(Number(n)))) {
+      const rgb = c.map((n) => Math.max(0, Math.min(255, Math.round(Number(n)))));
+      return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    }
+    if (typeof c === 'string' && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(c.trim())) {
+      return c.trim();
+    }
+    return fallback;
+  };
+
+  function teardownGuide() {
+    try {
+      const ui = globalThis.__fastuseOverlay;
+      if (!ui) return;
+      if (ui.guideTimer) {
+        clearTimeout(ui.guideTimer);
+        ui.guideTimer = null;
+      }
+      if (ui.guideLayer) {
+        while (ui.guideLayer.firstChild) ui.guideLayer.removeChild(ui.guideLayer.firstChild);
+      }
+      ui.guideActive = false;
+      if (!ui.actionActive && !globalThis.__fastuseActionsRunning) {
+        if (ui.timer) clearTimeout(ui.timer);
+        if (ui.host?.isConnected) ui.host.remove();
+        document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
+        globalThis.__fastuseOverlay = null;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  const list = Array.isArray(cues) ? cues.slice(0, 24) : [];
+  if (!list.length) {
+    teardownGuide();
+    return { ok: true, count: 0, ttl_ms: clampedTtl };
+  }
+
+  if (!globalThis.__fastusePagehideHooked) {
+    globalThis.__fastusePagehideHooked = true;
+    window.addEventListener('pagehide', () => {
+      try {
+        const ui = globalThis.__fastuseOverlay;
+        if (ui?.timer) clearTimeout(ui.timer);
+        if (ui?.guideTimer) clearTimeout(ui.guideTimer);
+        if (ui?.host?.isConnected) ui.host.remove();
+        document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
+        globalThis.__fastuseOverlay = null;
+      } catch (e) { /* ignore */ }
+    });
+  }
+
+  let ui = globalThis.__fastuseOverlay;
+  if (!ui || !ui.host || !ui.host.isConnected || !ui.root) {
+    const host = document.createElement('div');
+    host.setAttribute('data-fastuse-overlay', '1');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    const root = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = [
+      '.frame{position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 28px rgba(47,107,255,0.42),inset 0 0 2px rgba(47,107,255,0.85);transition:opacity .2s ease;opacity:0;}',
+      '.pill{position:fixed;top:10px;left:50%;transform:translateX(-50%);background:rgba(29,66,158,0.92);border:1px solid rgba(151,181,255,0.65);color:#fff;font:600 12px/28px system-ui,-apple-system,sans-serif;padding:0 16px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,0.22);white-space:nowrap;}',
+      '.box{position:fixed;pointer-events:none;border:2px solid #2F6BFF;background:rgba(47,107,255,0.10);border-radius:6px;box-shadow:0 0 0 2px rgba(255,255,255,0.7);opacity:0;transition:all .12s ease;}',
+      '.tag{position:fixed;pointer-events:none;background:#1D429E;color:#fff;font:600 11px/18px system-ui,-apple-system,sans-serif;padding:0 7px;border-radius:4px;opacity:0;white-space:nowrap;}',
+      '.cur{position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;opacity:0;transition:transform .14s cubic-bezier(.22,1,.36,1),opacity .2s ease;filter:drop-shadow(0 2px 5px rgba(47,107,255,0.55));}',
+      '.ring{position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border:2px solid #2F6BFF;border-radius:50%;opacity:0;pointer-events:none;}',
+      '.ring.pop{animation:fu-pop .28s ease-out;}',
+      '.fu-guide{position:fixed;inset:0;pointer-events:none;overflow:hidden;}',
+      '.fu-svg{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;}',
+      '.fu-pin{position:fixed;transform:translate(-50%,-50%);min-width:24px;height:24px;padding:0 6px;border-radius:999px;background:#2F6BFF;border:2px solid #fff;color:#fff;font:700 12px/20px system-ui,-apple-system,sans-serif;text-align:center;box-shadow:0 3px 10px rgba(0,0,0,0.28);pointer-events:none;}',
+      '.fu-pill{position:fixed;max-width:280px;background:rgba(15,23,42,0.92);border:1px solid rgba(151,181,255,0.65);color:#fff;font:600 12px/1.35 system-ui,-apple-system,sans-serif;padding:5px 10px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,0.26);pointer-events:none;word-break:break-word;}',
+      '@keyframes fu-pop{0%{transform:translate(var(--x),var(--y)) scale(.35);opacity:.85;}100%{transform:translate(var(--x),var(--y)) scale(1.45);opacity:0;}}',
+      '@keyframes fu-pulse{0%,100%{opacity:.95;}50%{opacity:.4;}}',
+      '.fu-pulse{animation:fu-pulse 1.3s ease-in-out infinite;}',
+    ].join('');
+    const guideLayer = document.createElement('div');
+    guideLayer.className = 'fu-guide';
+    root.appendChild(style);
+    root.appendChild(guideLayer);
+    (document.documentElement || document.body).appendChild(host);
+    ui = globalThis.__fastuseOverlay = {
+      host,
+      root,
+      guideLayer,
+      guideActive: false,
+      guideTimer: null,
+      actionActive: false,
+      timer: null,
+    };
+  }
+  if (!ui.guideLayer) {
+    const guideLayer = document.createElement('div');
+    guideLayer.className = 'fu-guide';
+    ui.root.appendChild(guideLayer);
+    ui.guideLayer = guideLayer;
+  }
+
+  while (ui.guideLayer.firstChild) ui.guideLayer.removeChild(ui.guideLayer.firstChild);
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'fu-svg');
+  svg.setAttribute('aria-hidden', 'true');
+  ui.guideLayer.appendChild(svg);
+
+  function addPill(x, y, text, color) {
+    const pill = document.createElement('div');
+    pill.className = 'fu-pill';
+    pill.style.left = `${Math.max(4, clampCoord(x))}px`;
+    pill.style.top = `${Math.max(4, clampCoord(y))}px`;
+    if (color) pill.style.borderColor = color;
+    pill.textContent = cut(text, 160);
+    ui.guideLayer.appendChild(pill);
+  }
+
+  function normalizeCue(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (typeof raw.type === 'string') return { ...raw, type: raw.type.toLowerCase() };
+    if (typeof raw.kind === 'string') return { ...raw, type: raw.kind.toLowerCase() };
+    for (const k of ['Halo', 'Arrow', 'Pin', 'Path', 'Pill']) {
+      if (raw[k] && typeof raw[k] === 'object') return { ...raw[k], type: k.toLowerCase() };
+    }
+    return null;
+  }
+
+  let rendered = 0;
+  for (const raw of list) {
+    const cue = normalizeCue(raw);
+    if (!cue) continue;
+    const color = safeColor(cue.color, '#2F6BFF');
+    if (cue.type === 'halo' && Array.isArray(cue.rect) && cue.rect.length === 4) {
+      const [x, y, w, h] = cue.rect;
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('x', String(clampCoord(x)));
+      rect.setAttribute('y', String(clampCoord(y)));
+      rect.setAttribute('width', String(clampSize(w)));
+      rect.setAttribute('height', String(clampSize(h)));
+      rect.setAttribute('rx', '8');
+      rect.setAttribute('fill', 'none');
+      rect.setAttribute('stroke', color);
+      rect.setAttribute('stroke-width', '3');
+      if (cue.pulse) rect.setAttribute('class', 'fu-pulse');
+      svg.appendChild(rect);
+      rendered++;
+    } else if (cue.type === 'arrow' && Array.isArray(cue.from) && cue.from.length === 2 && Array.isArray(cue.to) && cue.to.length === 2) {
+      const x1 = clampCoord(cue.from[0]);
+      const y1 = clampCoord(cue.from[1]);
+      const x2 = clampCoord(cue.to[0]);
+      const y2 = clampCoord(cue.to[1]);
+      const line = document.createElementNS(SVG_NS, 'line');
+      line.setAttribute('x1', String(x1));
+      line.setAttribute('y1', String(y1));
+      line.setAttribute('x2', String(x2));
+      line.setAttribute('y2', String(y2));
+      line.setAttribute('stroke', color);
+      line.setAttribute('stroke-width', '3');
+      line.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(line);
+      const ang = Math.atan2(y2 - y1, x2 - x1);
+      const headLen = 11;
+      const ax = Math.round(x2 - headLen * Math.cos(ang - Math.PI / 6));
+      const ay = Math.round(y2 - headLen * Math.sin(ang - Math.PI / 6));
+      const bx = Math.round(x2 - headLen * Math.cos(ang + Math.PI / 6));
+      const by = Math.round(y2 - headLen * Math.sin(ang + Math.PI / 6));
+      const head = document.createElementNS(SVG_NS, 'polygon');
+      head.setAttribute('points', `${x2},${y2} ${ax},${ay} ${bx},${by}`);
+      head.setAttribute('fill', color);
+      svg.appendChild(head);
+      if (cue.label) addPill((x1 + x2) / 2 + 8, (y1 + y2) / 2 - 14, cue.label, color);
+      rendered++;
+    } else if (cue.type === 'path' && Array.isArray(cue.points) && cue.points.length >= 2) {
+      const pts = cue.points
+        .slice(0, 128)
+        .filter((pt) => Array.isArray(pt) && pt.length === 2)
+        .map((pt) => `${clampCoord(pt[0])},${clampCoord(pt[1])}`);
+      if (pts.length >= 2) {
+        const poly = document.createElementNS(SVG_NS, 'polyline');
+        poly.setAttribute('points', pts.join(' '));
+        poly.setAttribute('fill', 'none');
+        poly.setAttribute('stroke', color);
+        poly.setAttribute('stroke-width', '3');
+        poly.setAttribute('stroke-linecap', 'round');
+        poly.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(poly);
+        rendered++;
+      }
+    } else if (cue.type === 'pin' && Array.isArray(cue.pos) && cue.pos.length === 2) {
+      const px = clampCoord(cue.pos[0]);
+      const py = clampCoord(cue.pos[1]);
+      const pin = document.createElement('div');
+      pin.className = 'fu-pin';
+      pin.style.left = `${px}px`;
+      pin.style.top = `${py}px`;
+      pin.style.background = color;
+      pin.textContent = String(Number.isFinite(Number(cue.index)) ? Math.round(Number(cue.index)) : rendered + 1);
+      ui.guideLayer.appendChild(pin);
+      if (cue.label) addPill(px + 16, py - 12, cue.label, color);
+      rendered++;
+    } else if (cue.type === 'pill' && Array.isArray(cue.pos) && cue.pos.length === 2 && cue.text) {
+      addPill(cue.pos[0], cue.pos[1], cue.text, color);
+      rendered++;
+    }
+  }
+
+  if (ui.guideTimer) clearTimeout(ui.guideTimer);
+  ui.guideActive = rendered > 0;
+  if (rendered > 0) {
+    ui.guideTimer = setTimeout(teardownGuide, clampedTtl);
+  } else {
+    teardownGuide();
+  }
+  return { ok: true, count: rendered, ttl_ms: clampedTtl };
+}
+
+export function clearGuideOverlay() {
+  try {
+    const ui = globalThis.__fastuseOverlay;
+    if (!ui) return { ok: true, cleared: false };
+    if (ui.guideTimer) {
+      clearTimeout(ui.guideTimer);
+      ui.guideTimer = null;
+    }
+    if (ui.guideLayer) {
+      while (ui.guideLayer.firstChild) ui.guideLayer.removeChild(ui.guideLayer.firstChild);
+    }
+    ui.guideActive = false;
+    if (!ui.actionActive && !globalThis.__fastuseActionsRunning) {
+      if (ui.timer) clearTimeout(ui.timer);
+      if (ui.host?.isConnected) ui.host.remove();
+      document.querySelectorAll('[data-fastuse-overlay]').forEach((el) => el.remove());
+      globalThis.__fastuseOverlay = null;
+    }
+    return { ok: true, cleared: true };
+  } catch (e) {
+    return { ok: false, cleared: false };
   }
 }
 
@@ -797,6 +1174,35 @@ export function captureCanvasVisual(selector, quality = 0.65) {
 export function controlPageRecorder(action) {
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const SECRET_LABEL_RE = /(?:^|[^a-z0-9])(?:tokens?|api.?key|secrets?|passwords?|passwd|cvv|cvc|ssn|otp)(?:[^a-z0-9]|$)/i;
+  const isSecretInput = (el) => {
+    if (!el || !el.getAttribute) return false;
+    const ty = String(el.type || '').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ty === 'password' || ac.includes('cc-') || ac.includes('one-time-code')) return true;
+    const parts = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('aria-placeholder'),
+      el.getAttribute('name'),
+      el.getAttribute('data-testid'),
+      el.getAttribute('title'),
+      el.id,
+    ];
+    if (el.labels && el.labels.length) {
+      for (const l of el.labels) parts.push(l.textContent || '');
+    }
+    const ids = el.getAttribute('aria-labelledby');
+    if (ids) {
+      const root = el.getRootNode && el.getRootNode();
+      for (const id of ids.split(/\s+/)) {
+        const ref = root && root.getElementById ? root.getElementById(id) : null;
+        if (ref) parts.push(ref.textContent || '');
+      }
+    }
+    const norm = parts.filter(Boolean).join(' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+    return SECRET_LABEL_RE.test(norm);
+  };
   const buildSelectors = (el) => {
     const out = [];
     if (!el || !el.getAttribute) return out;
@@ -830,7 +1236,7 @@ export function controlPageRecorder(action) {
       if (!ev.isTrusted || globalThis.__fastuseActionsRunning) return;
       const el = ev.target;
       if (!el) return;
-      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') return;
+      if (isSecretInput(el)) return;
       const sels = buildSelectors(el);
       const primary = sels[0] ? (sels[0].type === 'id' ? '#' + sels[0].value : sels[0].value) : '';
       if (!primary) return;

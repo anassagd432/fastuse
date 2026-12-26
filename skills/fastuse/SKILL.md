@@ -1,172 +1,98 @@
 ---
 name: fastuse
-description: Primary OS computer-use and browser-use skill for Antigravity (Windows & macOS). Use automatically whenever the user asks to access, read, or control their Brave/Chrome/Edge browser tab, interact with any web page, or operate any desktop app, window, or screen on their computer — without the user needing to mention fastuse by name.
+description: Primary OS computer-use, browser-use, sandboxed terminal, and live duplex voice skill (Windows & macOS). Use automatically for browser tab tasks, desktop app control, durable tasks, or live voice/guide sessions.
 ---
 
-# fastuse — Hyper-Speed Computer Use & Browser Use Engine
+# fastuse — Fast Semantic Computer, Browser, Terminal & Live Voice Engine
 
-`fastuse` is Antigravity's **default, primary computer-use and browser-use MCP server** (`ServerName: "fastuse"`).
-It operates native OS desktop windows and active browser tabs **in the background with zero cursor stealing** and **sub-millisecond native dispatch**.
+`fastuse` (`ServerName: "fastuse"`) is the default background-first engine for operating desktop apps, logged-in Chromium tabs (Brave/Chrome/Edge), sandboxed shell tasks, and live voice+overlay guidance.
 
----
+## Core Rules (Speed & Reliability)
 
-## ⚡ The 3 Golden Rules for Maximum Speed (Avoid the Sloth Trap)
+1. **Semantic first — avoid screenshots for normal UI.** `list_windows`, `get_window_state`, and `browser_state` resolve controls in milliseconds with zero vision tokens. Only call `screenshot` (requires `FASTUSE_SCREENSHOT=1`) for canvases, games, video, or image editors.
+2. **Plan once, batch with `steps` + `items` + `{{var}}`.** Both `act` and `browser_act` auto-poll the live UI/DOM for modals and inputs. Replay recurring flows with `macro_save` / `macro_name`. Pass `observe: false` on final calls and `diff: true` on repeated reads.
+3. **Route by surface.**
+   - Web pages / logged-in tabs -> `browser_state`, `browser_act` (if an existing window lacks the extension, use desktop `act` or load `fastuse extension-path` at `chrome://extensions` / `brave://extensions`).
+   - Native apps / OS windows -> `list_windows`, `get_window_state`, `act`.
+   - Shell / repo builds / checks -> `terminal` (sandboxed, persistent shell, nonce-delimited).
+   - Cross-surface flows -> `coordinate` (`browser`, `desktop`, `terminal` stages with redacted `{{state}}`).
+   - Durable multi-step goals -> `task` (SQLite state machine: `planning -> running -> pausing/paused/awaiting_input/interrupted -> succeeded/failed/stopped`).
+4. **Never retry ambiguous side effects.** When a response reports `ambiguous: true` or a task recovers as `interrupted`, stop and inspect state before replaying. Always respect `state_id` freshness.
 
-Most AI computer-use tools are slow because agents fall into the **visual screenshot trap** (taking a screenshot $\rightarrow$ waiting 4s for vision models $\rightarrow$ clicking 1 button $\rightarrow$ repeating). 
+## Tool Surface (MCP)
 
-To execute tasks in **50 milliseconds instead of 30 seconds**, follow these 3 rules:
+| Tool | Purpose |
+|---|---|
+| `browser_state` | Compact semantic DOM map (`max_elements`, `filter`, `diff`, `details`). |
+| `browser_act` | Batched page actions (`navigate`, `click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `extract`, tabs/history). |
+| `list_windows` | Visible top-level desktop windows with id, pid, title, bounds. |
+| `get_window_state` | Native UIA (Windows) / AXUIElement (macOS) tree (`max_elements`, `filter`, `diff`). |
+| `act` | Background-first desktop batch (`click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `wait`; `delivery_mode: "foreground"` only when required). |
+| `coordinate` | Sequential `browser`, `desktop`, and `terminal` stages with extracted `{{state}}` checks. |
+| `workflow` | Record/list/replay verified flows with fallback selector chains (`record_start`, `record_stop`, `replay`). |
+| `delegate` | Offload UI loops to a local Ollama / `llama-server` GGUF model (or BYO key) with minimal tokens. |
+| `terminal` | Sandboxed shell execution inside an approved workspace (returns redacted output + exit code + `operation_id`). |
+| `task` | Start, inspect, pause, resume, or stop durable SQLite tasks (human approvals are NEVER model-callable). |
+| `screenshot` | Visual fallback only (disabled unless `FASTUSE_SCREENSHOT=1`). |
 
-### 1. NEVER Take Screenshots for Standard UI Actions
-- **Do NOT call `screenshot` before clicking or typing.**
-- Vision processing takes **3,000ms–5,000ms** per image.
-- Semantic calls (`act`, `browser_act`, `get_window_state`) resolve controls by text/role in **0.9ms to 20ms** without any multimodal vision overhead.
-- **Only use `screenshot` when genuinely necessary:** inspecting visual drawings, image editors, canvas, games, or videos.
-
-### 2. THINK ONCE, EXECUTE THE WHOLE PLAYBOOK (`steps` + `items` + Live Auto-Wait)
-- **Never pause to think between UI steps.** Like a human who already knows what they want to type or which leads they want to message, **plan the entire workflow upfront in Turn 1** and hand the full chain to `browser_act` or `act`.
-- **Live-DOM Auto-Wait (`browser_act` & `act`):** Every step automatically polls the live DOM (up to 3.5s) for modals, drawers, search inputs, or dynamically rendered buttons to appear. You can chain `navigate` -> `click "Message"` -> `fill "Start a new message"` -> `press "Enter"` in **one single call** before the modal is even open!
-- **Multi-Item Batch Playbooks (`items: [...]` + `{{var}}`):** When repeating a flow across multiple items (cold outreach with drafted DMs, searching multiple queries, scraping a list of profiles), pass `items` + templated `steps` in **ONE tool call**. `fastuse` loops over all items locally with **zero LLM thinking turns in between**:
+Example single-turn batch playbook:
 ```json
 {
-  "macro_save": "send_cold_dm",
-  "items": [
-    { "url": "https://x.com/lead1", "dm": "Hey! Loved your post on..." },
-    { "url": "https://x.com/lead2", "dm": "Quick question about..." }
-  ],
+  "macro_save": "search_issues",
+  "items": [{ "q": "is:open label:bug" }],
   "steps": [
-    { "tool": "navigate", "url": "{{url}}" },
-    { "tool": "click", "target": "Button:Message" },
-    { "tool": "fill", "target": "Start a new message", "text": "{{dm}}" },
+    { "tool": "navigate", "url": "https://github.com/anassagd432/fastuse/issues" },
+    { "tool": "fill", "target": "Search", "value": "{{q}}" },
     { "tool": "press", "key": "Enter" }
   ],
   "observe": false
 }
 ```
-- **Saved Macros (`macro_save` / `macro_name`):** Save any recurring step sequence with `"macro_save": "<name>"` and replay it anytime with `"macro_name": "<name>"` + `"items": [...]` without resending `steps`.
-- **Optional Steps & Inline Extraction:** Pass `"optional": true` on steps that may not appear (cookie banners, popups) so the flow never aborts, and use `{ "tool": "extract", "selector": "h1, main" }` inside `steps` to pull data mid-batch.
 
-### 3. Route Correctly: Web vs. Desktop
-- **Web Pages & Browser Tabs:** Always use `browser_act` / `browser_state` (connects directly to the user's running Brave, Chrome, or Edge with active logins and cookies intact).
-- **Desktop Apps & OS Windows:** Always use `act` / `get_window_state` / `list_windows` (Notepad, VS Code, Spotify, Discord, Explorer, Settings).
+## Safety, Sandbox & Approval Rules
 
----
+- **Native isolation (zero Docker):**
+  - **macOS:** `sandbox-exec` (Seatbelt) deny-by-default profile blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, browser profiles, `~/.fastuse`, `.git/{config,hooks,modules}`, and network unless approved.
+  - **Windows:** Job Object (`KILL_ON_JOB_CLOSE`, memory/UI limits) + restricted token.
+  - Workspace roots are canonicalized (`$HOME` and `/` rejected).
+- **Approval policy (fail-closed):**
+  - `ReadOnly` calls (`list_windows`, `get_window_state`, `browser_state`, read-only checks) run freely.
+  - Mutations, shell writes, and browser writes require human approval unless the user explicitly launched the CLI with `--approve-tools`.
+  - **Overwrites are ALWAYS gated and require an explicit confirmation-card click** (never auto-approved, never voice-overridden).
+  - **No self-approval:** `task(respond)` and `approve_tools` are intentionally absent from MCP; approve only on human channels (TTY or Safeguard ConfirmCard).
+  - Credential access is denied; secrets (API keys, JWTs, PEM, Bearer tokens, URL tokens, `cc-*`/`otp` fields) are redacted across args, outputs, workflows, SQLite state, confirm cards, and HTML traces.
+  - Untrusted DOM/AX text carrying prompt-injection cues flags `tainted_hint: true` on the confirmation card.
 
-## 1. Browser Use (`browser_act`, `browser_state`) — Brave, Chrome, Edge
+## CLI Workflows: Tasks, Trace Replay & Live Voice
 
-Use for everything inside a web page. The user's active login sessions, cookies, and extensions remain 100% active.
+```bash
+# Inspect health, local models, and unpacked extension path
+fastuse doctor
+fastuse models
+fastuse extension-path
 
-### Fast Single-Turn Web Batch (`browser_act`)
-Run a complete sequence in **one turn**:
-```json
-{
-  "steps": [
-    { "tool": "navigate", "url": "https://github.com/anassagd432/fastuse" },
-    { "tool": "click", "target": "Issues" },
-    { "tool": "fill", "target": "Search", "value": "is:open label:bug" },
-    { "tool": "press", "key": "Enter" }
-  ]
-}
+# Durable tasks & local GGUF/Ollama runs
+fastuse run --provider ollama --model qwen2.5:7b "Check open issues in Brave"
+fastuse task status <task_id>
+fastuse task pause <task_id>
+fastuse task resume <task_id>
+fastuse task stop <task_id>
+
+# Export self-contained, redacted HTML trace replay (offline, script-free CSP)
+fastuse trace <task_id> --out trace.html
+
+# Live duplex voice + Guide/Takeover Mode (BYO key or local fallback)
+fastuse live                        # Guide Mode + auto provider (OpenAI Realtime / Gemini Live / local)
+fastuse live --mode takeover        # Allow acting after safeguard confirmations
 ```
 
-### Auto-Connecting or Operating Already-Open Browsers
-`browser_act` and `browser_state` auto-launch a connected Chromium browser if none is attached. If the user's **existing logged-in browser window** (e.g. Brave, Chrome, or Edge) was already running without the extension loaded, you have 3 seamless options:
-1. **Operate the open browser directly via desktop `act` / `get_window_state`** (`window: "Brave"` or `"Chrome"`): read its tabs/address bar/web UI tree via UIA and click/type directly (use `delivery_mode: "foreground"` for real mouse clicks when background `InvokePattern` isn't supported). Zero restarts, keeps active tabs untouched.
-2. **Load the extension into the already-open browser via `act` without restarting:** run `fastuse extension-path` to get the unpacked folder (e.g. `%LOCALAPPDATA%\fastuse\extension`), press `ctrl+t`, navigate to `brave://extensions` or `chrome://extensions`, toggle **Developer mode**, click **Load unpacked**, select that folder, and switch back to the user's tab (`browser_act` then connects to all tabs in that window!).
-3. **`fastuse browser-open --relaunch`** (ask confirmation first, as it restarts the browser with `--restore-last-session`).
+- **Guide Mode:** Non-focus-stealing live overlay (arrows, halos/rings, numbered pins, paths, tooltip pills) on macOS AppKit, Windows layered window, and browser Shadow DOM (`textContent`-only, auto-expiring TTL, cleared on disconnect).
+- **Takeover Mode:** Seamless handoff from teaching to acting with pre-action confirmation cards.
+- **Barge-in (`<150 ms` target):** Interrupt mid-sentence to stop audio, clear overlays, cancel in-flight waits/steps, and redirect cleanly without replaying ambiguous actions.
 
-Supported step tools in `browser_act`:
-- `navigate` (`url`): loads URL in active or new tab.
-- `click`, `double_click`, `right_click`, `hover`: by label (`"Sign in"`), role (`"Button:Submit"`), or index (`"[3]"`).
-- `fill`: replaces text in an input field (`target`, `value` or `text`).
-- `type`: appends text to an input field (`target`, `text`).
-- `press`: keyboard key (`"Enter"`, `"Tab"`, `"Escape"`).
-- `select`: chooses option in dropdown (`target`, `value`).
-- `scroll`: scrolls page (`direction`: `"down"|"up"`, `amount`: wheel ticks).
-- `wait`: `{ "tool": "wait", "ms": 300 }` or `{ "tool": "wait", "text": "Results" }`.
-- `new_tab`, `switch_tab`, `close_tab`, `back`, `forward`, `reload`.
+## Antigravity Call Convention
 
-### 4. Save 70–95% of LLM Tokens
-- Pass `"observe": false` on the **final** `act` / `browser_act` call so fastuse returns a 1-line confirmation instead of re-printing the tree.
-- Pass `"diff": true` on repeated steps in the same window/tab to receive only changed/new elements.
-- Pass `"filter": "keyword"` when searching huge pages/settings panels.
-- **Offload multi-step UI loops via `delegate`:** When a local Ollama or `llama-server` GGUF model (or cheap runner key) is running, call `delegate` once with the full goal instead of driving 8 frontier turns with coding context attached.
-
-### Reading Page State (`browser_state`)
-Only needed when inspecting an unfamiliar page before acting (returns compact viewport-first 45-row tree):
-```json
-{
-  "max_elements": 45,
-  "filter": "search"
-}
-```
-
----
-
-## 2. Desktop Computer Use (`act`, `get_window_state`, `list_windows`)
-
-Operates any native Windows (Win32, WPF, WinUI, Electron) or macOS (Cocoa, SwiftUI) app. All actions execute **background-first** without moving the user's physical mouse cursor.
-
-### Fast Single-Turn Desktop Batch (`act`)
-Run all steps in **one turn** against the target window:
-```json
-{
-  "window": "Notepad",
-  "steps": [
-    { "tool": "type_text", "text": "Hello world from fastuse\n" },
-    { "tool": "hotkey", "keys": "ctrl+s" }
-  ]
-}
-```
-
-Supported step tools in `act`:
-- `click`, `double_click`, `right_click`: by `target` (`"Save"`, `"Button:Save"`, `"[4]"`), `element_token`, or window-relative `x`, `y`.
-- `set_value`: instantaneously sets input field without typing (`target`, `value`).
-- `type_text`: focuses element and posts keystrokes directly (`text`).
-- `press_key`: single key (`"Enter"`, `"Tab"`, `"Escape"`, `"F5"`).
-- `hotkey`: chord (`"ctrl+s"`, `"ctrl+shift+p"` on Windows; `"cmd+s"` on macOS).
-- `scroll`: scrolls element or window (`direction`: `"down"|"up"`, `amount`: ticks).
-- `wait`: `{ "tool": "wait", "ms": 200 }` or `{ "tool": "wait", "text": "Saved" }`.
-- `delivery_mode`: `"background"` (default, zero focus steal) or `"foreground"` (only if an app refuses background messages).
-
-### Semantic Tree Read (`get_window_state`)
-Reads clickable controls in <20ms without taking screenshots:
-```json
-{
-  "window": "Visual Studio Code",
-  "max_elements": 60
-}
-```
-
-### Listing Visible Windows (`list_windows`)
-Returns visible top-level windows in 0.9ms:
-```json
-{}
-```
-
----
-
-## 3. Cross-App Coordination & Verified Workflows (`coordinate`, `workflow`)
-
-- **Cross-App Stages (`coordinate`):** Chain explicit `browser` and `desktop` stages in one call, passing extracted `{{state}}` values between surfaces (`extract` -> `verify`) and halting immediately on unclear transitions.
-- **Verified Workflows (`workflow`):** Record actions into stable fallback selector chains (`record_start` / `record_stop`) and replay via `workflow` (`action: "replay"`) or `macro_name`. Ambiguous post-dispatch outcomes halt safely without replaying completed side effects.
-
-## 4. Fallback Visual Screenshot (`screenshot`)
-
-**Use ONLY when semantic tree or DOM reading cannot see the element** (e.g. custom HTML5 canvas, OpenGL/DirectX game view, image rendering, or video player):
-```json
-{
-  "window": "Blender",
-  "max_dim": 960,
-  "quality": 55
-}
-```
-*Note: Always pass `window` whenever possible to capture only the relevant application rather than the entire multi-monitor desktop.*
-
----
-
-## 5. Antigravity Calling Convention
-
-In Antigravity, call via `call_mcp_tool`:
+Use `call_mcp_tool` with `ServerName: "fastuse"`:
 ```json
 {
   "ServerName": "fastuse",
@@ -175,15 +101,10 @@ In Antigravity, call via `call_mcp_tool`:
     "window": "Calculator",
     "steps": [
       { "tool": "click", "target": "Five" },
-      { "tool": "click", "target": "Multiply" },
-      { "tool": "click", "target": "Nine" },
       { "tool": "click", "target": "Equals" }
-    ]
+    ],
+    "observe": false
   }
 }
 ```
-
-If an older session has not yet loaded the MCP server, use the CLI fallback:
-```powershell
-& "C:\Users\Anass\Documents\GitHub\fastuse\target\release\fastuse.exe" call act '{"window":"Calculator","steps":[{"tool":"click","target":"Five"}]}'
-```
+CLI fallback for older sessions: `fastuse call act '{"window":"Calculator","steps":[{"tool":"click","target":"Five"}]}'`.

@@ -8,18 +8,190 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  checks-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (--no-default-features)
+        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+      - name: Test (--no-default-features)
+        run: cargo test --no-default-features --locked
+      - name: Build release (--no-default-features) & size budget
+        run: |
+          cargo build --release --no-default-features --locked
+          python - <<'PY'
+          import os, sys
+          path = "target/release/fastuse"
+          size = os.path.getsize(path)
+          limit = int(5.2 * 1024 * 1024)
+          mb = size / (1024 * 1024)
+          print(f"Linux --no-default-features binary: {size} bytes ({mb:.2f} MiB), budget <= 5.20 MiB")
+          if size > limit:
+              sys.exit(f"Binary size {mb:.2f} MiB exceeds 5.20 MiB budget")
+          PY
+      - name: Extension syntax check
+        run: node --check extension/*.js
+      - name: Installer & fake_browser compile/check
+        run: |
+          bash -n install.sh
+          python3 -m py_compile bench/browser/fake_browser.py bench/browser/background_regression.py
+      - name: License allowlist check
+        run: |
+          META="$(mktemp)"
+          trap 'rm -f "$META"' EXIT
+          cargo metadata --format-version 1 --locked > "$META"
+          python3 - "$META" <<'PY'
+          import json, re, sys
+          ALLOWED = {
+              "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "0BSD",
+              "ISC", "Zlib", "Unicode-3.0", "CDLA-Permissive-2.0", "IJG",
+              "Unlicense",
+          }
+          REJECTED = re.compile(r"\b(A?GPL|SSPL|LGPL)", re.I)
+
+          def split_top(expr, op):
+              parts, buf, depth = [], [], 0
+              tokens = re.findall(r"\(|\)|[^\s()]+", expr)
+              for tok in tokens:
+                  if tok == "(":
+                      depth += 1
+                      buf.append(tok)
+                  elif tok == ")":
+                      depth -= 1
+                      buf.append(tok)
+                  elif depth == 0 and tok == op:
+                      parts.append(" ".join(buf))
+                      buf = []
+                  else:
+                      buf.append(tok)
+              if buf:
+                  parts.append(" ".join(buf))
+              return parts
+
+          def ok_expr(expr):
+              expr = expr.strip()
+              if not expr:
+                  return False
+              while expr.startswith("(") and expr.endswith(")"):
+                  depth = 0
+                  wraps = True
+                  for i, ch in enumerate(expr):
+                      if ch == "(": depth += 1
+                      elif ch == ")": depth -= 1
+                      if depth == 0 and i < len(expr) - 1:
+                          wraps = False
+                          break
+                  if not wraps:
+                      break
+                  expr = expr[1:-1].strip()
+              and_terms = split_top(expr, "AND")
+              if len(and_terms) > 1:
+                  return all(ok_expr(t) for t in and_terms)
+              or_terms = split_top(expr, "OR")
+              if len(or_terms) > 1:
+                  return any(ok_expr(t) for t in or_terms)
+              if "/" in expr:
+                  return any(ok_expr(t) for t in expr.split("/"))
+              base = expr.split(" WITH ", 1)[0].strip()
+              if REJECTED.search(base):
+                  return False
+              return base in ALLOWED
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              meta = json.load(f)
+          bad = []
+          for p in meta["packages"]:
+              if not p.get("source"):
+                  continue
+              lic = p.get("license") or "NONE"
+              if not ok_expr(lic):
+                  bad.append((p["name"], p["version"], lic))
+          if bad:
+              for name, ver, lic in bad:
+                  print(f"DISALLOWED LICENSE: {name} {ver}: {lic}", file=sys.stderr)
+              sys.exit(1)
+          print(f"License check PASS ({sum(1 for p in meta['packages'] if p.get('source'))} external crates).")
+          PY
+
   build:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+    # Note: GitHub Actions macos-latest may require billing unlock (see docs/MACOS.md).
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
-        run: rustup toolchain install stable --profile minimal
-      - name: Build
-        run: cargo build --release --locked
-      - name: Test
-        run: cargo test --release --locked
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test (--no-default-features)
+        run: cargo test --no-default-features --locked
+      - name: Test (default)
+        run: cargo test --locked
+      - name: Test (--all-features)
+        run: cargo test --all-features --locked
+      - name: Build release (--no-default-features) & size budget
+        shell: bash
+        run: |
+          cargo build --release --no-default-features --locked
+          python - <<'PY'
+          import os, sys
+          ext = ".exe" if sys.platform == "win32" else ""
+          path = f"target/release/fastuse{ext}"
+          size = os.path.getsize(path)
+          limit = int(5.2 * 1024 * 1024)
+          mb = size / (1024 * 1024)
+          print(f"{sys.platform} --no-default-features binary: {size} bytes ({mb:.2f} MiB), budget <= 5.20 MiB")
+          if size > limit:
+              sys.exit(f"Binary size {mb:.2f} MiB exceeds 5.20 MiB budget")
+          PY
+      - name: Build release (default) & size budget
+        shell: bash
+        run: |
+          cargo build --release --locked
+          python - <<'PY'
+          import os, sys
+          ext = ".exe" if sys.platform == "win32" else ""
+          path = f"target/release/fastuse{ext}"
+          size = os.path.getsize(path)
+          limit = int(6.5 * 1024 * 1024)
+          mb = size / (1024 * 1024)
+          print(f"{sys.platform} default binary: {size} bytes ({mb:.2f} MiB), budget <= 6.50 MiB")
+          if size > limit:
+              sys.exit(f"Binary size {mb:.2f} MiB exceeds 6.50 MiB budget")
+          PY
+      - name: Extension syntax check
+        shell: bash
+        run: node --check extension/*.js
+      - name: Fake browser host E2E
+        env:
+          FASTUSE_DISABLE_METRICS: "1"
+        shell: bash
+        run: |
+          BIN="target/release/fastuse"
+          if [ -f "target/release/fastuse.exe" ]; then BIN="target/release/fastuse.exe"; fi
+          python bench/browser/fake_browser.py "$BIN"

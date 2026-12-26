@@ -6,8 +6,10 @@ FastUse native messaging host. Run with the rebuilt FastUse executable.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import re
+import socket
 import statistics
 import tempfile
 import threading
@@ -78,6 +80,29 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
 
+def host_rpc(data_dir, method, params=None):
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    hosts_dir = Path(data_dir) / "hosts"
+    files = sorted(hosts_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        raise AssertionError(f"no native host files found in {hosts_dir}")
+    endpoint = json.loads(files[0].read_text(encoding="utf-8"))["endpoint"]
+    req = json.dumps({"id": 1, "method": method, "params": params or {}}) + "\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5.0)
+        sock.connect(endpoint)
+        sock.sendall(req.encode("utf-8"))
+        data = b""
+        while b"\n" not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    line = data.split(b"\n", 1)[0].decode("utf-8")
+    return json.loads(line)
+
+
 def act(client, steps, session_id="bench", **kwargs):
     ms, result, _, error = client.call(
         "browser_act", dict(steps=steps, session_id=session_id, **kwargs)
@@ -94,6 +119,7 @@ def main():
     parser.add_argument("--extension-dir", type=Path, default=None, help="Override unpacked extension directory")
     args = parser.parse_args()
     extension = args.extension_dir.resolve() if args.extension_dir else (Path(__file__).resolve().parents[2] / "extension")
+    expected_ext_version = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))["version"]
     with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_port}"
@@ -123,7 +149,7 @@ def main():
                 page = context.pages[0]
                 page.goto(base + "/personal")
                 worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker")
-                assert worker.evaluate("chrome.runtime.getManifest().version") == "0.0.2"
+                assert worker.evaluate("chrome.runtime.getManifest().version") == expected_ext_version
                 client = MCP([str(args.fastuse.resolve())], env)
                 other = MCP([str(args.fastuse.resolve())], env)
                 clients.extend((client, other))
@@ -329,11 +355,87 @@ def main():
                     _, result, _, error = wait.result(timeout=5)
                     assert error and "cancelled" in result, result
 
+                # 14. Scoped cancel + guide.set / guide.clear TTL & XSS safety (via Unix native host IPC)
+                if hasattr(socket, "AF_UNIX"):
+                    with ThreadPoolExecutor(1) as pool:
+                        wait = pool.submit(client.call, "browser_act", {
+                            "tab": tab, "session_id": "bench",
+                            "steps": [{"tool": "wait", "selector": "#never", "timeout_ms": 10000}],
+                        })
+                        worker.evaluate("""async (id) => {
+                            const deadline = Date.now() + 3000;
+                            while (await chrome.action.getBadgeText({tabId: id}) !== 'RUN') {
+                                if (Date.now() > deadline) throw new Error('scoped cancel job did not start');
+                                await new Promise(resolve => setTimeout(resolve, 10));
+                            }
+                        }""", tab)
+                        empty_cancel = host_rpc(data_dir, "act.cancel", {})
+                        assert empty_cancel["result"]["cancelled"] == 0, empty_cancel
+                        other_cancel = host_rpc(data_dir, "act.cancel", {"session_id": "other"})
+                        assert other_cancel["result"]["cancelled"] == 0, other_cancel
+                        scoped_cancel = host_rpc(data_dir, "act.cancel", {"session_id": "bench"})
+                        assert scoped_cancel["result"]["cancelled"] == 1, scoped_cancel
+                        _, cancel_res, _, cancel_err = wait.result(timeout=5)
+                        assert cancel_err and "cancelled" in cancel_res, cancel_res
+
+                    blocked_guide = host_rpc(data_dir, "guide.set", {
+                        "tab": personal_id,
+                        "cues": [{"type": "pill", "pos": [10, 10], "text": "nope"}],
+                    })
+                    assert "error" in blocked_guide, blocked_guide
+
+                    xss_payload = '<img src=x onerror="window.__fu_xss=1">'
+                    g_res = host_rpc(data_dir, "guide.set", {
+                        "tab": tab,
+                        "session_id": "bench",
+                        "ttl_ms": 700,
+                        "cues": [
+                            {"type": "halo", "rect": [10, 10, 120, 40], "pulse": True},
+                            {"type": "pill", "pos": [20, 60], "text": xss_payload},
+                        ],
+                    })
+                    assert g_res.get("result", {}).get("count") == 2, g_res
+                    act(client, [{"tool": "wait", "ms": 20}], session_id="bench", tab=tab, observe=False)
+                    guide_state = worker.evaluate("""async (id) => {
+                        const [r] = await chrome.scripting.executeScript({
+                            target: {tabId: id},
+                            func: () => [document.querySelectorAll('[data-fastuse-overlay]').length, window.__fu_xss === undefined],
+                        });
+                        return r.result;
+                    }""", tab)
+                    assert guide_state == [1, True], f"guide overlay lost or XSS ran: {guide_state}"
+                    time.sleep(0.95)
+                    after_ttl = worker.evaluate("""async (id) => {
+                        const [r] = await chrome.scripting.executeScript({
+                            target: {tabId: id},
+                            func: () => document.querySelectorAll('[data-fastuse-overlay]').length,
+                        });
+                        return r.result;
+                    }""", tab)
+                    assert after_ttl == 0, f"guide overlay did not expire after TTL: {after_ttl}"
+                    host_rpc(data_dir, "guide.set", {
+                        "tab": tab,
+                        "session_id": "bench",
+                        "ttl_ms": 15000,
+                        "cues": [{"type": "pin", "index": 1, "pos": [40, 40], "label": "Clear me"}],
+                    })
+                    g_clear = host_rpc(data_dir, "guide.clear", {"tab": tab, "session_id": "bench"})
+                    assert g_clear.get("result", {}).get("cleared") == 1, g_clear
+                    after_clear = worker.evaluate("""async (id) => {
+                        const [r] = await chrome.scripting.executeScript({
+                            target: {tabId: id},
+                            func: () => document.querySelectorAll('[data-fastuse-overlay]').length,
+                        });
+                        return r.result;
+                    }""", tab)
+                    assert after_clear == 0, f"guide.clear did not remove overlay: {after_clear}"
+
                 print(f"Four-click batch median {statistics.median(durations):.1f} ms, "
                       f"max {max(durations):.1f} ms ({fixture[2]} tab)")
                 print("Verified tab isolation, share/revoke, focus rejection, scope serialization, concurrent scopes, "
                       "dynamic DOM/navigation waits, stale SPA tokens, annotations cleanup, progress streaming, "
-                      "canvas visual fallback, layout-resilient workflow replay, ambiguous guard, and takeover.")
+                      "canvas visual fallback, layout-resilient workflow replay, ambiguous guard, takeover, "
+                      "scoped cancel, and guide TTL/XSS safety.")
             finally:
                 for client in clients:
                     client.close()

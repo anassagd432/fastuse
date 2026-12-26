@@ -20,6 +20,34 @@ export function readPage(opts) {
       history.replaceState = (...a) => { bumpNav(); return origReplace(...a); };
     } catch (e) { /* ignore */ }
   }
+  if (!globalThis.__fastuseDomHooked) {
+    globalThis.__fastuseDomHooked = true;
+    globalThis.__fastuseDomRev = 0;
+    let queued = false;
+    try {
+      const mo = new MutationObserver((records) => {
+        if (queued) return;
+        for (const r of records) {
+          const tgt = r.target && r.target.nodeType === 1 ? r.target : r.target?.parentElement;
+          if (tgt && tgt.closest && tgt.closest('[data-fastuse-overlay]')) continue;
+          queued = true;
+          queueMicrotask(() => {
+            queued = false;
+            globalThis.__fastuseDomRev = (globalThis.__fastuseDomRev || 0) + 1;
+          });
+          return;
+        }
+      });
+      if (document.documentElement) {
+        mo.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['id', 'name', 'role', 'href', 'disabled', 'hidden', 'aria-hidden', 'aria-disabled'],
+        });
+      }
+    } catch (e) { /* ignore */ }
+  }
   const max = Math.max(10, Math.min(opts.max || 80, 1000));
   const scanCap = Math.min(Math.max(max * 12, 800), 3000);
   const withText = !!opts.text;
@@ -133,22 +161,60 @@ export function readPage(opts) {
     return cut(n, 80);
   }
 
+  const SECRET_LABEL_RE = /(?:^|[^a-z0-9])(?:tokens?|api.?key|secrets?|passwords?|passwd|cvv|cvc|ssn|otp)(?:[^a-z0-9]|$)/i;
+
+  function isSecretField(el) {
+    if (!el || !el.getAttribute) return false;
+    const ty = (el.type || '').toLowerCase();
+    if (ty === 'password') return true;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac.includes('cc-') || ac.includes('one-time-code')) return true;
+    const parts = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+      el.getAttribute('aria-placeholder'),
+      el.getAttribute('name'),
+      el.getAttribute('data-testid'),
+      el.getAttribute('title'),
+      el.id,
+    ];
+    if (el.labels && el.labels.length) {
+      for (const l of el.labels) parts.push(l.textContent || '');
+    }
+    const ids = el.getAttribute('aria-labelledby');
+    if (ids) {
+      const root = el.getRootNode && el.getRootNode();
+      for (const id of ids.split(/\s+/)) {
+        const ref = root && root.getElementById ? root.getElementById(id) : null;
+        if (ref) parts.push(ref.textContent || '');
+      }
+    }
+    const norm = parts.filter(Boolean).join(' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+    return SECRET_LABEL_RE.test(norm);
+  }
+
   function valueOf(el, role) {
     const t = el.tagName;
     if (t === 'INPUT') {
       const ty = (el.type || 'text').toLowerCase();
-      if (ty === 'password') return el.value ? '(hidden)' : '';
       if (ty === 'checkbox' || ty === 'radio') return el.checked ? 'checked' : '';
       if (['button', 'submit', 'reset', 'image'].includes(ty)) return '';
+      if (isSecretField(el)) return el.value ? '(hidden)' : '';
       return cut(el.value || '', 100);
     }
-    if (t === 'TEXTAREA') return cut(el.value || '', 100);
+    if (t === 'TEXTAREA') {
+      if (isSecretField(el)) return el.value ? '(hidden)' : '';
+      return cut(el.value || '', 100);
+    }
     if (t === 'SELECT') return cut(Array.from(el.selectedOptions || []).map((o) => o.text).join(', '), 100);
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'tab' || role === 'option') {
       const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected');
       return c === 'true' ? 'checked' : '';
     }
-    if (el.isContentEditable) return cut(txt(el.textContent), 100);
+    if (el.isContentEditable) {
+      if (isSecretField(el)) return txt(el.textContent) ? '(hidden)' : '';
+      return cut(txt(el.textContent), 100);
+    }
     return '';
   }
 
@@ -291,7 +357,7 @@ export function readPage(opts) {
     if (it.act) {
       idx = refs.length;
       refs.push(it.el);
-      meta.push({ role: it.role, name: it.name, id: it.id || it.name });
+      meta.push({ role: it.role, name: it.name, id: it.id || it.name, tag: it.el.tagName });
       seenEls.add(it.el);
       interactive++;
     }
@@ -311,7 +377,7 @@ export function readPage(opts) {
   for (const it of items) {
     if (it.act && !seenEls.has(it.el)) {
       refs.push(it.el);
-      meta.push({ role: it.role, name: it.name, id: it.id || it.name });
+      meta.push({ role: it.role, name: it.name, id: it.id || it.name, tag: it.el.tagName });
       seenEls.add(it.el);
     }
   }
@@ -321,6 +387,7 @@ export function readPage(opts) {
     snap: opts.snap || '',
     url: location.href,
     navSeq: globalThis.__fastuseNavSeq || 0,
+    domRev: globalThis.__fastuseDomRev || 0,
     refs,
     meta,
   };
@@ -334,6 +401,7 @@ export function readPage(opts) {
     count: interactive,
     rows: rows.length,
     truncated,
+    dom_rev: globalThis.__fastuseDomRev || 0,
     text: rows.join('\n'),
     ms: Math.round((performance.now() - t0) * 10) / 10,
   };

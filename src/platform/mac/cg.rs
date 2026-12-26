@@ -3,8 +3,12 @@
 //! owning app's name, which is still enough to find a window.
 
 use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::ptr;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
@@ -36,6 +40,45 @@ extern "C" {
     fn CGEventCreateMouseEvent(source: *const c_void, mouse_type: u32, mouse_cursor_position: CGPoint, mouse_button: u32) -> *mut c_void;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> *mut c_void;
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+}
+
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+const K_VK_ESCAPE: u16 = 53;
+
+/// Seconds since the last physical HID input event (keyboard, mouse, or trackpad).
+pub fn seconds_since_last_user_input() -> f64 {
+    unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, K_CG_ANY_INPUT_EVENT_TYPE) }
+}
+
+/// True if the Escape key is currently physically pressed.
+pub fn escape_down() -> bool {
+    unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, K_VK_ESCAPE) }
+}
+
+/// PID of the currently frontmost (active) macOS application.
+pub fn frontmost_pid() -> Option<i32> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let ws: Option<Retained<AnyObject>> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let ws = ws?;
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        let app = app?;
+        let pid: i32 = msg_send![&*app, processIdentifier];
+        if pid > 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    })
 }
 
 const ON_SCREEN_ONLY: u32 = 1;
@@ -334,11 +377,58 @@ pub fn scroll(pid: i32, direction: &str, amount: i32) -> Result<String, String> 
     Ok(format!("scroll {direction} {ticks} via CGEvent (background)"))
 }
 
+static CAP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a uniquely named `0o600` temp file inside a `0o700` per-user directory.
+struct TempCapture {
+    path: PathBuf,
+}
+
+impl TempCapture {
+    fn create() -> Result<Self, String> {
+        let uid = unsafe { geteuid() };
+        let dir = std::env::temp_dir().join(format!("fastuse-cap-u{uid}"));
+        if dir.exists() {
+            let meta = fs::symlink_metadata(&dir).map_err(|e| format!("capture temp dir stat failed: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return Err("capture temp directory is unsafe (not owned by current user or is symlink)".into());
+            }
+            if (meta.mode() & 0o777) != 0o700 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("capture temp dir chmod failed: {e}"))?;
+            }
+        } else {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("capture temp dir create failed: {e}"))?;
+        }
+        let pid = std::process::id();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        for _ in 0..8 {
+            let seq = CAP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("cap-{pid}-{seq}-{nanos}.bmp"));
+            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("capture temp file create failed: {e}")),
+            }
+        }
+        Err("could not allocate unique capture temp file".into())
+    }
+}
+
+impl Drop for TempCapture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub fn grab(t: CaptureTarget, screen_mode: bool) -> Result<Frame, String> {
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         return Err("Screen Recording permission is not granted. Run `fastuse doctor`.".into());
     }
-    let tmp = std::env::temp_dir().join(format!("fastuse-cap-{}.bmp", std::process::id()));
+    let tmp = TempCapture::create()?;
     let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
     cmd.args(["-x", "-t", "bmp"]);
     match t {
@@ -356,11 +446,12 @@ pub fn grab(t: CaptureTarget, screen_mode: bool) -> Result<Frame, String> {
             }
         }
     }
-    cmd.arg(&tmp);
+    cmd.arg(&tmp.path);
     let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-    let bytes = std::fs::read(&tmp).ok();
-    let _ = std::fs::remove_file(&tmp);
-    let data = bytes.filter(|_| ok).ok_or("screencapture failed")?;
+    if !ok {
+        return Err("screencapture failed".into());
+    }
+    let data = fs::read(&tmp.path).map_err(|_| "screencapture output missing".to_string())?;
     parse_bmp(&data)
 }
 
@@ -397,4 +488,92 @@ fn parse_bmp(data: &[u8]) -> Result<Frame, String> {
         }
     }
     Ok(Frame { w, h, bgra, at: Instant::now() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_bmp(w: i32, h_raw: i32, bpp: u16, pixels: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 54 + pixels.len()];
+        out[0..2].copy_from_slice(b"BM");
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[18..22].copy_from_slice(&w.to_le_bytes());
+        out[22..26].copy_from_slice(&h_raw.to_le_bytes());
+        out[28..30].copy_from_slice(&bpp.to_le_bytes());
+        out[54..].copy_from_slice(pixels);
+        out
+    }
+
+    #[test]
+    fn parse_bmp_variants_and_errors() {
+        // 2x2 32-bpp bottom-up: row 0 in file is bottom row of image
+        let row_bottom = [10, 20, 30, 255, 40, 50, 60, 255];
+        let row_top = [70, 80, 90, 255, 100, 110, 120, 255];
+        let mut px32 = Vec::new();
+        px32.extend_from_slice(&row_bottom);
+        px32.extend_from_slice(&row_top);
+        let f = parse_bmp(&make_bmp(2, 2, 32, &px32)).unwrap();
+        assert_eq!((f.w, f.h), (2, 2));
+        assert_eq!(&f.bgra[0..8], &row_top);
+        assert_eq!(&f.bgra[8..16], &row_bottom);
+
+        // 2x2 32-bpp top-down
+        let f_td = parse_bmp(&make_bmp(2, -2, 32, &px32)).unwrap();
+        assert_eq!(&f_td.bgra[0..8], &row_bottom);
+
+        // 1x2 24-bpp bottom-up with 4-byte row padding (3 bytes + 1 pad byte per row)
+        let px24 = [1, 2, 3, 0, 4, 5, 6, 0];
+        let f24 = parse_bmp(&make_bmp(1, 2, 24, &px24)).unwrap();
+        assert_eq!(f24.bgra, vec![4, 5, 6, 255, 1, 2, 3, 255]);
+
+        assert!(parse_bmp(b"not a bmp").is_err());
+        assert!(parse_bmp(&make_bmp(1, 1, 16, &[0, 0])).is_err());
+        assert!(parse_bmp(&make_bmp(4, 4, 32, &[0; 8])).is_err());
+    }
+
+    #[test]
+    fn vk_mapping_basics() {
+        assert_eq!(vk(" Enter "), Some(36));
+        assert_eq!(vk("RETURN"), Some(36));
+        assert_eq!(vk("cmd"), Some(55));
+        assert_eq!(vk("ArrowUp"), Some(126));
+        assert_eq!(vk("F12"), Some(111));
+        assert_eq!(vk("a"), Some(0));
+        assert_eq!(vk("0"), Some(29));
+        assert_eq!(vk("nonexistent_key"), None);
+    }
+
+    #[test]
+    fn unique_capture_temp_has_private_perms_and_cleans_up_on_drop() {
+        let t1 = TempCapture::create().unwrap();
+        let t2 = TempCapture::create().unwrap();
+        assert_ne!(t1.path, t2.path);
+        let p1 = t1.path.clone();
+        let p2 = t2.path.clone();
+
+        let dir_meta = fs::symlink_metadata(p1.parent().unwrap()).unwrap();
+        assert!(!dir_meta.file_type().is_symlink());
+        assert_eq!(dir_meta.mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(&p1).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::symlink_metadata(&p2).unwrap().mode() & 0o777, 0o600);
+
+        // O_EXCL rejects recreating an existing path
+        assert!(OpenOptions::new().write(true).create_new(true).open(&p1).is_err());
+
+        drop(t1);
+        assert!(!p1.exists());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = t2;
+            panic!("simulated error");
+        }));
+        assert!(!p2.exists());
+    }
+
+    #[test]
+    fn takeover_probes_are_sane() {
+        let idle = seconds_since_last_user_input();
+        assert!(idle.is_finite() && idle >= 0.0);
+        let _ = frontmost_pid();
+    }
 }

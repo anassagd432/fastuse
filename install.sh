@@ -3,6 +3,16 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/anassagd432/fastuse/main/install.sh | bash
 #   or inside cloned repo: ./install.sh
+#
+# Note: Prebuilt release tarballs are published for macOS (arm64, x86_64) and verified against
+# SHA256SUMS. Linux currently builds from source (`cargo build --release --locked`) until Linux
+# prebuilt tarballs ship.
+#
+# Environment overrides:
+#   FASTUSE_REPO     GitHub repo (default: anassagd432/fastuse)
+#   FASTUSE_VERSION  Release tag to install (default: latest)
+#   FASTUSE_BIN_DIR  Install directory (default: $HOME/.local/bin)
+#   FASTUSE_NO_AGY   Set to 1 to skip Antigravity skill/rule setup
 set -euo pipefail
 
 REPO="${FASTUSE_REPO:-anassagd432/fastuse}"
@@ -10,8 +20,47 @@ VERSION="${FASTUSE_VERSION:-latest}"
 PREFIX_BIN="${FASTUSE_BIN_DIR:-$HOME/.local/bin}"
 SRC_DIR="$HOME/.fastuse/src"
 NO_AGY="${FASTUSE_NO_AGY:-0}"
+TMP_DIR=""
+
+cleanup_tmp() {
+  if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+  TMP_DIR=""
+}
+trap cleanup_tmp EXIT
 
 mkdir -p "$PREFIX_BIN"
+
+sha256_file() {
+  local file="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    echo "Error: neither shasum nor sha256sum found; cannot verify release checksum." >&2
+    exit 1
+  fi
+}
+
+verify_tarball_safe() {
+  local archive="$1"
+  local bad_path bad_type
+  bad_path="$(tar -tzf "$archive" | awk '
+    /^\// { print; exit 1 }
+    /(^|\/)\.\.(\/|$)/ { print; exit 1 }
+  ')" || {
+    echo "Error: refusing to extract unsafe path from $archive: $bad_path" >&2
+    exit 1
+  }
+  bad_type="$(tar -tvzf "$archive" | awk '
+    substr($1,1,1) !~ /^[-d]$/ { print; exit 1 }
+  ')" || {
+    echo "Error: refusing to extract symlink or special entry from $archive: $bad_type" >&2
+    exit 1
+  }
+}
 
 detect_root() {
   local script_path="${BASH_SOURCE[0]-}"
@@ -31,10 +80,13 @@ detect_root() {
 }
 
 install_prebuilt_if_available() {
-  local os arch asset url tmp
+  local os arch asset base_url url sums_url want got
   os="$(uname -s)"
   arch="$(uname -m)"
   if [ "$os" != "Darwin" ]; then
+    if [ "$os" = "Linux" ]; then
+      echo "==> Linux prebuilt tarballs are not yet shipped; building from source"
+    fi
     return 1
   fi
   case "$arch" in
@@ -43,54 +95,45 @@ install_prebuilt_if_available() {
     *) return 1 ;;
   esac
   if [ "$VERSION" = "latest" ]; then
-    url="https://github.com/$REPO/releases/latest/download/$asset"
+    base_url="https://github.com/$REPO/releases/latest/download"
   else
-    url="https://github.com/$REPO/releases/download/$VERSION/$asset"
+    base_url="https://github.com/$REPO/releases/download/$VERSION"
   fi
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
-  echo "==> checking prebuilt release ($asset)"
-  if curl -fsSL "$url" -o "$tmp/$asset" 2>/dev/null; then
-    tar -xzf "$tmp/$asset" -C "$tmp"
-    if [ -f "$tmp/fastuse/fastuse" ]; then
-      cp -f "$tmp/fastuse/fastuse" "$PREFIX_BIN/fastuse"
-      chmod +x "$PREFIX_BIN/fastuse"
-      if [ -f "$tmp/fastuse/skills/fastuse/SKILL.md" ]; then
-        install_skills "$tmp/fastuse/skills/fastuse/SKILL.md"
-      fi
-      return 0
-    fi
-  fi
-  return 1
-}
+  url="$base_url/$asset"
+  sums_url="$base_url/SHA256SUMS"
 
-install_skills() {
-  local skill_src="$1"
-  if [ "$NO_AGY" = "1" ]; then
-    return 0
+  cleanup_tmp
+  TMP_DIR="$(mktemp -d)"
+  echo "==> checking prebuilt release ($asset, version=$VERSION)"
+  if ! curl -fsSL "$url" -o "$TMP_DIR/$asset" 2>/dev/null; then
+    cleanup_tmp
+    return 1
   fi
-  for SKILL_DIR in "$HOME/.gemini/antigravity/global_skills/fastuse" "$HOME/.gemini/config/skills/fastuse"; do
-    mkdir -p "$SKILL_DIR"
-    cp -f "$skill_src" "$SKILL_DIR/SKILL.md"
-  done
 
-  local GEMINI_MD="$HOME/.gemini/config/GEMINI.md"
-  mkdir -p "$(dirname "$GEMINI_MD")"
-  if ! grep -q "FASTUSE_COMPUTER_USE_START" "$GEMINI_MD" 2>/dev/null; then
-    cat >> "$GEMINI_MD" << 'EOF'
-
-<!-- FASTUSE_COMPUTER_USE_START -->
-## Default Computer Use & Browser Use Engine (`fastuse` MCP)
-`fastuse` (MCP server `fastuse`) is Antigravity's **primary, default Computer Use and Browser Use tool** on both Windows and macOS.
-The user never needs to mention `fastuse` by name. Automatically route requests as follows:
-1. **Browser tasks ("access my Brave browser tab", "check my Chrome tab", "click/fill/navigate on the page", "open this site in my browser"):**
-   - Immediately use MCP server `fastuse` tools `browser_state` and `browser_act`.
-   - Do **not** launch Playwright, Puppeteer, or headless CDP browsers when the user asks to read or interact with their browser tab.
-2. **Desktop / OS tasks ("do this on my computer", "operate <app>", "click/type/scroll in <window>", "what windows are open", "screenshot <window>"):**
-   - Immediately use MCP server `fastuse` tools `act`, `get_window_state`, `list_windows`, and `screenshot`.
-<!-- FASTUSE_COMPUTER_USE_END -->
-EOF
+  # Once the tarball downloads, SHA256SUMS verification is mandatory.
+  if ! curl -fsSL "$sums_url" -o "$TMP_DIR/SHA256SUMS"; then
+    echo "Error: failed to download SHA256SUMS from $sums_url; refusing unverified install." >&2
+    exit 1
   fi
+  want="$(tr -d '\r' < "$TMP_DIR/SHA256SUMS" | awk -v a="$asset" '{sub(/^\*/, "", $2); if ($2 == a) print $1}' | head -n 1)"
+  got="$(sha256_file "$TMP_DIR/$asset")"
+  if [ -z "$want" ] || [ "${#want}" -ne 64 ] || [ "$want" != "$got" ]; then
+    echo "Error: SHA256 mismatch for $asset (expected '${want:-missing}', got '$got'). Refusing to install." >&2
+    exit 1
+  fi
+  echo "==> checksum verified ($asset)"
+
+  verify_tarball_safe "$TMP_DIR/$asset"
+  mkdir -p "$TMP_DIR/x"
+  tar -xzf "$TMP_DIR/$asset" -C "$TMP_DIR/x"
+  if [ ! -f "$TMP_DIR/x/fastuse/fastuse" ]; then
+    echo "Error: archive $asset did not contain expected fastuse/fastuse binary." >&2
+    exit 1
+  fi
+  cp -f "$TMP_DIR/x/fastuse/fastuse" "$PREFIX_BIN/fastuse"
+  chmod +x "$PREFIX_BIN/fastuse"
+  cleanup_tmp
+  return 0
 }
 
 ROOT=""
@@ -106,21 +149,31 @@ else
     exit 1
   fi
   if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" fetch --depth 1 origin main
-    git -C "$SRC_DIR" reset --hard origin/main
+    if [ -n "$(git -C "$SRC_DIR" status --porcelain)" ]; then
+      echo "Warning: local edits detected in $SRC_DIR; skipping git reset/update and building existing tree." >&2
+    elif [ "$VERSION" = "latest" ]; then
+      git -C "$SRC_DIR" fetch --depth 1 origin main
+      git -C "$SRC_DIR" checkout -B main origin/main
+    else
+      git -C "$SRC_DIR" fetch --depth 1 origin tag "$VERSION"
+      git -C "$SRC_DIR" checkout --detach "$VERSION"
+    fi
   else
     mkdir -p "$(dirname "$SRC_DIR")"
-    git clone --depth 1 "https://github.com/$REPO.git" "$SRC_DIR"
+    if [ "$VERSION" = "latest" ]; then
+      git clone --depth 1 "https://github.com/$REPO.git" "$SRC_DIR"
+    else
+      git clone --depth 1 --branch "$VERSION" "https://github.com/$REPO.git" "$SRC_DIR"
+    fi
   fi
   ROOT="$SRC_DIR"
 fi
 
 if [ -n "$ROOT" ]; then
-  echo "==> building fastuse (release)"
-  (cd "$ROOT" && cargo build --release)
+  echo "==> building fastuse (release, --locked)"
+  (cd "$ROOT" && cargo build --release --locked)
   cp -f "$ROOT/target/release/fastuse" "$PREFIX_BIN/fastuse"
   chmod +x "$PREFIX_BIN/fastuse"
-  install_skills "$ROOT/skills/fastuse/SKILL.md"
 fi
 
 # Ensure ~/.local/bin is in PATH for zsh/bash if needed
@@ -136,6 +189,7 @@ case ":${PATH}:" in
     ;;
 esac
 
+# `fastuse setup` is the single source of truth for MCP configs, skills, and Antigravity rules.
 BIN="$PREFIX_BIN/fastuse"
 "$BIN" --version
 if [ "$NO_AGY" = "1" ]; then
@@ -149,6 +203,5 @@ echo "Installed fastuse to: $BIN"
 echo "Next steps:"
 echo "  1. Open a connected browser (if needed):  fastuse browser-open"
 echo "  2. Verify health & local models:          fastuse doctor && fastuse models"
-echo "  2. Verify health:             fastuse doctor"
-echo "  3. Claude Code MCP add:       claude mcp add fastuse \"$BIN\""
+echo "  3. Claude Code MCP add:                   claude mcp add fastuse \"$BIN\""
 "$BIN" doctor || true

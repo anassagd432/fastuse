@@ -1,14 +1,15 @@
-//! macOS backend (M1 plus the agent overlay).
+//! macOS backend (Accessibility + CoreGraphics + AppKit agent overlay).
 //!
-//! Working: window list (CoreGraphics), UI tree and element actions through the Accessibility API,
-//! the agent cursor / screen-edge glow / banner (AppKit), `fastuse doctor`. Not yet: typing, keys,
-//! coordinate clicks (M2) and screenshots (M3). Those return clear "not implemented yet" errors
-//! and capabilities report them.
+//! Working: window list and capture (CoreGraphics / `screencapture`), UI tree and element actions
+//! (Accessibility API), background/foreground keyboard & mouse input (CGEvent), agent cursor /
+//! screen-edge glow / banner / target annotation / Guide Mode / non-activating ConfirmCard (AppKit),
+//! takeover detection (HID idle + frontmost app PID + Escape key state), and `fastuse doctor`.
 
 mod ax;
 mod cg;
 mod overlay;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use objc2::MainThreadMarker;
@@ -16,20 +17,34 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 use crate::imaging::Frame;
 use crate::platform::{
-    center_in, pick_window, resolve_in, Capabilities, CaptureTarget, ClickKind, ElementMeta, Platform, TreeRead,
-    WindowInfo, WindowQuery,
+    center_in, pick_window, resolve_in, Capabilities, CaptureTarget, ClickKind, ElementMeta, Platform,
+    TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery,
 };
+
+const SELF_INPUT_GRACE_MS: u64 = 250;
 
 pub struct MacPlatform {
     elements: Vec<ax::Owned>,
     meta: Vec<ElementMeta>,
     last_pid: u32,
+    started_at: Instant,
+    last_self_input_ms: AtomicU32,
 }
 
 impl MacPlatform {
     pub fn new() -> Result<Self, String> {
         crate::overlay::init(overlay::MacSurface::new);
-        Ok(Self { elements: Vec::new(), meta: Vec::new(), last_pid: 0 })
+        Ok(Self {
+            elements: Vec::new(),
+            meta: Vec::new(),
+            last_pid: 0,
+            started_at: Instant::now(),
+            last_self_input_ms: AtomicU32::new(0),
+        })
+    }
+
+    fn elapsed_ms(&self) -> u32 {
+        self.started_at.elapsed().as_millis().min(u32::MAX as u128) as u32
     }
 }
 
@@ -176,12 +191,67 @@ impl Platform for MacPlatform {
         crate::overlay::set_active(active);
     }
 
+    fn dismiss_overlay(&self) -> Option<f64> {
+        crate::overlay::dismiss_frame()
+    }
+
+    fn annotate_target(&self, rect: Option<[i32; 4]>, label: Option<String>) {
+        crate::overlay::annotate(rect, label);
+    }
+
+    fn takeover_snapshot(&self, expected_fg_window: Option<i64>) -> TakeoverSnapshot {
+        let fg_pid = expected_fg_window
+            .and_then(|wid| cg::list(std::process::id()).into_iter().find(|w| w.info.id == wid).map(|w| w.info.pid as isize))
+            .or_else(|| expected_fg_window.and_then(|_| cg::frontmost_pid().map(|p| p as isize)));
+        TakeoverSnapshot {
+            input_tick: self.elapsed_ms().max(1),
+            fg_window: fg_pid,
+        }
+    }
+
+    fn mark_self_input(&self, snapshot: &mut TakeoverSnapshot) {
+        let now = self.elapsed_ms().max(1);
+        self.last_self_input_ms.store(now, Ordering::Relaxed);
+        snapshot.input_tick = now;
+    }
+
+    fn check_takeover(&self, snapshot: &TakeoverSnapshot, check_escape: bool) -> Option<String> {
+        if check_escape && cg::escape_down() {
+            return Some("desktop task cancelled: Escape key pressed by user".into());
+        }
+        if let Some(expected_pid) = snapshot.fg_window {
+            if let Some(cur_pid) = cg::frontmost_pid() {
+                if cur_pid as isize != expected_pid {
+                    return Some("desktop task cancelled: user switched foreground app".into());
+                }
+            }
+        }
+        if snapshot.input_tick != 0 {
+            let idle_s = cg::seconds_since_last_user_input();
+            if idle_s.is_finite() && idle_s >= 0.0 {
+                let idle_ms = (idle_s * 1000.0) as u64;
+                let now_ms = self.elapsed_ms() as u64;
+                let last_event_ms = now_ms.saturating_sub(idle_ms);
+                let last_self = self.last_self_input_ms.load(Ordering::Relaxed) as u64;
+                let min_event_ms = if last_self > 0 {
+                    (snapshot.input_tick as u64).max(last_self.saturating_add(SELF_INPUT_GRACE_MS))
+                } else {
+                    (snapshot.input_tick as u64).saturating_add(35)
+                };
+                if last_event_ms > min_event_ms {
+                    return Some("desktop task cancelled: user input detected".into());
+                }
+            }
+        }
+        None
+    }
+
     fn doctor(&self) -> String {
         let ax_ok = ax::trusted();
         let sr_ok = unsafe { cg::CGPreflightScreenCaptureAccess() };
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into());
         let wins = cg::list(std::process::id());
-        let titled = wins.iter().filter(|w| w.info.title.contains(" â€” ")).count();
+        let titled = wins.iter().filter(|w| w.info.title.contains(" — ")).count();
         let mut s = String::new();
         s += &format!("fastuse {} on macOS\nbinary: {exe}\n\n", env!("CARGO_PKG_VERSION"));
         s += &format!(
@@ -190,7 +260,7 @@ impl Platform for MacPlatform {
         );
         s += &format!(
             "Screen Recording: {}\n",
-            if sr_ok { "granted" } else { "NOT granted: window titles stay hidden (app names still work); screenshots need it (M3)" }
+            if sr_ok { "granted" } else { "NOT granted: window titles stay hidden (app names still work); screenshots need it" }
         );
         s += &format!("Visible windows:  {} ({} with titles)\n\n", wins.len(), titled);
         if !ax_ok || !sr_ok {
@@ -226,6 +296,7 @@ where
                 1
             }
         };
+        let _ = crate::overlay::clear_all_sync(250);
         std::process::exit(code);
     });
     app.run();

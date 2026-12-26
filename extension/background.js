@@ -7,7 +7,7 @@
 //   and nothing else, never sites on the blocklist, and nothing at all while it is paused in the popup.
 
 import { readPage } from './reader.js';
-import { runSteps, captureCanvasVisual, controlPageRecorder } from './actions.js';
+import { runSteps, captureCanvasVisual, controlPageRecorder, setGuideOverlay, clearGuideOverlay } from './actions.js';
 
 const HOST = 'com.fastuse.browser';
 const VERSION = chrome.runtime.getManifest().version;
@@ -59,10 +59,18 @@ const lastTabs = new Map();
 function updateOwnership(update) {
   const write = ownershipWrites.then(async () => {
     const ses = await sessionGet();
-    await chrome.storage.session.set(update(ses));
+    const patch = update(ses);
+    if (patch && Object.keys(patch).length) await chrome.storage.session.set(patch);
   });
   ownershipWrites = write.catch(() => {});
   return write;
+}
+
+async function rememberLastTab(scope, tabId) {
+  lastTabs.set(scope, tabId);
+  if (scope === 'default') {
+    await updateOwnership((ses) => (ses.last === tabId ? null : { last: tabId }));
+  }
 }
 
 function scopeOf(p) {
@@ -96,20 +104,121 @@ async function controllable(tab, scope) {
   return allowed(tab, st, ses, scope);
 }
 
+const MAX_COMPLETED_REQUESTS = 100;
+const DEFAULT_GUIDE_TTL_MS = 15000;
+const MAX_GUIDE_TTL_MS = 60000;
 const jobs = new Map();
 const scopeQueues = new Map();
 const completedRequests = new Map();
 const inFlightRequests = new Map();
+const guidedTabs = new Set();
 const recentBatchTimes = [];
 const recordingState = { active: false, scope: 'default', steps: [] };
+let completedLoaded = null;
+let completedWrites = Promise.resolve();
+
+function toCompletedMetadata(result) {
+  if (!result || typeof result !== 'object') return { failed: true, error: 'unknown result', cachedAt: Date.now() };
+  return {
+    log: Array.isArray(result.log) ? result.log.slice(-40) : [],
+    failed: !!result.failed,
+    ambiguous: !!result.ambiguous,
+    cancelled: !!result.cancelled,
+    error: result.error || null,
+    nonRetryable: !!result.nonRetryable,
+    visibility: result.visibility || 'unknown',
+    timing: result.timing || null,
+    cachedAt: Date.now(),
+  };
+}
+
+function isNonRetryableError(err) {
+  const msg = String(err && err.message ? err.message : err).toLowerCase();
+  return (
+    msg.includes('ambiguous') ||
+    msg.includes('stale element reference') ||
+    msg.includes('refusing to type into') ||
+    msg.includes('sensitive-site blocklist') ||
+    msg.includes('separate window or tab') ||
+    msg.includes('cannot activate or focus tabs') ||
+    msg.includes('not one the agent may use') ||
+    msg.includes('invalid browser url') ||
+    msg.includes('session_id must contain')
+  );
+}
+
+async function ensureCompletedLoaded() {
+  if (!completedLoaded) {
+    completedLoaded = (async () => {
+      const stored = await chrome.storage.session.get(['completedRequests']).catch(() => ({}));
+      const entries = Array.isArray(stored?.completedRequests) ? stored.completedRequests : [];
+      for (const entry of entries.slice(-MAX_COMPLETED_REQUESTS)) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [k, v] = entry;
+        if (typeof k === 'string' && k && v && typeof v === 'object' && !completedRequests.has(k)) {
+          completedRequests.set(k, v);
+        }
+      }
+    })();
+  }
+  await completedLoaded;
+}
+
+function persistCompletedRequests() {
+  const entries = [...completedRequests.entries()]
+    .slice(-MAX_COMPLETED_REQUESTS)
+    .map(([k, v]) => [k, toCompletedMetadata(v)]);
+  const write = completedWrites.then(() =>
+    chrome.storage.session.set({ completedRequests: entries })
+  );
+  completedWrites = write.catch(() => {});
+  return write;
+}
 
 function recordCompletedRequest(requestId, result) {
   if (!requestId) return;
+  completedRequests.delete(requestId);
   completedRequests.set(requestId, result);
-  if (completedRequests.size > 100) {
+  while (completedRequests.size > MAX_COMPLETED_REQUESTS) {
     const oldest = completedRequests.keys().next().value;
     completedRequests.delete(oldest);
   }
+  persistCompletedRequests().catch(() => {});
+}
+
+function clampGuideTtl(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_GUIDE_TTL_MS;
+  return Math.min(Math.max(Math.round(n), 500), MAX_GUIDE_TTL_MS);
+}
+
+async function clearGuideTab(tabId) {
+  guidedTabs.delete(tabId);
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: clearGuideOverlay,
+    args: [],
+  }).catch(() => {});
+}
+
+async function clearAllGuides(scopeFilter = null) {
+  const ids = [...guidedTabs];
+  const [st, ses] = await Promise.all([settings(), sessionGet()]);
+  let cleared = 0;
+  await Promise.allSettled(ids.map(async (id) => {
+    const t = await chrome.tabs.get(id).catch(() => null);
+    if (!t) {
+      guidedTabs.delete(id);
+      return;
+    }
+    if (!allowed(t, st, ses, scopeFilter || undefined)) {
+      if (!scopeFilter) guidedTabs.delete(id);
+      return;
+    }
+    await clearGuideTab(id);
+    cleared++;
+  }));
+  return cleared;
 }
 
 function serializeScope(scope, fn) {
@@ -120,6 +229,7 @@ function serializeScope(scope, fn) {
       scopeQueues.delete(scope);
     }
   });
+  cleanup.catch(() => {});
   scopeQueues.set(scope, cleanup);
   return next;
 }
@@ -179,6 +289,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (id) => {
+  guidedTabs.delete(id);
   for (const [scope, tab] of lastTabs) if (tab === id) lastTabs.delete(scope);
   await updateOwnership((ses) => {
     delete ses.scopes[id];
@@ -205,7 +316,9 @@ async function newOwnedTab(url, job) {
   const tab = await chrome.tabs.create({ url, active: false, windowId: win.id });
   await groupTab(tab.id, tab.windowId).catch(() => {});
   await updateOwnership((ses) => ({
-    owned: [...ses.owned, tab.id], tabScopes: { ...ses.scopes, [tab.id]: job.scope },
+    owned: ses.owned.includes(tab.id) ? ses.owned : [...ses.owned, tab.id],
+    tabScopes: { ...ses.scopes, [tab.id]: job.scope },
+    last: job.scope === 'default' ? tab.id : ses.last,
   }));
   lastTabs.set(job.scope, tab.id);
   return tab;
@@ -252,7 +365,7 @@ async function pickTab(id, scope = 'default') {
   if (id !== undefined && id !== null) {
     const t = await chrome.tabs.get(id).catch(() => null);
     if (!t) throw new Error('no tab ' + id);
-    const why = blockedReason(t.url || '');
+    const why = blockedReason(t.pendingUrl || t.url || '');
     if (why) throw new Error(why);
     if (!(await controllable(t, scope))) throw new Error('tab ' + id + ' is not one the agent may use: open pages with browser_act (navigate), or ask the user to share that tab in the fastuse popup');
     return t;
@@ -289,7 +402,7 @@ async function read(tab, p) {
   }
   const r = res && res[0] && res[0].result;
   if (!r) throw new Error('the page returned nothing (it may still be loading)');
-  lastTabs.set(scopeOf(p), tab.id);
+  await rememberLastTab(scopeOf(p), tab.id);
   const t = await chrome.tabs.get(tab.id).catch(() => tab);
   return { tab: { id: t.id, title: t.title || '', url: t.url || '', active: !!t.active }, page: r };
 }
@@ -360,8 +473,13 @@ async function actRun(p, msgId = null) {
 
   const requestId = typeof p.request_id === 'string' && p.request_id ? p.request_id : null;
   if (requestId) {
+    await ensureCompletedLoaded();
     if (completedRequests.has(requestId)) {
-      return { ...completedRequests.get(requestId), deduplicated: true };
+      const cached = completedRequests.get(requestId);
+      if (cached?.nonRetryable && cached?.error) {
+        throw new Error(cached.error);
+      }
+      return { ...cached, deduplicated: true };
     }
     if (inFlightRequests.has(requestId)) {
       throw new Error('ambiguous: request_id ' + requestId + ' is already in flight; refusing duplicate execution');
@@ -370,8 +488,15 @@ async function actRun(p, msgId = null) {
 
   return serializeScope(scope, async () => {
     if ((await settings()).paused) throw new Error('the agent is paused in the FastUse popup');
-    if (requestId && completedRequests.has(requestId)) {
-      return { ...completedRequests.get(requestId), deduplicated: true };
+    if (requestId) {
+      await ensureCompletedLoaded();
+      if (completedRequests.has(requestId)) {
+        const cached = completedRequests.get(requestId);
+        if (cached?.nonRetryable && cached?.error) {
+          throw new Error(cached.error);
+        }
+        return { ...cached, deduplicated: true };
+      }
     }
     const job = { id: crypto.randomUUID(), requestId, scope, tabId: null, controller: new AbortController(), progress: null };
     jobs.set(scope, job);
@@ -385,6 +510,18 @@ async function actRun(p, msgId = null) {
       }
       recordCompletedRequest(requestId, result);
       return result;
+    } catch (err) {
+      if (requestId && isNonRetryableError(err)) {
+        const msg = String(err && err.message ? err.message : err);
+        recordCompletedRequest(requestId, {
+          failed: true,
+          nonRetryable: true,
+          ambiguous: msg.toLowerCase().includes('ambiguous'),
+          error: msg,
+          log: ['FAILED: ' + msg],
+        });
+      }
+      throw err;
     } finally {
       jobs.delete(scope);
       if (requestId) inFlightRequests.delete(requestId);
@@ -433,7 +570,7 @@ async function executeBatch(p, job, msgId) {
         tab = r.tab;
         await mark(tab);
         if (tab) {
-          lastTabs.set(job.scope, tab.id);
+          await rememberLastTab(job.scope, tab.id);
           visibility = tab.active ? 'visible' : 'hidden';
         }
         log.push(i + 1 + '. ' + r.msg);
@@ -458,7 +595,7 @@ async function executeBatch(p, job, msgId) {
       failed = true;
       break;
     }
-    const why = blockedReason(tab.url || '');
+    const why = blockedReason(tab.pendingUrl || tab.url || '');
     if (why || !(await controllable(tab, job.scope))) {
       log.push(i + 1 + '. FAILED ' + s.tool + ': ' + (why || 'the agent may not use this tab'));
       failed = true;
@@ -567,7 +704,7 @@ async function executeBatch(p, job, msgId) {
     const live = await chrome.tabs.get(tab.id).catch(() => null);
     if (live) {
       try {
-        const why = blockedReason(live.url || '');
+        const why = blockedReason(live.pendingUrl || live.url || '');
         if (why) result.note = 'the page moved to a blocked site: ' + why;
         else {
           result.state = await read(live, { ...p, snap: p.snap_next });
@@ -587,12 +724,51 @@ async function actCancel(p = {}) {
   const targetReq = p.request_id || null;
   const targetScope = p.session_id || null;
   for (const job of jobs.values()) {
-    if ((targetReq && job.requestId === targetReq) || (targetScope && job.scope === targetScope) || (!targetReq && !targetScope)) {
+    if ((targetReq && job.requestId === targetReq) || (targetScope && job.scope === targetScope) || (p.all === true)) {
       await cancelJob(job);
       count++;
     }
   }
   return { cancelled: count };
+}
+
+async function guideSet(p = {}) {
+  const scope = scopeOf(p);
+  const tab = await pickTab(p.tab, scope);
+  const [st, ses] = await Promise.all([settings(), sessionGet()]);
+  if (!allowed(tab, st, ses, scope)) {
+    throw new Error('tab ' + tab.id + ' is not allowed for guide overlay');
+  }
+  const cues = Array.isArray(p.cues) ? p.cues.slice(0, 24) : [];
+  const ttlMs = clampGuideTtl(p.ttl_ms);
+  const res = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: setGuideOverlay,
+    args: [cues, ttlMs, originOf(tab.pendingUrl || tab.url || '')],
+  });
+  const out = res?.[0]?.result || {};
+  if (cues.length) guidedTabs.add(tab.id);
+  else guidedTabs.delete(tab.id);
+  return { tabId: tab.id, count: out.count ?? cues.length, ttl_ms: ttlMs, ok: out.ok !== false };
+}
+
+async function guideClear(p = {}) {
+  if (p.all === true || (p.tab === undefined && p.session_id === undefined)) {
+    const cleared = await clearAllGuides();
+    return { cleared };
+  }
+  const scope = scopeOf(p);
+  if (p.tab !== undefined && p.tab !== null) {
+    const tab = await pickTab(p.tab, scope);
+    const [st, ses] = await Promise.all([settings(), sessionGet()]);
+    if (!allowed(tab, st, ses, scope)) {
+      throw new Error('tab ' + tab.id + ' is not allowed for guide overlay');
+    }
+    await clearGuideTab(tab.id);
+    return { cleared: 1, tabId: tab.id };
+  }
+  const cleared = await clearAllGuides(scope);
+  return { cleared };
 }
 
 async function captureScopedVisual(p = {}) {
@@ -673,6 +849,8 @@ const METHODS = {
   'act.run': actRun,
   'act.runScoped': actRun,
   'act.cancel': actCancel,
+  'guide.set': guideSet,
+  'guide.clear': guideClear,
   'record.control': controlRecording,
 };
 
@@ -695,15 +873,20 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     const st = await settings();
     const ses = await sessionGet();
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const origin = originOf(tab?.url || '');
-    const shareable = Boolean(origin && !blockedReason(tab.url) && !st.unshared.includes(origin)
+    const tabUrl = tab?.pendingUrl || tab?.url || '';
+    const origin = originOf(tabUrl);
+    const shareable = Boolean(origin && !blockedReason(tabUrl) && !st.unshared.includes(origin)
       && !ses.owned.includes(tab.id));
     if (m.type === 'toggle-pause') {
+      if (!st.paused) {
+        await clearAllGuides();
+        await Promise.all([...jobs.values()].map(cancelJob));
+      }
       await chrome.storage.local.set({ paused: !st.paused });
-      if (!st.paused) await Promise.all([...jobs.values()].map(cancelJob));
     }
     if (m.type === 'toggle-share' && shareable) {
       if (ses.shared[tab.id] === origin) {
+        await clearGuideTab(tab.id);
         delete ses.shared[tab.id];
         await Promise.all([...jobs.values()].filter((job) => job.tabId === tab.id).map(cancelJob));
       } else {
@@ -772,6 +955,7 @@ function connect() {
   port.onMessage.addListener(onMessage);
   port.onDisconnect.addListener(() => {
     for (const job of jobs.values()) cancelJob(job).catch(() => {});
+    clearAllGuides().catch(() => {});
     lastError = (chrome.runtime.lastError && chrome.runtime.lastError.message) || 'disconnected';
     port = null;
     bridgeState = 'reconnecting';
