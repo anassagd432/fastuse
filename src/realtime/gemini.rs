@@ -57,7 +57,9 @@ impl GeminiLiveProvider {
         // Enforce header-only auth: reject any URL containing `?key=` or `&key=`.
         let lower_url = url.to_ascii_lowercase();
         if lower_url.contains("?key=") || lower_url.contains("&key=") || url.contains(key) {
-            return Err("Gemini Live API key must be passed in x-goog-api-key header, never in URL".into());
+            return Err(
+                "Gemini Live API key must be passed in x-goog-api-key header, never in URL".into(),
+            );
         }
         let parsed = parse_ws_url(url)?;
         if !parsed.tls && !parsed.is_loopback() {
@@ -171,10 +173,7 @@ impl GeminiLiveProvider {
                 {
                     for part in parts {
                         if let Some(inline) = part.get("inlineData") {
-                            let mime = inline
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let mime = inline.get("mimeType").and_then(Value::as_str).unwrap_or("");
                             if mime.to_ascii_lowercase().starts_with("audio/pcm") {
                                 if let Some(b64) = inline.get("data").and_then(Value::as_str) {
                                     if let Ok(bytes) = B64.decode(b64) {
@@ -209,8 +208,16 @@ impl GeminiLiveProvider {
             .and_then(Value::as_array)
         {
             for fc in calls {
-                let call_id = fc.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let call_id = fc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 if !name.is_empty() {
                     let cid = if call_id.is_empty() {
@@ -331,7 +338,11 @@ impl RealtimeProvider for GeminiLiveProvider {
             .map_err(|e| self.redactor.redact_str(&e))
     }
 
-    fn cancel_response(&mut self, _item_id: Option<&str>, _audio_end_ms: u64) -> Result<(), String> {
+    fn cancel_response(
+        &mut self,
+        _item_id: Option<&str>,
+        _audio_end_ms: u64,
+    ) -> Result<(), String> {
         // BidiGenerateContent relies on server-side interruption; suppress any residual
         // audio frames from the interrupted turn until `turnComplete`.
         self.suppress_audio_until_turn_complete = true;
@@ -377,7 +388,9 @@ impl RealtimeProvider for GeminiLiveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::realtime::ws::test_util::{read_client_frame, spawn_mock_ws_server, write_server_frame};
+    use crate::realtime::ws::test_util::{
+        read_client_frame, spawn_mock_ws_server, write_server_frame,
+    };
 
     #[test]
     fn gemini_uses_header_auth_never_url_key_and_handles_binary_json() {
@@ -473,7 +486,9 @@ mod tests {
         let res = GeminiLiveProvider::connect(GeminiLiveConfig {
             api_key: "AIzaSecretLeakAttempt123456".into(),
             model: DEFAULT_GEMINI_LIVE_MODEL.into(),
-            url: Some("wss://generativelanguage.googleapis.com/ws?key=AIzaSecretLeakAttempt123456".into()),
+            url: Some(
+                "wss://generativelanguage.googleapis.com/ws?key=AIzaSecretLeakAttempt123456".into(),
+            ),
             instructions: "".into(),
             tools: vec![],
             redactor: Redactor::new(),

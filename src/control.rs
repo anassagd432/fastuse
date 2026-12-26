@@ -153,7 +153,7 @@ impl CancelToken {
     }
 }
 
-type CancelHook = Box<dyn Fn(&str) + Send>;
+pub type CancelHook = Box<dyn Fn(&str) + Send>;
 
 #[derive(Default)]
 pub struct RequestRegistry {
@@ -284,7 +284,9 @@ impl TaskControl {
         if let Ok(mut g) = self.state.lock() {
             if matches!(
                 *g,
-                TaskControlState::Pausing | TaskControlState::Paused | TaskControlState::AwaitingInput
+                TaskControlState::Pausing
+                    | TaskControlState::Paused
+                    | TaskControlState::AwaitingInput
             ) {
                 *g = TaskControlState::Running;
             }
@@ -327,7 +329,10 @@ impl TaskControl {
         loop {
             token.check()?;
             self.root_token.check()?;
-            let mut g = self.state.lock().map_err(|_| "task control poisoned".to_string())?;
+            let mut g = self
+                .state
+                .lock()
+                .map_err(|_| "task control poisoned".to_string())?;
             match *g {
                 TaskControlState::Pausing => {
                     *g = TaskControlState::Paused;

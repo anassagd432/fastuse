@@ -94,7 +94,12 @@ impl Drop for LlamaGuard {
 fn text_of(v: &Value) -> (String, bool) {
     let t = v["content"]
         .as_array()
-        .map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
         .unwrap_or_default();
     (t, v["isError"].as_bool().unwrap_or(false))
 }
@@ -113,37 +118,66 @@ fn ollama_base(override_url: Option<&str>) -> String {
 }
 
 fn probe_ollama_models(base: &str) -> Vec<String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(350)).build();
-    let Ok(r) = agent.get(&format!("{base}/api/tags")).call() else { return Vec::new() };
-    let Ok(v) = r.into_json::<Value>() else { return Vec::new() };
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(350))
+        .build();
+    let Ok(r) = agent.get(&format!("{base}/api/tags")).call() else {
+        return Vec::new();
+    };
+    let Ok(v) = r.into_json::<Value>() else {
+        return Vec::new();
+    };
     v["models"]
         .as_array()
-        .map(|arr| arr.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["name"].as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 fn pick_best_local_model(models: &[String]) -> Option<String> {
-    const PREFER: &[&str] = &["qwen3", "qwen2.5", "qwen", "llama3.3", "llama3.2", "llama3.1", "gpt-oss", "mistral", "gemma"];
+    const PREFER: &[&str] = &[
+        "qwen3", "qwen2.5", "qwen", "llama3.3", "llama3.2", "llama3.1", "gpt-oss", "mistral",
+        "gemma",
+    ];
     let non_embed: Vec<&String> = models
         .iter()
         .filter(|n| !n.to_ascii_lowercase().contains("embed"))
         .collect();
     for pat in PREFER {
-        if let Some(m) = non_embed.iter().find(|n| n.to_ascii_lowercase().contains(pat)) {
+        if let Some(m) = non_embed
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains(pat))
+        {
             return Some((*m).clone());
         }
     }
-    non_embed.first().map(|s| (*s).clone()).or_else(|| models.first().cloned())
+    non_embed
+        .first()
+        .map(|s| (*s).clone())
+        .or_else(|| models.first().cloned())
 }
 
 fn probe_openai_models(base_v1: &str) -> Vec<String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(350)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(350))
+        .build();
     let url = format!("{}/models", base_v1.trim_end_matches('/'));
-    let Ok(r) = agent.get(&url).call() else { return Vec::new() };
-    let Ok(v) = r.into_json::<Value>() else { return Vec::new() };
+    let Ok(r) = agent.get(&url).call() else {
+        return Vec::new();
+    };
+    let Ok(v) = r.into_json::<Value>() else {
+        return Vec::new();
+    };
     v["data"]
         .as_array()
-        .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -154,27 +188,60 @@ fn find_llama_server() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let bin = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-    if Command::new(bin).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+    let bin = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    if Command::new(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
         return Some(PathBuf::from(bin));
     }
     let mut candidates = Vec::new();
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(&local).join("Programs").join("llama.cpp").join(bin));
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Programs")
+                    .join("llama.cpp")
+                    .join(bin),
+            );
             candidates.push(PathBuf::from(&local).join("fastuse").join("bin").join(bin));
         }
         if let Ok(home) = std::env::var("USERPROFILE") {
-            candidates.push(PathBuf::from(&home).join("llama.cpp").join("build").join("bin").join("Release").join(bin));
-            candidates.push(PathBuf::from(&home).join("local-trainer").join("bin").join(bin));
+            candidates.push(
+                PathBuf::from(&home)
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join("Release")
+                    .join(bin),
+            );
+            candidates.push(
+                PathBuf::from(&home)
+                    .join("local-trainer")
+                    .join("bin")
+                    .join(bin),
+            );
         }
     }
     #[cfg(unix)]
     {
         if let Ok(home) = std::env::var("HOME") {
             candidates.push(PathBuf::from(&home).join(".local").join("bin").join(bin));
-            candidates.push(PathBuf::from(home).join("llama.cpp").join("build").join("bin").join(bin));
+            candidates.push(
+                PathBuf::from(home)
+                    .join("llama.cpp")
+                    .join("build")
+                    .join("bin")
+                    .join(bin),
+            );
         }
         candidates.push(PathBuf::from("/opt/homebrew/bin").join(bin));
         candidates.push(PathBuf::from("/usr/local/bin").join(bin));
@@ -197,7 +264,19 @@ fn spawn_llama_server(gguf_path: &str) -> Result<(String, LlamaGuard), String> {
 
     let ctx_size = crate::brain::provider::recommended_context_size().to_string();
     let mut child = Command::new(&server_bin)
-        .args(["-m", gguf_path, "--host", "127.0.0.1", "--port", &port.to_string(), "--jinja", "-c", &ctx_size, "-ngl", "99"])
+        .args([
+            "-m",
+            gguf_path,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--jinja",
+            "-c",
+            &ctx_size,
+            "-ngl",
+            "99",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -205,7 +284,9 @@ fn spawn_llama_server(gguf_path: &str) -> Result<(String, LlamaGuard), String> {
         .map_err(|e| format!("failed to launch {}: {e}", server_bin.display()))?;
 
     let base = format!("http://127.0.0.1:{port}");
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(500)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(500))
+        .build();
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -236,9 +317,18 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
         .clone()
         .or_else(|| std::env::var("FASTUSE_PROVIDER").ok())
         .map(|s| s.to_ascii_lowercase());
-    let req_model = opts.model.clone().or_else(|| std::env::var("FASTUSE_MODEL").ok());
-    let req_gguf = opts.gguf.clone().or_else(|| std::env::var("FASTUSE_GGUF").ok());
-    let req_ep = opts.endpoint.clone().or_else(|| std::env::var("FASTUSE_ENDPOINT").ok());
+    let req_model = opts
+        .model
+        .clone()
+        .or_else(|| std::env::var("FASTUSE_MODEL").ok());
+    let req_gguf = opts
+        .gguf
+        .clone()
+        .or_else(|| std::env::var("FASTUSE_GGUF").ok());
+    let req_ep = opts
+        .endpoint
+        .clone()
+        .or_else(|| std::env::var("FASTUSE_ENDPOINT").ok());
 
     let explicit_gguf = req_gguf.or_else(|| {
         req_model
@@ -250,11 +340,17 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
     if req_prov.as_deref() == Some("gguf") || explicit_gguf.is_some() {
         let path = explicit_gguf.ok_or("pass --gguf <path/to/model.gguf> or set FASTUSE_GGUF")?;
         let (ep, guard) = spawn_llama_server(&path)?;
-        let name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("local-gguf").to_string();
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-gguf")
+            .to_string();
         return Ok(ResolvedTarget {
             provider: Provider::LlamaCpp,
             endpoint: ep,
-            model: req_model.filter(|m| !m.to_ascii_lowercase().ends_with(".gguf")).unwrap_or(name),
+            model: req_model
+                .filter(|m| !m.to_ascii_lowercase().ends_with(".gguf"))
+                .unwrap_or(name),
             api_key: None,
             _guard: Some(guard),
         });
@@ -266,7 +362,9 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
             let models = probe_ollama_models(&base);
             let model = req_model
                 .or_else(|| pick_best_local_model(&models))
-                .ok_or_else(|| format!("No Ollama models found at {base}. Run `ollama pull qwen2.5:7b` first."))?;
+                .ok_or_else(|| {
+                    format!("No Ollama models found at {base}. Run `ollama pull qwen2.5:7b` first.")
+                })?;
             return Ok(ResolvedTarget {
                 provider: Provider::Ollama,
                 endpoint: format!("{base}/v1"),
@@ -285,7 +383,9 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
                 format!("{}/v1", base.trim_end_matches('/'))
             };
             let models = probe_openai_models(&base);
-            let model = req_model.or_else(|| models.into_iter().next()).unwrap_or_else(|| "local-model".into());
+            let model = req_model
+                .or_else(|| models.into_iter().next())
+                .unwrap_or_else(|| "local-model".into());
             return Ok(ResolvedTarget {
                 provider: Provider::LlamaCpp,
                 endpoint: base,
@@ -300,7 +400,9 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
                 .unwrap_or_else(|| "https://api.openai.com/v1".into())
                 .trim_end_matches('/')
                 .to_string();
-            let key = std::env::var("OPENAI_API_KEY").or_else(|_| std::env::var("FASTUSE_API_KEY")).ok();
+            let key = std::env::var("OPENAI_API_KEY")
+                .or_else(|_| std::env::var("FASTUSE_API_KEY"))
+                .ok();
             if base.contains("api.openai.com") && key.as_deref().unwrap_or("").is_empty() {
                 return Err("OPENAI_API_KEY is required when calling api.openai.com".into());
             }
@@ -315,7 +417,9 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
         Some("gemini") => {
             let key = std::env::var("GEMINI_API_KEY")
                 .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                .map_err(|_| "set GEMINI_API_KEY or GOOGLE_API_KEY for Gemini provider".to_string())?;
+                .map_err(|_| {
+                    "set GEMINI_API_KEY or GOOGLE_API_KEY for Gemini provider".to_string()
+                })?;
             return Ok(ResolvedTarget {
                 provider: Provider::Gemini,
                 endpoint: "https://generativelanguage.googleapis.com".into(),
@@ -338,8 +442,12 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
             format!("{}/v1", ep.trim_end_matches('/'))
         };
         let models = probe_openai_models(&base);
-        let model = req_model.or_else(|| models.into_iter().next()).unwrap_or_else(|| "local-model".into());
-        let key = std::env::var("OPENAI_API_KEY").or_else(|_| std::env::var("FASTUSE_API_KEY")).ok();
+        let model = req_model
+            .or_else(|| models.into_iter().next())
+            .unwrap_or_else(|| "local-model".into());
+        let key = std::env::var("OPENAI_API_KEY")
+            .or_else(|_| std::env::var("FASTUSE_API_KEY"))
+            .ok();
         return Ok(ResolvedTarget {
             provider: Provider::OpenAiCompat,
             endpoint: base,
@@ -364,7 +472,8 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
         });
     }
 
-    let lbase = std::env::var("LLAMA_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into());
+    let lbase =
+        std::env::var("LLAMA_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into());
     let lmodels = probe_openai_models(&lbase);
     if !lmodels.is_empty() {
         let model = req_model.unwrap_or_else(|| lmodels[0].clone());
@@ -379,7 +488,8 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
 
     if let Ok(key) = std::env::var("OPENAI_API_KEY").or_else(|_| std::env::var("FASTUSE_API_KEY")) {
         if !key.is_empty() {
-            let base = std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
+            let base = std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".into());
             return Ok(ResolvedTarget {
                 provider: Provider::OpenAiCompat,
                 endpoint: base.trim_end_matches('/').to_string(),
@@ -405,7 +515,7 @@ pub(crate) fn resolve_target(opts: &RunOpts) -> Result<ResolvedTarget, String> {
     Err("No model available. Start Ollama (`ollama serve` & `ollama pull qwen2.5:7b`), pass `--gguf path/to/model.gguf`, or set `OPENAI_API_KEY` / `GEMINI_API_KEY`.".into())
 }
 
-fn effective_mode<'a>(opts: &'a RunOpts) -> (&'a str, &'a str) {
+fn effective_mode(opts: &RunOpts) -> (&str, &str) {
     if let Some(m) = opts.mode.as_deref() {
         let ml = m.trim();
         if !ml.is_empty() && !ml.eq_ignore_ascii_case("auto") {
@@ -431,7 +541,12 @@ fn filtered_tools(mode: &str) -> Vec<Value> {
             .collect(),
         "desktop" => all
             .into_iter()
-            .filter(|t| matches!(t["name"].as_str(), Some("act" | "get_window_state" | "list_windows")))
+            .filter(|t| {
+                matches!(
+                    t["name"].as_str(),
+                    Some("act" | "get_window_state" | "list_windows")
+                )
+            })
             .collect(),
         _ => all,
     }
@@ -458,7 +573,10 @@ fn gemini_tools(mode: &str) -> Vec<Value> {
         .into_iter()
         .map(|t| {
             let mut d = json!({"name": t["name"], "description": t["description"]});
-            if t["inputSchema"]["properties"].as_object().map_or(false, |p| !p.is_empty()) {
+            if t["inputSchema"]["properties"]
+                .as_object()
+                .is_some_and(|p| !p.is_empty())
+            {
                 d["parameters"] = t["inputSchema"].clone();
             }
             d
@@ -470,7 +588,8 @@ fn parse_workflow_spec(opts: &RunOpts) -> Option<(String, Value)> {
     if let Some(ref wf) = opts.workflow {
         let trimmed = wf.trim();
         if !trimmed.is_empty() {
-            let extra = serde_json::from_str::<Value>(opts.task.trim()).unwrap_or_else(|_| json!({}));
+            let extra =
+                serde_json::from_str::<Value>(opts.task.trim()).unwrap_or_else(|_| json!({}));
             return Some((trimmed.to_string(), extra));
         }
     }
@@ -490,7 +609,10 @@ fn parse_workflow_spec(opts: &RunOpts) -> Option<(String, Value)> {
     }
 }
 
-fn try_deterministic_route(srv: &mut crate::server::Server, opts: &RunOpts) -> Option<Result<RunOutcome, String>> {
+fn try_deterministic_route(
+    srv: &mut crate::server::Server,
+    opts: &RunOpts,
+) -> Option<Result<RunOutcome, String>> {
     let (name, extra) = parse_workflow_spec(opts)?;
     let started = Instant::now();
     let meta = match crate::playbook::load_workflow_meta(&name) {
@@ -514,7 +636,9 @@ fn try_deterministic_route(srv: &mut crate::server::Server, opts: &RunOpts) -> O
     let dispatch_ms = started.elapsed().as_secs_f64() * 1000.0;
     let out = srv.call(tool, &args);
     let tool_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let injected_ms = out["_meta"]["fastuse"]["first_injected_ms"].as_f64().map(|ms| dispatch_ms + ms);
+    let injected_ms = out["_meta"]["fastuse"]["first_injected_ms"]
+        .as_f64()
+        .map(|ms| dispatch_ms + ms);
     let (txt, is_err) = text_of(&out);
     if is_err {
         return Some(Err(txt));
@@ -545,7 +669,9 @@ pub fn parse_fallback_tool_calls(content: &str) -> Vec<(String, String, Value)> 
     let mut rest = content;
     while let Some(start) = rest.find("<tool_call>") {
         let after = &rest[start + 11..];
-        let Some(end) = after.find("</tool_call>") else { break };
+        let Some(end) = after.find("</tool_call>") else {
+            break;
+        };
         let chunk = after[..end].trim();
         if let Ok(v) = serde_json::from_str::<Value>(chunk) {
             if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
@@ -589,7 +715,9 @@ fn run_openai_compat(
     context_hint: &str,
     cancel: Option<&crate::control::CancelToken>,
 ) -> Result<RunOutcome, String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
     let redactor = crate::redact::Redactor::from_env();
     let url = format!("{}/chat/completions", target.endpoint.trim_end_matches('/'));
     let tools = openai_tools(mode);
@@ -631,12 +759,24 @@ fn run_openai_compat(
             }
         }
         let v: Value = match req.send_json(&body) {
-            Ok(r) => r.into_json().map_err(|e| format!("bad JSON from {}: {e}", target.endpoint))?,
+            Ok(r) => r
+                .into_json()
+                .map_err(|e| format!("bad JSON from {}: {e}", target.endpoint))?,
             Err(ureq::Error::Status(code, r)) => {
                 let b = redactor.redact_str(&r.into_string().unwrap_or_default());
-                return Err(format!("HTTP {code} from {}: {}", target.endpoint, b.chars().take(500).collect::<String>()));
+                return Err(format!(
+                    "HTTP {code} from {}: {}",
+                    target.endpoint,
+                    b.chars().take(500).collect::<String>()
+                ));
             }
-            Err(e) => return Err(format!("request to {} failed: {}", target.endpoint, redactor.redact_str(&e.to_string()))),
+            Err(e) => {
+                return Err(format!(
+                    "request to {} failed: {}",
+                    target.endpoint,
+                    redactor.redact_str(&e.to_string())
+                ))
+            }
         };
         if let Some(c) = cancel {
             c.check()?;
@@ -652,7 +792,10 @@ fn run_openai_compat(
 
         if let Some(tcs) = msg["tool_calls"].as_array() {
             for (idx, tc) in tcs.iter().enumerate() {
-                let cid = tc["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{idx}"));
+                let cid = tc["id"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("call_{idx}"));
                 let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                 let args = match &tc["function"]["arguments"] {
                     Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
@@ -670,18 +813,24 @@ fn run_openai_compat(
 
         if parsed_calls.is_empty() {
             answer = if text_content.is_empty() {
-                format!("(no text; finish_reason={})", v["choices"][0]["finish_reason"].as_str().unwrap_or("?"))
+                format!(
+                    "(no text; finish_reason={})",
+                    v["choices"][0]["finish_reason"].as_str().unwrap_or("?")
+                )
             } else {
                 text_content
             };
             if opts.verbose {
-                eprintln!("turn {turns}: {} ({ms:.0}ms) -> done", redactor.redact_str(&target.model));
+                eprintln!(
+                    "turn {turns}: {} ({ms:.0}ms) -> done",
+                    redactor.redact_str(&target.model)
+                );
             }
             break;
         }
 
         // Preserve assistant message when native tool_calls exist; otherwise wrap synthesized calls
-        if msg["tool_calls"].as_array().map_or(false, |a| !a.is_empty()) {
+        if msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
             messages.push(msg.clone());
         } else {
             let synth: Vec<Value> = parsed_calls
@@ -709,7 +858,9 @@ fn run_openai_compat(
             let out = srv.call(&name, &args);
             let tms = t.elapsed().as_secs_f64() * 1000.0;
             tool_ms += tms;
-            if matches!(name.as_str(), "act" | "browser_act" | "coordinate") && first_action_injected_ms.is_none() {
+            if matches!(name.as_str(), "act" | "browser_act" | "coordinate")
+                && first_action_injected_ms.is_none()
+            {
                 if let Some(inj) = out["_meta"]["fastuse"]["first_injected_ms"].as_f64() {
                     first_action_injected_ms = Some(dispatch_at + inj);
                 }
@@ -718,7 +869,10 @@ fn run_openai_compat(
             calls.push(name.clone());
             if opts.verbose {
                 let red_args = redactor.redact_json(&args);
-                eprintln!("turn {turns}: {name}({red_args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
+                eprintln!(
+                    "turn {turns}: {name}({red_args}) -> {tms:.0}ms{}",
+                    if is_err { " ERROR" } else { "" }
+                );
             }
             messages.push(json!({
                 "role": "tool",
@@ -758,9 +912,14 @@ fn run_gemini(
 ) -> Result<RunOutcome, String> {
     let key = target.api_key.as_deref().ok_or("missing Gemini API key")?;
     let decls = gemini_tools(mode);
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
     let redactor = crate::redact::Redactor::from_env();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", target.model);
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        target.model
+    );
     let sys_msg = if context_hint.is_empty() {
         SYSTEM.to_string()
     } else {
@@ -805,9 +964,17 @@ fn run_gemini(
                     turns -= 1;
                     continue;
                 }
-                return Err(format!("HTTP {code}: {}", b.chars().take(500).collect::<String>()));
+                return Err(format!(
+                    "HTTP {code}: {}",
+                    b.chars().take(500).collect::<String>()
+                ));
             }
-            Err(e) => return Err(format!("request failed: {}", redactor.redact_str(&e.to_string()))),
+            Err(e) => {
+                return Err(format!(
+                    "request failed: {}",
+                    redactor.redact_str(&e.to_string())
+                ))
+            }
         };
         if let Some(c) = cancel {
             c.check()?;
@@ -815,17 +982,31 @@ fn run_gemini(
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         model_ms += ms;
         tin += v["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
-        tout += v["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0)
-            + v["usageMetadata"]["thoughtsTokenCount"].as_u64().unwrap_or(0);
+        tout += v["usageMetadata"]["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(0)
+            + v["usageMetadata"]["thoughtsTokenCount"]
+                .as_u64()
+                .unwrap_or(0);
 
         let cand = &v["candidates"][0];
         let content = cand["content"].clone();
         let parts = content["parts"].as_array().cloned().unwrap_or_default();
-        let fcs: Vec<&Value> = parts.iter().filter(|p| p.get("functionCall").is_some()).collect();
+        let fcs: Vec<&Value> = parts
+            .iter()
+            .filter(|p| p.get("functionCall").is_some())
+            .collect();
         if fcs.is_empty() {
-            answer = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("");
+            answer = parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("");
             if answer.is_empty() {
-                answer = format!("(no text; finishReason={})", cand["finishReason"].as_str().unwrap_or("?"));
+                answer = format!(
+                    "(no text; finishReason={})",
+                    cand["finishReason"].as_str().unwrap_or("?")
+                );
             }
             break;
         }
@@ -846,7 +1027,9 @@ fn run_gemini(
             let out = srv.call(name, &args);
             let tms = t.elapsed().as_secs_f64() * 1000.0;
             tool_ms += tms;
-            if matches!(name, "act" | "browser_act" | "coordinate") && first_action_injected_ms.is_none() {
+            if matches!(name, "act" | "browser_act" | "coordinate")
+                && first_action_injected_ms.is_none()
+            {
                 if let Some(inj) = out["_meta"]["fastuse"]["first_injected_ms"].as_f64() {
                     first_action_injected_ms = Some(dispatch_at + inj);
                 }
@@ -855,7 +1038,10 @@ fn run_gemini(
             calls.push(name.to_string());
             if opts.verbose {
                 let red_args = redactor.redact_json(&args);
-                eprintln!("turn {turns}: {name}({red_args}) -> {tms:.0}ms{}", if is_err { " ERROR" } else { "" });
+                eprintln!(
+                    "turn {turns}: {name}({red_args}) -> {tms:.0}ms{}",
+                    if is_err { " ERROR" } else { "" }
+                );
             }
             let mut fr = json!({"name": name, "response": if is_err { json!({"error": txt}) } else { json!({"result": txt}) }});
             if let Some(id) = fc.get("id") {
@@ -927,7 +1113,11 @@ pub fn execute_with_cancel(
     if mode != "desktop" {
         ctx_parts.push(format!(
             "Browser bridge: {}",
-            if browser_warm { "connected" } else { "cold (auto-launch available)" }
+            if browser_warm {
+                "connected"
+            } else {
+                "cold (auto-launch available)"
+            }
         ));
     }
     if !win_hint.is_empty() {
@@ -950,6 +1140,7 @@ pub fn execute_with_cancel(
 }
 
 /// MCP `delegate` tool entry point: runs multi-step UI goal on local/cheap model and returns a concise summary.
+#[allow(dead_code)]
 pub fn delegate(srv: &mut crate::server::Server, a: &Value) -> Result<String, String> {
     let task = a
         .get("task")
@@ -967,7 +1158,11 @@ pub fn delegate(srv: &mut crate::server::Server, a: &Value) -> Result<String, St
         mode: a.get("mode").and_then(|v| v.as_str()).map(String::from),
         workflow: a.get("workflow").and_then(|v| v.as_str()).map(String::from),
         think: "low".into(),
-        max_turns: a.get("max_turns").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 25) as usize,
+        max_turns: a
+            .get("max_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 25) as usize,
         verbose: false,
     };
     let r = execute(srv, &opts)?;
@@ -981,7 +1176,8 @@ pub fn delegate(srv: &mut crate::server::Server, a: &Value) -> Result<String, St
 pub fn list_models() -> String {
     let obase = ollama_base(None);
     let omodels = probe_ollama_models(&obase);
-    let lbase = std::env::var("LLAMA_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into());
+    let lbase =
+        std::env::var("LLAMA_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/v1".into());
     let lmodels = probe_openai_models(&lbase);
     let mut s = String::from("Local LLM backends:\n");
     if omodels.is_empty() {
@@ -1007,14 +1203,43 @@ pub fn run(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--provider" => { i += 1; opts.provider = args.get(i).cloned(); }
-            "--model" => { i += 1; opts.model = args.get(i).cloned(); }
-            "--gguf" => { i += 1; opts.gguf = args.get(i).cloned(); }
-            "--endpoint" => { i += 1; opts.endpoint = args.get(i).cloned(); }
-            "--mode" => { i += 1; opts.mode = args.get(i).cloned(); }
-            "--workflow" => { i += 1; opts.workflow = args.get(i).cloned(); }
-            "--thinking" => { i += 1; if let Some(v) = args.get(i) { opts.think = v.clone(); } }
-            "--max-turns" => { i += 1; opts.max_turns = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(opts.max_turns); }
+            "--provider" => {
+                i += 1;
+                opts.provider = args.get(i).cloned();
+            }
+            "--model" => {
+                i += 1;
+                opts.model = args.get(i).cloned();
+            }
+            "--gguf" => {
+                i += 1;
+                opts.gguf = args.get(i).cloned();
+            }
+            "--endpoint" => {
+                i += 1;
+                opts.endpoint = args.get(i).cloned();
+            }
+            "--mode" => {
+                i += 1;
+                opts.mode = args.get(i).cloned();
+            }
+            "--workflow" => {
+                i += 1;
+                opts.workflow = args.get(i).cloned();
+            }
+            "--thinking" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    opts.think = v.clone();
+                }
+            }
+            "--max-turns" => {
+                i += 1;
+                opts.max_turns = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(opts.max_turns);
+            }
             "--verbose" | "-v" => opts.verbose = true,
             t => opts.task = t.to_string(),
         }
@@ -1057,7 +1282,11 @@ mod tests {
 
     #[test]
     fn prefers_tool_capable_local_models() {
-        let m = vec!["nomic-embed-text".into(), "qwen2.5:7b".into(), "phi3:mini".into()];
+        let m = vec![
+            "nomic-embed-text".into(),
+            "qwen2.5:7b".into(),
+            "phi3:mini".into(),
+        ];
         assert_eq!(pick_best_local_model(&m).as_deref(), Some("qwen2.5:7b"));
     }
 

@@ -96,13 +96,18 @@ fn command_exists(name: &str) -> bool {
 
 /// Self-contained same-dir temp + fsync + rename write (Wave 2 may swap in `crate::fsutil::atomic_write`).
 fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let existing_mode = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777)
         }
         #[cfg(not(unix))]
         {
@@ -134,7 +139,12 @@ fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Resul
             }
         }
         let _ = private;
-        created.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate temp file"))?
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temp file",
+            )
+        })?
     };
 
     let write_res = (|| -> std::io::Result<()> {
@@ -183,7 +193,9 @@ pub fn upsert_mcp_json(raw: &str, exe: &str) -> Result<(String, bool), String> {
     } else {
         serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?
     };
-    let obj = root.as_object_mut().ok_or("root JSON value is not an object")?;
+    let obj = root
+        .as_object_mut()
+        .ok_or("root JSON value is not an object")?;
     let servers = obj
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
@@ -306,7 +318,9 @@ pub fn upsert_codex_toml(raw: &str, exe: &str) -> (String, bool) {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!("[mcp_servers.fastuse]\ncommand = {cmd_literal}\nargs = []\n"));
+        out.push_str(&format!(
+            "[mcp_servers.fastuse]\ncommand = {cmd_literal}\nargs = []\n"
+        ));
         changed = true;
     }
 
@@ -334,12 +348,16 @@ fn configure_json_client(label: &str, path: &Path, exe: &str) -> String {
 }
 
 fn install_skill(dir: &Path) -> Result<(), String> {
-    atomic_write_file(&dir.join("SKILL.md"), SKILL_MD.as_bytes(), false).map_err(|e| format!("{}: {e}", dir.display()))
+    atomic_write_file(&dir.join("SKILL.md"), SKILL_MD.as_bytes(), false)
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 fn record_skill(out: &mut Vec<String>, label: &str, dir: &Path) {
     match install_skill(dir) {
-        Ok(()) => out.push(format!("  {label}: installed ({})", dir.join("SKILL.md").display())),
+        Ok(()) => out.push(format!(
+            "  {label}: installed ({})",
+            dir.join("SKILL.md").display()
+        )),
         Err(e) => out.push(format!("  {label}: FAILED ({e})")),
     }
 }
@@ -390,7 +408,11 @@ pub fn run(no_agy: bool) -> Result<String, String> {
         .display()
         .to_string();
 
-    let mut out = vec![browser_report, String::new(), "AI client integration:".to_string()];
+    let mut out = vec![
+        browser_report,
+        String::new(),
+        "AI client integration:".to_string(),
+    ];
     let Some(home) = home_dir() else {
         out.push("  skipped: could not locate home directory".to_string());
         return Ok(out.join("\n"));
@@ -410,15 +432,26 @@ pub fn run(no_agy: bool) -> Result<String, String> {
         } else {
             out.push("  Codex MCP: already registered".to_string());
         }
-        record_skill(&mut out, "Codex skill", &codex_dir.join("skills").join("fastuse"));
+        record_skill(
+            &mut out,
+            "Codex skill",
+            &codex_dir.join("skills").join("fastuse"),
+        );
     }
 
     // 2. Claude Code (~/.claude.json + ~/.claude/skills/fastuse/SKILL.md)
     let claude_json = home.join(".claude.json");
     let claude_dir = home.join(".claude");
     if claude_json.exists() || claude_dir.exists() || command_exists("claude") {
-        out.push(format!("  {}", configure_json_client("Claude Code MCP", &claude_json, &exe)));
-        record_skill(&mut out, "Claude Code skill", &claude_dir.join("skills").join("fastuse"));
+        out.push(format!(
+            "  {}",
+            configure_json_client("Claude Code MCP", &claude_json, &exe)
+        ));
+        record_skill(
+            &mut out,
+            "Claude Code skill",
+            &claude_dir.join("skills").join("fastuse"),
+        );
     }
 
     // 3. Claude Desktop
@@ -431,15 +464,26 @@ pub fn run(no_agy: bool) -> Result<String, String> {
     if let Some(cd) = claude_desktop.filter(|p| p.exists()) {
         out.push(format!(
             "  {}",
-            configure_json_client("Claude Desktop MCP", &cd.join("claude_desktop_config.json"), &exe)
+            configure_json_client(
+                "Claude Desktop MCP",
+                &cd.join("claude_desktop_config.json"),
+                &exe
+            )
         ));
     }
 
     // 4. Cursor
     let cursor_dir = home.join(".cursor");
     if cursor_dir.exists() {
-        out.push(format!("  {}", configure_json_client("Cursor MCP", &cursor_dir.join("mcp.json"), &exe)));
-        record_skill(&mut out, "Cursor skill", &cursor_dir.join("skills").join("fastuse"));
+        out.push(format!(
+            "  {}",
+            configure_json_client("Cursor MCP", &cursor_dir.join("mcp.json"), &exe)
+        ));
+        record_skill(
+            &mut out,
+            "Cursor skill",
+            &cursor_dir.join("skills").join("fastuse"),
+        );
     }
 
     // 5. Windsurf
@@ -463,7 +507,10 @@ pub fn run(no_agy: bool) -> Result<String, String> {
         let (updated, changed) = upsert_agy_rule_block(&existing, &current_agy_rule_block());
         if changed {
             match atomic_write_file(&gemini_md, updated.as_bytes(), true) {
-                Ok(()) => out.push(format!("  Antigravity rules: updated ({})", gemini_md.display())),
+                Ok(()) => out.push(format!(
+                    "  Antigravity rules: updated ({})",
+                    gemini_md.display()
+                )),
                 Err(e) => out.push(format!("  Antigravity rules: FAILED ({e})")),
             }
         } else {
@@ -505,7 +552,10 @@ mod tests {
         let v: Value = serde_json::from_str(&next).unwrap();
         assert_eq!(v["mcpServers"]["other"]["command"], "node");
         assert_eq!(v["mcpServers"]["fastuse"]["command"], r"C:\bin\fastuse.exe");
-        assert_eq!(v["mcpServers"]["fastuse"]["args"], json!(["--approve-tools"]));
+        assert_eq!(
+            v["mcpServers"]["fastuse"]["args"],
+            json!(["--approve-tools"])
+        );
         assert_eq!(v["mcpServers"]["fastuse"]["env"]["FASTUSE_SCREENSHOT"], "1");
         assert_eq!(v["mcpServers"]["fastuse"]["disabled"], false);
         let (_, changed2) = upsert_mcp_json(&next, r"C:\bin\fastuse.exe").unwrap();

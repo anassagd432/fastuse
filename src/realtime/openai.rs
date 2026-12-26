@@ -50,7 +50,12 @@ impl OpenAiRealtimeProvider {
         } else {
             cfg.model.trim()
         };
-        let url = match cfg.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let url = match cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(custom) => {
                 if custom.contains('?') {
                     custom.to_string()
@@ -386,7 +391,9 @@ fn percent_encode_param(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::realtime::ws::test_util::{read_client_frame, spawn_mock_ws_server, write_server_frame};
+    use crate::realtime::ws::test_util::{
+        read_client_frame, spawn_mock_ws_server, write_server_frame,
+    };
 
     #[test]
     fn openai_handshake_audio_tool_assembly_and_truncate() {
@@ -481,7 +488,12 @@ mod tests {
         let mut got_tool = None;
         for _ in 0..6 {
             for ev in p.poll_events(Duration::from_millis(200)).unwrap() {
-                if let ProviderEvent::ToolCall { call_id, name, args } = ev {
+                if let ProviderEvent::ToolCall {
+                    call_id,
+                    name,
+                    args,
+                } = ev
+                {
                     got_tool = Some((call_id, name, args));
                 }
             }

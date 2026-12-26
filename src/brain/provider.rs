@@ -8,11 +8,14 @@ use crate::control::CancelToken;
 #[cfg(feature = "runner")]
 use crate::redact::Redactor;
 
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub const LOW_RAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Determine host physical RAM in bytes (used for llama-server `-c` scaling).
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub fn total_ram_bytes() -> Option<u64> {
     use std::ffi::c_void;
     extern "C" {
@@ -66,10 +69,12 @@ pub fn total_ram_bytes() -> Option<u64> {
 }
 
 /// RAM-scaled llama.cpp context window: `4096` on <=8 GiB RAM, `8192` on >8 GiB.
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub fn recommended_context_size() -> u32 {
     context_size_for_ram(total_ram_bytes())
 }
 
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub fn context_size_for_ram(ram_bytes: Option<u64>) -> u32 {
     match ram_bytes {
         Some(b) if b <= LOW_RAM_THRESHOLD_BYTES => 4096,
@@ -84,6 +89,7 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: String, // "user" | "assistant" | "tool"
@@ -92,6 +98,7 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
 }
 
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct ChatRequest {
     pub system: String,
@@ -110,14 +117,18 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[allow(dead_code)]
     pub finish_reason: String,
+    #[allow(dead_code)]
     pub latency_ms: f64,
 }
 
+#[allow(dead_code)]
 pub trait ModelProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     fn model(&self) -> &str;
-    fn chat(&self, req: &ChatRequest, cancel: Option<&CancelToken>) -> Result<ChatResponse, String>;
+    fn chat(&self, req: &ChatRequest, cancel: Option<&CancelToken>)
+        -> Result<ChatResponse, String>;
 }
 
 #[cfg(feature = "runner")]
@@ -158,6 +169,7 @@ mod http_impl {
             })
         }
 
+        #[allow(dead_code)]
         pub fn new_explicit(
             provider: Provider,
             endpoint: impl Into<String>,
@@ -202,7 +214,8 @@ mod http_impl {
                         .collect();
                     messages.push(json!({"role": m.role, "content": m.content, "tool_calls": tcs}));
                 } else if let Some(ref tid) = m.tool_call_id {
-                    messages.push(json!({"role": "tool", "tool_call_id": tid, "content": m.content}));
+                    messages
+                        .push(json!({"role": "tool", "tool_call_id": tid, "content": m.content}));
                 } else {
                     messages.push(json!({"role": m.role, "content": m.content}));
                 }
@@ -232,7 +245,9 @@ mod http_impl {
                     .into_json()
                     .map_err(|e| format!("bad JSON from {}: {e}", self.endpoint))?,
                 Err(ureq::Error::Status(code, r)) => {
-                    let b = self.redactor.redact_str(&r.into_string().unwrap_or_default());
+                    let b = self
+                        .redactor
+                        .redact_str(&r.into_string().unwrap_or_default());
                     return Err(format!(
                         "HTTP {code} from {}: {}",
                         self.endpoint,
@@ -333,7 +348,7 @@ mod http_impl {
                     if let Some(params) = f.get("parameters") {
                         if params["properties"]
                             .as_object()
-                            .map_or(false, |m| !m.is_empty())
+                            .is_some_and(|m| !m.is_empty())
                         {
                             d["parameters"] = params.clone();
                         }
@@ -380,7 +395,9 @@ mod http_impl {
             let v: Value = match resp {
                 Ok(r) => r.into_json().unwrap_or(Value::Null),
                 Err(ureq::Error::Status(code, r)) => {
-                    let b = self.redactor.redact_str(&r.into_string().unwrap_or_default());
+                    let b = self
+                        .redactor
+                        .redact_str(&r.into_string().unwrap_or_default());
                     return Err(format!(
                         "HTTP {code} from Gemini: {}",
                         b.chars().take(400).collect::<String>()
@@ -432,12 +449,13 @@ mod http_impl {
                 text: text_parts.join(""),
                 tool_calls,
                 input_tokens: v["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0),
-                output_tokens: v["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0)
-                    + v["usageMetadata"]["thoughtsTokenCount"].as_u64().unwrap_or(0),
-                finish_reason: cand["finishReason"]
-                    .as_str()
-                    .unwrap_or("STOP")
-                    .to_string(),
+                output_tokens: v["usageMetadata"]["candidatesTokenCount"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    + v["usageMetadata"]["thoughtsTokenCount"]
+                        .as_u64()
+                        .unwrap_or(0),
+                finish_reason: cand["finishReason"].as_str().unwrap_or("STOP").to_string(),
                 latency_ms,
             })
         }

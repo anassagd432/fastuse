@@ -8,10 +8,10 @@ use std::fmt::Write;
 
 use crate::imaging::Frame;
 
-#[cfg(windows)]
-pub mod win;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(windows)]
+pub mod win;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Rect {
@@ -100,7 +100,12 @@ pub trait Platform {
 
     /// Read the window's UI tree as text (use `tree_row` so the format is identical everywhere)
     /// and remember its interactive elements for the calls below.
-    fn read_tree(&mut self, w: &WindowInfo, max_elements: usize, max_depth: usize) -> Result<TreeRead, String>;
+    fn read_tree(
+        &mut self,
+        w: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Result<TreeRead, String>;
     fn element_count(&self) -> usize;
     /// "Go", "Button:Go" or an automation id -> element index in the latest tree.
     fn resolve_target(&self, target: &str) -> Result<usize, String>;
@@ -117,13 +122,32 @@ pub trait Platform {
     fn click_element(&mut self, i: usize) -> Result<String, String>;
     fn set_value(&mut self, i: usize, value: &str) -> Result<(), String>;
     /// Returns a one-line description including the delivery method.
-    fn type_text(&mut self, w: Option<&WindowInfo>, el: Option<usize>, text: &str, foreground: bool) -> Result<String, String>;
+    fn type_text(
+        &mut self,
+        w: Option<&WindowInfo>,
+        el: Option<usize>,
+        text: &str,
+        foreground: bool,
+    ) -> Result<String, String>;
     fn press_key(&mut self, w: &WindowInfo, key: &str) -> Result<String, String>;
     fn hotkey(&mut self, w: &WindowInfo, keys: &str) -> Result<String, String>;
     /// (x, y) in window-local pixels. Returns how, e.g. "PostMessage (background)".
-    fn click_point(&mut self, w: &WindowInfo, x: i32, y: i32, kind: ClickKind, foreground: bool) -> Result<String, String>;
+    fn click_point(
+        &mut self,
+        w: &WindowInfo,
+        x: i32,
+        y: i32,
+        kind: ClickKind,
+        foreground: bool,
+    ) -> Result<String, String>;
     /// Scroll `direction` ("up", "down", "left", "right") by `amount` ticks on element `el` or window `w`.
-    fn scroll(&mut self, _w: &WindowInfo, _el: Option<usize>, _direction: &str, _amount: i32) -> Result<String, String> {
+    fn scroll(
+        &mut self,
+        _w: &WindowInfo,
+        _el: Option<usize>,
+        _direction: &str,
+        _amount: i32,
+    ) -> Result<String, String> {
         Err(format!("scroll is not implemented on {}", self.name()))
     }
 
@@ -182,10 +206,16 @@ pub fn center_in(meta: &[ElementMeta], i: usize) -> Option<(i32, i32)> {
 /// Exact name/id matches win over substring matches; ambiguity is an error that lists candidates.
 pub fn resolve_in(meta: &[ElementMeta], target: &str) -> Result<usize, String> {
     if meta.is_empty() {
-        return Err("no snapshot yet; the window has no interactive elements or was not read".into());
+        return Err(
+            "no snapshot yet; the window has no interactive elements or was not read".into(),
+        );
     }
     let t = target.trim();
-    if let Some(idx_str) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')).or_else(|| t.strip_prefix('#')) {
+    if let Some(idx_str) = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| t.strip_prefix('#'))
+    {
         if let Ok(i) = idx_str.trim().parse::<usize>() {
             return if i < meta.len() {
                 Ok(i)
@@ -210,13 +240,19 @@ pub fn resolve_in(meta: &[ElementMeta], target: &str) -> Result<usize, String> {
         _ => (None, t),
     };
     let w = want.trim().to_lowercase();
-    let ok_role = |i: usize| role.map_or(true, |r| meta[i].role.eq_ignore_ascii_case(r));
+    let ok_role = |i: usize| role.is_none_or(|r| meta[i].role.eq_ignore_ascii_case(r));
     let exact: Vec<usize> = (0..meta.len())
-        .filter(|&i| ok_role(i) && (meta[i].name.to_lowercase() == w || meta[i].id.to_lowercase() == w))
+        .filter(|&i| {
+            ok_role(i) && (meta[i].name.to_lowercase() == w || meta[i].id.to_lowercase() == w)
+        })
         .collect();
     let hits: Vec<usize> = if exact.is_empty() {
         (0..meta.len())
-            .filter(|&i| ok_role(i) && (meta[i].name.to_lowercase().contains(&w) || meta[i].id.to_lowercase().contains(&w)))
+            .filter(|&i| {
+                ok_role(i)
+                    && (meta[i].name.to_lowercase().contains(&w)
+                        || meta[i].id.to_lowercase().contains(&w))
+            })
             .collect()
     } else {
         exact
@@ -240,7 +276,10 @@ pub fn resolve_in(meta: &[ElementMeta], target: &str) -> Result<usize, String> {
 pub fn pick_window(all: Vec<WindowInfo>, q: &WindowQuery) -> Option<WindowInfo> {
     if let Some(t) = &q.title {
         let t = t.to_lowercase();
-        let mut m: Vec<WindowInfo> = all.into_iter().filter(|w| w.title.to_lowercase().contains(&t)).collect();
+        let mut m: Vec<WindowInfo> = all
+            .into_iter()
+            .filter(|w| w.title.to_lowercase().contains(&t))
+            .collect();
         m.sort_by_key(|w| w.minimized);
         return m.into_iter().next();
     }
@@ -248,11 +287,23 @@ pub fn pick_window(all: Vec<WindowInfo>, q: &WindowQuery) -> Option<WindowInfo> 
         return all.into_iter().find(|w| w.id == id);
     }
     let pid = q.pid?;
-    all.into_iter().filter(|w| w.pid == pid).max_by_key(|w| w.rect.w() as i64 * w.rect.h() as i64)
+    all.into_iter()
+        .filter(|w| w.pid == pid)
+        .max_by_key(|w| w.rect.w() as i64 * w.rect.h() as i64)
 }
 /// One row of the text tree. Shared so the output format is identical on every platform:
 /// `  - [N] Role "name" value="..." id=x @(left,top,w,h)` (`[N]` and `@` only for interactive rows).
-pub fn tree_row(out: &mut String, depth: usize, idx: Option<usize>, role: &str, name: &str, value: &str, id: &str, rect: Option<Rect>) {
+#[allow(clippy::too_many_arguments)]
+pub fn tree_row(
+    out: &mut String,
+    depth: usize,
+    idx: Option<usize>,
+    role: &str,
+    name: &str,
+    value: &str,
+    id: &str,
+    rect: Option<Rect>,
+) {
     for _ in 0..depth {
         out.push_str("  ");
     }
@@ -262,10 +313,22 @@ pub fn tree_row(out: &mut String, depth: usize, idx: Option<usize>, role: &str, 
     }
     out.push_str(role);
     if !name.is_empty() {
-        let _ = write!(out, " \"{}\"", name.replace('"', "'").chars().take(80).collect::<String>());
+        let _ = write!(
+            out,
+            " \"{}\"",
+            name.replace('"', "'").chars().take(80).collect::<String>()
+        );
     }
     if !value.is_empty() {
-        let _ = write!(out, " value=\"{}\"", value.replace('"', "'").chars().take(120).collect::<String>());
+        let _ = write!(
+            out,
+            " value=\"{}\"",
+            value
+                .replace('"', "'")
+                .chars()
+                .take(120)
+                .collect::<String>()
+        );
     }
     if !id.is_empty() {
         let _ = write!(out, " id={id}");
@@ -280,7 +343,11 @@ fn strip_trailing_rect(s: &str) -> &str {
     if let Some(pos) = s.rfind(" @(") {
         if s.ends_with(')') {
             let inner = &s[pos + 3..s.len() - 1];
-            if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'-') {
+            if !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+            {
                 return &s[..pos];
             }
         }
@@ -310,7 +377,10 @@ fn compact_line(line: &str) -> String {
 }
 
 fn diff_key(line: &str) -> &str {
-    let t = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start());
+    let t = line
+        .trim_start()
+        .strip_prefix("- ")
+        .unwrap_or(line.trim_start());
     if let Some(rest) = t.strip_prefix('[') {
         if let Some(end) = rest.find("] ") {
             return &rest[end + 2..];
@@ -322,7 +392,9 @@ fn diff_key(line: &str) -> &str {
 /// Shrinks UI/DOM tree output for LLM token efficiency (omits coordinates & redundant IDs unless
 /// `details` is true) and optionally filters rows by case-insensitive substring.
 pub fn format_tree_compact(text: &str, details: bool, filter: Option<&str>) -> String {
-    let q = filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let q = filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let mut out = String::with_capacity(text.len() / 2 + 32);
     for line in text.lines() {
         if line.is_empty() {
@@ -351,7 +423,11 @@ pub fn format_tree_compact(text: &str, details: bool, filter: Option<&str>) -> S
 /// Returns only added or changed tree lines compared to `prev`, keeping live `[N]` indices.
 pub fn diff_tree(prev: &str, cur: &str) -> String {
     use std::collections::HashSet;
-    let prev_keys: HashSet<&str> = prev.lines().filter(|l| !l.is_empty()).map(diff_key).collect();
+    let prev_keys: HashSet<&str> = prev
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(diff_key)
+        .collect();
     let mut changed = Vec::new();
     let mut unchanged = 0usize;
     for line in cur.lines().filter(|l| !l.is_empty()) {
@@ -383,7 +459,10 @@ fn default() -> Result<Box<dyn Platform>, String> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn default() -> Result<Box<dyn Platform>, String> {
-    Err("fastuse currently supports Windows only; macOS is next, then Linux (see docs/MACOS.md)".into())
+    Err(
+        "fastuse currently supports Windows only; macOS is next, then Linux (see docs/MACOS.md)"
+            .into(),
+    )
 }
 
 /// Run the application with this OS's backend.
@@ -412,14 +491,22 @@ where
 mod tests {
     use super::*;
 
-
     fn meta(name: &str, id: &str, role: &'static str) -> ElementMeta {
-        ElementMeta { name: name.into(), id: id.into(), role, rect: [0, 0, 10, 10] }
+        ElementMeta {
+            name: name.into(),
+            id: id.into(),
+            role,
+            rect: [0, 0, 10, 10],
+        }
     }
 
     #[test]
     fn resolve_exact_beats_substring_and_role_prefix_disambiguates() {
-        let m = vec![meta("Save", "", "Button"), meta("Save As", "", "Button"), meta("Save", "", "MenuItem")];
+        let m = vec![
+            meta("Save", "", "Button"),
+            meta("Save As", "", "Button"),
+            meta("Save", "", "MenuItem"),
+        ];
         assert!(resolve_in(&m, "Save").unwrap_err().contains("ambiguous")); // two exact matches
         assert_eq!(resolve_in(&m, "Button:Save").unwrap(), 0);
         assert_eq!(resolve_in(&m, "MenuItem:Save").unwrap(), 2);
@@ -434,19 +521,79 @@ mod tests {
 
     #[test]
     fn pick_window_precedence() {
-        let w = |id, pid, title: &str, w, mini| WindowInfo { id, pid, title: title.into(), rect: Rect { left: 0, top: 0, right: w, bottom: 10 }, minimized: mini };
-        let all = || vec![w(1, 7, "Notes - a", 100, true), w(2, 7, "Notes - b", 50, false), w(3, 8, "Other", 500, false)];
-        let by_title = pick_window(all(), &WindowQuery { title: Some("notes".into()), ..Default::default() }).unwrap();
+        let w = |id, pid, title: &str, w, mini| WindowInfo {
+            id,
+            pid,
+            title: title.into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: 10,
+            },
+            minimized: mini,
+        };
+        let all = || {
+            vec![
+                w(1, 7, "Notes - a", 100, true),
+                w(2, 7, "Notes - b", 50, false),
+                w(3, 8, "Other", 500, false),
+            ]
+        };
+        let by_title = pick_window(
+            all(),
+            &WindowQuery {
+                title: Some("notes".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(by_title.id, 2); // non-minimized first
-        assert_eq!(pick_window(all(), &WindowQuery { id: Some(3), ..Default::default() }).unwrap().pid, 8);
-        assert_eq!(pick_window(all(), &WindowQuery { pid: Some(7), ..Default::default() }).unwrap().id, 1); // largest
+        assert_eq!(
+            pick_window(
+                all(),
+                &WindowQuery {
+                    id: Some(3),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .pid,
+            8
+        );
+        assert_eq!(
+            pick_window(
+                all(),
+                &WindowQuery {
+                    pid: Some(7),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .id,
+            1
+        ); // largest
         assert!(pick_window(all(), &WindowQuery::default()).is_none());
     }
     #[test]
     fn tree_row_format() {
         let mut s = String::new();
-        let r = Rect { left: 10, top: 20, right: 85, bottom: 43 };
-        tree_row(&mut s, 1, Some(3), "Button", "Go \"now\"", "", "go", Some(r));
+        let r = Rect {
+            left: 10,
+            top: 20,
+            right: 85,
+            bottom: 43,
+        };
+        tree_row(
+            &mut s,
+            1,
+            Some(3),
+            "Button",
+            "Go \"now\"",
+            "",
+            "go",
+            Some(r),
+        );
         assert_eq!(s, "  - [3] Button \"Go 'now'\" id=go @(10,20,75,23)\n");
         let mut s = String::new();
         tree_row(&mut s, 0, None, "Edit", "input", "hi", "", None);

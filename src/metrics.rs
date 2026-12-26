@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 #[derive(Clone, Debug)]
 pub struct MetricRecord {
     pub ts_ms: u64,
-    pub surface: String,       // "browser" | "desktop" | "cross_app"
-    pub operation: String,     // "act" | "browser_act" | "get_window_state" | "browser_state" | "coordinate" | "run"
-    pub mode: String,          // "background" | "foreground" | "read" | "mixed"
-    pub bridge_state: String,  // "na" | "warm" | "cold" | "stale_recovered"
-    pub visibility: String,    // "hidden" | "visible" | "unknown" | "na"
-    pub outcome: String,       // "ok" | "failed" | "cancelled" | "ambiguous"
+    pub surface: String,      // "browser" | "desktop" | "cross_app"
+    pub operation: String, // "act" | "browser_act" | "get_window_state" | "browser_state" | "coordinate" | "run"
+    pub mode: String,      // "background" | "foreground" | "read" | "mixed"
+    pub bridge_state: String, // "na" | "warm" | "cold" | "stale_recovered"
+    pub visibility: String, // "hidden" | "visible" | "unknown" | "na"
+    pub outcome: String,   // "ok" | "failed" | "cancelled" | "ambiguous"
     pub steps: usize,
     pub arrival_ms: f64,
     pub bridge_ready_ms: f64,
@@ -103,18 +103,43 @@ fn from_json(v: &Value) -> Option<MetricRecord> {
         ts_ms: v.get("ts_ms")?.as_u64()?,
         surface: v.get("surface")?.as_str()?.to_string(),
         operation: v.get("operation")?.as_str()?.to_string(),
-        mode: v.get("mode").and_then(|x| x.as_str()).unwrap_or("background").to_string(),
-        bridge_state: v.get("bridge_state").and_then(|x| x.as_str()).unwrap_or("na").to_string(),
-        visibility: v.get("visibility").and_then(|x| x.as_str()).unwrap_or("na").to_string(),
-        outcome: v.get("outcome").and_then(|x| x.as_str()).unwrap_or("ok").to_string(),
+        mode: v
+            .get("mode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("background")
+            .to_string(),
+        bridge_state: v
+            .get("bridge_state")
+            .and_then(|x| x.as_str())
+            .unwrap_or("na")
+            .to_string(),
+        visibility: v
+            .get("visibility")
+            .and_then(|x| x.as_str())
+            .unwrap_or("na")
+            .to_string(),
+        outcome: v
+            .get("outcome")
+            .and_then(|x| x.as_str())
+            .unwrap_or("ok")
+            .to_string(),
         steps: v.get("steps").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
         arrival_ms: v.get("arrival_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
-        bridge_ready_ms: v.get("bridge_ready_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        bridge_ready_ms: v
+            .get("bridge_ready_ms")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
         first_injected_ms: v.get("first_injected_ms").and_then(|x| x.as_f64()),
-        completion_ms: v.get("completion_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        completion_ms: v
+            .get("completion_ms")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
         dismissal_ms: v.get("dismissal_ms").and_then(|x| x.as_f64()),
         tree_build_ms: v.get("tree_build_ms").and_then(|x| x.as_f64()),
-        tree_bytes: v.get("tree_bytes").and_then(|x| x.as_u64()).map(|n| n as usize),
+        tree_bytes: v
+            .get("tree_bytes")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as usize),
         incremental: v.get("incremental").and_then(|x| x.as_bool()),
     })
 }
@@ -223,7 +248,11 @@ pub fn calc_stats(vals: &[f64]) -> Option<DistStats> {
     let mut s = vals.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = s.len();
-    let idx = |q: f64| -> usize { ((n as f64 * q).ceil() as usize).saturating_sub(1).min(n - 1) };
+    let idx = |q: f64| -> usize {
+        ((n as f64 * q).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1)
+    };
     let p50 = if n % 2 == 1 {
         s[n / 2]
     } else {
@@ -262,7 +291,11 @@ pub struct MetricsSummary {
     pub cross_app: Option<DistStats>,
 }
 
-fn collect(recs: &[MetricRecord], pred: impl Fn(&MetricRecord) -> bool, val: impl Fn(&MetricRecord) -> Option<f64>) -> Option<DistStats> {
+fn collect(
+    recs: &[MetricRecord],
+    pred: impl Fn(&MetricRecord) -> bool,
+    val: impl Fn(&MetricRecord) -> Option<f64>,
+) -> Option<DistStats> {
     let xs: Vec<f64> = recs.iter().filter(|r| pred(r)).filter_map(val).collect();
     calc_stats(&xs)
 }
@@ -281,26 +314,90 @@ pub fn summarize(recs: &[MetricRecord]) -> MetricsSummary {
         cancelled,
         ambiguous,
         browser_all: collect(recs, |r| r.surface == "browser" && r.outcome == "ok", comp),
-        browser_warm: collect(recs, |r| r.surface == "browser" && r.bridge_state == "warm" && r.outcome == "ok", comp),
-        browser_cold: collect(recs, |r| r.surface == "browser" && r.bridge_state == "cold" && r.outcome == "ok", comp),
-        browser_stale: collect(recs, |r| r.surface == "browser" && r.bridge_state == "stale_recovered" && r.outcome == "ok", comp),
-        browser_hidden: collect(recs, |r| r.surface == "browser" && r.visibility == "hidden" && r.outcome == "ok", comp),
-        browser_visible: collect(recs, |r| r.surface == "browser" && r.visibility == "visible" && r.outcome == "ok", comp),
-        browser_first_injected: collect(recs, |r| r.surface == "browser" && r.outcome == "ok", |r| r.first_injected_ms),
-        desktop_reads: collect(recs, |r| r.surface == "desktop" && r.mode == "read" && r.outcome == "ok", comp),
-        desktop_reads_full: collect(recs, |r| r.surface == "desktop" && r.mode == "read" && r.incremental == Some(false) && r.outcome == "ok", comp),
-        desktop_reads_incremental: collect(recs, |r| r.surface == "desktop" && r.mode == "read" && r.incremental == Some(true) && r.outcome == "ok", comp),
-        desktop_background: collect(recs, |r| r.surface == "desktop" && r.mode == "background" && r.outcome == "ok", comp),
-        desktop_foreground: collect(recs, |r| r.surface == "desktop" && r.mode == "foreground" && r.outcome == "ok", comp),
+        browser_warm: collect(
+            recs,
+            |r| r.surface == "browser" && r.bridge_state == "warm" && r.outcome == "ok",
+            comp,
+        ),
+        browser_cold: collect(
+            recs,
+            |r| r.surface == "browser" && r.bridge_state == "cold" && r.outcome == "ok",
+            comp,
+        ),
+        browser_stale: collect(
+            recs,
+            |r| r.surface == "browser" && r.bridge_state == "stale_recovered" && r.outcome == "ok",
+            comp,
+        ),
+        browser_hidden: collect(
+            recs,
+            |r| r.surface == "browser" && r.visibility == "hidden" && r.outcome == "ok",
+            comp,
+        ),
+        browser_visible: collect(
+            recs,
+            |r| r.surface == "browser" && r.visibility == "visible" && r.outcome == "ok",
+            comp,
+        ),
+        browser_first_injected: collect(
+            recs,
+            |r| r.surface == "browser" && r.outcome == "ok",
+            |r| r.first_injected_ms,
+        ),
+        desktop_reads: collect(
+            recs,
+            |r| r.surface == "desktop" && r.mode == "read" && r.outcome == "ok",
+            comp,
+        ),
+        desktop_reads_full: collect(
+            recs,
+            |r| {
+                r.surface == "desktop"
+                    && r.mode == "read"
+                    && r.incremental == Some(false)
+                    && r.outcome == "ok"
+            },
+            comp,
+        ),
+        desktop_reads_incremental: collect(
+            recs,
+            |r| {
+                r.surface == "desktop"
+                    && r.mode == "read"
+                    && r.incremental == Some(true)
+                    && r.outcome == "ok"
+            },
+            comp,
+        ),
+        desktop_background: collect(
+            recs,
+            |r| r.surface == "desktop" && r.mode == "background" && r.outcome == "ok",
+            comp,
+        ),
+        desktop_foreground: collect(
+            recs,
+            |r| r.surface == "desktop" && r.mode == "foreground" && r.outcome == "ok",
+            comp,
+        ),
         desktop_dismissal: collect(recs, |r| r.surface == "desktop", |r| r.dismissal_ms),
-        desktop_first_injected: collect(recs, |r| r.surface == "desktop" && r.outcome == "ok", |r| r.first_injected_ms),
-        cross_app: collect(recs, |r| r.surface == "cross_app" && r.outcome == "ok", comp),
+        desktop_first_injected: collect(
+            recs,
+            |r| r.surface == "desktop" && r.outcome == "ok",
+            |r| r.first_injected_ms,
+        ),
+        cross_app: collect(
+            recs,
+            |r| r.surface == "cross_app" && r.outcome == "ok",
+            comp,
+        ),
     }
 }
 
 pub fn summary_json(s: &MetricsSummary) -> Value {
     let fmt = |d: &Option<DistStats>| match d {
-        Some(v) => json!({"count": v.count, "p50_ms": v.p50, "p95_ms": v.p95, "min_ms": v.min, "max_ms": v.max}),
+        Some(v) => {
+            json!({"count": v.count, "p50_ms": v.p50, "p95_ms": v.p95, "min_ms": v.min, "max_ms": v.max})
+        }
         None => Value::Null,
     };
     json!({
@@ -354,7 +451,11 @@ pub fn render_text_report(s: &MetricsSummary) -> String {
     out += "\nDesktop:\n";
     push_report_row(&mut out, "reads (all)", &s.desktop_reads);
     push_report_row(&mut out, "reads (full UIA)", &s.desktop_reads_full);
-    push_report_row(&mut out, "reads (incremental UIA)", &s.desktop_reads_incremental);
+    push_report_row(
+        &mut out,
+        "reads (incremental UIA)",
+        &s.desktop_reads_incremental,
+    );
     push_report_row(&mut out, "background actions", &s.desktop_background);
     push_report_row(&mut out, "foreground actions", &s.desktop_foreground);
     push_report_row(&mut out, "frame dismissal", &s.desktop_dismissal);
@@ -393,8 +494,14 @@ pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> Str
 
     let mut rows_html = String::new();
     for r in recent.iter().rev().take(40) {
-        let fi = r.first_injected_ms.map(|v| format!("{v:.1}ms")).unwrap_or_else(|| "—".into());
-        let dm = r.dismissal_ms.map(|v| format!("{v:.1}ms")).unwrap_or_else(|| "—".into());
+        let fi = r
+            .first_injected_ms
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "—".into());
+        let dm = r
+            .dismissal_ms
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "—".into());
         let inc = match r.incremental {
             Some(true) => "incr",
             Some(false) => "full",
@@ -473,7 +580,11 @@ pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> Str
         stat_card("Browser Cold / Disconnected", &s.browser_cold, None),
         stat_card("Browser First Injected", &s.browser_first_injected, None),
         stat_card("Desktop Reads (All)", &s.desktop_reads, None),
-        stat_card("Desktop Incremental UIA", &s.desktop_reads_incremental, None),
+        stat_card(
+            "Desktop Incremental UIA",
+            &s.desktop_reads_incremental,
+            None
+        ),
         stat_card("Desktop Background", &s.desktop_background, None),
         stat_card("Desktop Foreground", &s.desktop_foreground, None),
         stat_card("Desktop Frame Dismissal", &s.desktop_dismissal, Some(500.0)),
@@ -482,7 +593,10 @@ pub fn render_html_dashboard(s: &MetricsSummary, recent: &[MetricRecord]) -> Str
     )
 }
 
-pub fn write_dashboard(out_path: Option<&Path>, limit: usize) -> Result<(PathBuf, MetricsSummary), String> {
+pub fn write_dashboard(
+    out_path: Option<&Path>,
+    limit: usize,
+) -> Result<(PathBuf, MetricsSummary), String> {
     let recs = load_records(limit);
     let summary = summarize(&recs);
     let html = render_html_dashboard(&summary, &recs);
@@ -507,7 +621,8 @@ mod tests {
         assert_eq!(d.p50, 30.0);
         assert_eq!(d.p95, 100.0);
 
-        let tmp = std::env::temp_dir().join(format!("fastuse-metrics-test-{}.jsonl", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("fastuse-metrics-test-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         std::env::set_var("FASTUSE_METRICS_PATH", &tmp);
         record(&MetricRecord {

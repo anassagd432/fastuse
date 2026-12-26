@@ -8,7 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::fsutil;
 
 pub const SCHEMA_VERSION: i64 = 1;
+#[allow(dead_code)]
 pub const DEFAULT_MAX_TASKS: usize = 500;
+#[allow(dead_code)]
 pub const DEFAULT_MAX_DB_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +118,7 @@ pub struct TaskStepRecord {
     pub finished_at_ms: Option<u64>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct TaskEventRecord {
     pub event_id: i64,
@@ -163,6 +166,7 @@ pub struct RecoveryReport {
     pub ambiguous_idempotency: usize,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SkillStatRecord {
     pub skill_name: String,
@@ -226,6 +230,7 @@ pub trait TaskStore: Send + Sync {
         state_json: &str,
         updated_at_ms: u64,
     ) -> Result<(), String>;
+    #[allow(dead_code)]
     fn get_workflow_ledger(&self, ledger_id: &str) -> Result<Option<String>, String>;
 
     fn record_skill_result(
@@ -235,8 +240,10 @@ pub trait TaskStore: Send + Sync {
         elapsed_ms: f64,
         ts_ms: u64,
     ) -> Result<(), String>;
+    #[allow(dead_code)]
     fn get_skill_stat(&self, skill_name: &str) -> Result<Option<SkillStatRecord>, String>;
 
+    #[allow(dead_code)]
     fn save_checkpoint(
         &self,
         task_id: &str,
@@ -244,9 +251,11 @@ pub trait TaskStore: Send + Sync {
         state_json: &str,
         created_at_ms: u64,
     ) -> Result<i64, String>;
+    #[allow(dead_code)]
     fn latest_checkpoint(&self, task_id: &str) -> Result<Option<(i64, String)>, String>;
 
     fn recover_interrupted(&self) -> Result<RecoveryReport, String>;
+    #[allow(dead_code)]
     fn enforce_retention(&self, max_tasks: usize, max_bytes: u64) -> Result<usize, String>;
 }
 
@@ -385,7 +394,8 @@ impl SqliteStore {
                 .mode(0o600)
                 .open(path);
         }
-        let conn = Connection::open(path).map_err(|e| format!("open sqlite {}: {e}", path.display()))?;
+        let conn =
+            Connection::open(path).map_err(|e| format!("open sqlite {}: {e}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -400,7 +410,8 @@ impl SqliteStore {
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("open in-memory sqlite: {e}"))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| format!("open in-memory sqlite: {e}"))?;
         let store = Self {
             conn: Mutex::new(conn),
             path: None,
@@ -410,7 +421,10 @@ impl SqliteStore {
     }
 
     fn init_pragmas_and_schema(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;\
              PRAGMA synchronous = FULL;\
@@ -436,11 +450,16 @@ impl SqliteStore {
         is_pid_alive: impl Fn(u32) -> bool,
     ) -> Result<RecoveryReport, String> {
         let now = fsutil::now_ms() as i64;
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
 
         // Snapshot active tasks and check PID liveness.
         let mut stmt = conn
-            .prepare("SELECT task_id, pid FROM tasks WHERE state IN ('planning','running','pausing')")
+            .prepare(
+                "SELECT task_id, pid FROM tasks WHERE state IN ('planning','running','pausing')",
+            )
             .map_err(|e| format!("prepare recover tasks: {e}"))?;
         let active: Vec<(String, Option<i64>)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -526,7 +545,10 @@ fn default_pid_alive(_pid: u32) -> bool {
 
 impl TaskStore for SqliteStore {
     fn create_task(&self, task: &TaskRecord) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO tasks (task_id, title, state, pid, workspace_root, budget_json, error, created_at_ms, updated_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -547,7 +569,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let row = conn
             .query_row(
                 "SELECT task_id, title, state, pid, workspace_root, budget_json, error, created_at_ms, updated_at_ms FROM tasks WHERE task_id = ?1",
@@ -585,7 +610,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn list_tasks(&self, limit: usize) -> Result<Vec<TaskRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, title, state, pid, workspace_root, budget_json, error, created_at_ms, updated_at_ms \
@@ -633,7 +661,10 @@ impl TaskStore for SqliteStore {
         error: Option<&str>,
         updated_at_ms: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "UPDATE tasks SET state = ?1, error = COALESCE(?2, error), updated_at_ms = ?3 WHERE task_id = ?4",
             params![state.as_str(), error, updated_at_ms as i64, task_id],
@@ -643,7 +674,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn upsert_step(&self, step: &TaskStepRecord) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO task_steps (step_id, task_id, seq, executor, tool, state, risk, is_overwrite, tainted_hint, \
              redacted_args_json, redacted_output_json, evidence_json, error, started_at_ms, finished_at_ms) \
@@ -675,7 +709,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn list_steps(&self, task_id: &str) -> Result<Vec<TaskStepRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT step_id, task_id, seq, executor, tool, state, risk, is_overwrite, tainted_hint, \
@@ -717,7 +754,10 @@ impl TaskStore for SqliteStore {
         payload_json: &str,
         ts_ms: u64,
     ) -> Result<i64, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO task_events (task_id, step_id, kind, payload_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![task_id, step_id, kind, payload_json, ts_ms as i64],
@@ -727,7 +767,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn list_events(&self, task_id: &str) -> Result<Vec<TaskEventRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT event_id, task_id, step_id, kind, payload_json, ts_ms \
@@ -752,7 +795,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn insert_approval(&self, rec: &ApprovalRecord) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO approvals (approval_id, task_id, step_id, risk, tool, summary, redacted_args_json, \
              is_overwrite, tainted_hint, outcome, decided_by, expires_at_ms, created_at_ms, decided_at_ms) \
@@ -785,7 +831,10 @@ impl TaskStore for SqliteStore {
         decided_by: &str,
         decided_at_ms: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "UPDATE approvals SET outcome = ?1, decided_by = ?2, decided_at_ms = ?3 WHERE approval_id = ?4",
             params![outcome, decided_by, decided_at_ms as i64, approval_id],
@@ -795,7 +844,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn list_approvals(&self, task_id: &str) -> Result<Vec<ApprovalRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT approval_id, task_id, step_id, risk, tool, summary, redacted_args_json, \
@@ -829,7 +881,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn get_idempotency(&self, idem_key: &str) -> Result<Option<IdempotencyRow>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let raw = conn
             .query_row(
                 "SELECT idem_key, task_id, target_key, tool, request_sha256, state, response_json, created_at_ms, updated_at_ms \
@@ -868,7 +923,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn insert_idempotency(&self, row: &IdempotencyRow) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO idempotency_ledger \
@@ -897,7 +955,10 @@ impl TaskStore for SqliteStore {
         response_json: Option<&str>,
         updated_at_ms: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "UPDATE idempotency_ledger SET state = ?1, response_json = COALESCE(?2, response_json), updated_at_ms = ?3 WHERE idem_key = ?4",
             params![state.as_str(), response_json, updated_at_ms as i64, idem_key],
@@ -914,7 +975,10 @@ impl TaskStore for SqliteStore {
         state_json: &str,
         updated_at_ms: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO workflow_ledgers (ledger_id, workflow_name, task_id, state_json, updated_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -926,7 +990,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn get_workflow_ledger(&self, ledger_id: &str) -> Result<Option<String>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.query_row(
             "SELECT state_json FROM workflow_ledgers WHERE ledger_id = ?1",
             params![ledger_id],
@@ -943,7 +1010,10 @@ impl TaskStore for SqliteStore {
         elapsed_ms: f64,
         ts_ms: u64,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         let existing: Option<(i64, i64, f64)> = conn
             .query_row(
                 "SELECT successes, failures, avg_ms FROM skill_stats WHERE skill_name = ?1",
@@ -971,7 +1041,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn get_skill_stat(&self, skill_name: &str) -> Result<Option<SkillStatRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.query_row(
             "SELECT skill_name, successes, failures, avg_ms, last_used_ms FROM skill_stats WHERE skill_name = ?1",
             params![skill_name],
@@ -996,7 +1069,10 @@ impl TaskStore for SqliteStore {
         state_json: &str,
         created_at_ms: u64,
     ) -> Result<i64, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.execute(
             "INSERT INTO checkpoints (task_id, seq, state_json, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
             params![task_id, seq, state_json, created_at_ms as i64],
@@ -1006,7 +1082,10 @@ impl TaskStore for SqliteStore {
     }
 
     fn latest_checkpoint(&self, task_id: &str) -> Result<Option<(i64, String)>, String> {
-        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite mutex poisoned".to_string())?;
         conn.query_row(
             "SELECT seq, state_json FROM checkpoints WHERE task_id = ?1 ORDER BY seq DESC, checkpoint_id DESC LIMIT 1",
             params![task_id],
@@ -1023,7 +1102,10 @@ impl TaskStore for SqliteStore {
     fn enforce_retention(&self, max_tasks: usize, max_bytes: u64) -> Result<usize, String> {
         let mut deleted = 0usize;
         {
-            let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "sqlite mutex poisoned".to_string())?;
             let total: i64 = conn
                 .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
                 .map_err(|e| format!("count tasks: {e}"))?;
@@ -1049,7 +1131,10 @@ impl TaskStore for SqliteStore {
                     break;
                 }
                 let n = {
-                    let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())?;
+                    let conn = self
+                        .conn
+                        .lock()
+                        .map_err(|_| "sqlite mutex poisoned".to_string())?;
                     let n = conn
                         .execute(
                             "DELETE FROM tasks WHERE task_id IN (\
@@ -1098,12 +1183,20 @@ mod tests {
 
         let store = SqliteStore::open_in_memory().unwrap();
         store
-            .create_task(&mk_task("t1", TaskState::Planning, Some(std::process::id()), 100))
+            .create_task(&mk_task(
+                "t1",
+                TaskState::Planning,
+                Some(std::process::id()),
+                100,
+            ))
             .unwrap();
         store
             .update_task_state("t1", TaskState::Running, None, 200)
             .unwrap();
-        assert_eq!(store.get_task("t1").unwrap().unwrap().state, TaskState::Running);
+        assert_eq!(
+            store.get_task("t1").unwrap().unwrap().state,
+            TaskState::Running
+        );
 
         store
             .upsert_step(&TaskStepRecord {
@@ -1125,7 +1218,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_steps("t1").unwrap().len(), 1);
-        store.append_event("t1", Some("s1"), "step", "{}", 251).unwrap();
+        store
+            .append_event("t1", Some("s1"), "step", "{}", 251)
+            .unwrap();
         assert_eq!(store.list_events("t1").unwrap().len(), 1);
 
         store
@@ -1135,8 +1230,12 @@ mod tests {
             store.get_workflow_ledger("l1").unwrap().as_deref(),
             Some("{\"cursor\":2}")
         );
-        store.record_skill_result("login", true, 120.0, 310).unwrap();
-        store.record_skill_result("login", false, 80.0, 320).unwrap();
+        store
+            .record_skill_result("login", true, 120.0, 310)
+            .unwrap();
+        store
+            .record_skill_result("login", false, 80.0, 320)
+            .unwrap();
         let st = store.get_skill_stat("login").unwrap().unwrap();
         assert_eq!((st.successes, st.failures), (1, 1));
         assert!((st.avg_ms - 100.0).abs() < 0.01);

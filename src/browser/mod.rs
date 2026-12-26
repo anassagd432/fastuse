@@ -82,7 +82,11 @@ fn hosts_dirs() -> Vec<PathBuf> {
     let dirs = vec![data_dir().join("hosts")];
     #[cfg(windows)]
     if let Ok(up) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(up).join("AppData").join("Local").join("fastuse").join("hosts");
+        let p = PathBuf::from(up)
+            .join("AppData")
+            .join("Local")
+            .join("fastuse")
+            .join("hosts");
         if !dirs.contains(&p) {
             dirs.push(p);
         }
@@ -96,11 +100,15 @@ fn hosts_dir() -> PathBuf {
 
 /// Browsers start native hosts with the calling extension's origin as the first argument.
 pub fn is_host_invocation(args: &[String]) -> bool {
-    args.get(1).map_or(false, |a| a.starts_with("chrome-extension://") || a == "--native-host")
+    args.get(1)
+        .is_some_and(|a| a.starts_with("chrome-extension://") || a == "--native-host")
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -144,32 +152,27 @@ pub fn host_main() -> i32 {
 
     let info_path = hosts_dir().join(format!("{pid}.json"));
     let mut stdin = std::io::stdin().lock();
-    loop {
-        match frame::read_frame(&mut stdin) {
-            Ok(Some(v)) => {
-                if v.get("event").and_then(|e| e.as_str()) == Some("hello") {
-                    let info = json!({
-                        "pid": pid, "endpoint": endpoint, "started": now_secs(),
-                        "browser": v.get("browser"), "extension": v.get("extension"), "extension_id": v.get("id"),
-                    });
-                    let _ = fsutil::private_dir(&hosts_dir());
-                    let _ = fsutil::atomic_write(&info_path, info.to_string().as_bytes(), true);
-                } else if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
-                    let is_progress = v.get("progress").is_some();
-                    let tx_opt = {
-                        let mut map = pending.lock().unwrap();
-                        if is_progress {
-                            map.get(&id).cloned()
-                        } else {
-                            map.remove(&id)
-                        }
-                    };
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.send(v);
-                    }
+    while let Ok(Some(v)) = frame::read_frame(&mut stdin) {
+        if v.get("event").and_then(|e| e.as_str()) == Some("hello") {
+            let info = json!({
+                "pid": pid, "endpoint": endpoint, "started": now_secs(),
+                "browser": v.get("browser"), "extension": v.get("extension"), "extension_id": v.get("id"),
+            });
+            let _ = fsutil::private_dir(&hosts_dir());
+            let _ = fsutil::atomic_write(&info_path, info.to_string().as_bytes(), true);
+        } else if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
+            let is_progress = v.get("progress").is_some();
+            let tx_opt = {
+                let mut map = pending.lock().unwrap();
+                if is_progress {
+                    map.get(&id).cloned()
+                } else {
+                    map.remove(&id)
                 }
+            };
+            if let Some(tx) = tx_opt {
+                let _ = tx.send(v);
             }
-            Ok(None) | Err(_) => break,
         }
     }
     let _ = std::fs::remove_file(&info_path);
@@ -177,7 +180,12 @@ pub fn host_main() -> i32 {
 }
 
 /// One MCP-side client: request line, optional progress lines, then final response line.
-fn serve(stream: ipc::Stream, out: Arc<Mutex<std::io::Stdout>>, pending: Pending, next: Arc<AtomicU64>) {
+fn serve(
+    stream: ipc::Stream,
+    out: Arc<Mutex<std::io::Stdout>>,
+    pending: Pending,
+    next: Arc<AtomicU64>,
+) {
     let mut rd = BufReader::new(&stream);
     let mut line = String::new();
     loop {
@@ -186,7 +194,9 @@ fn serve(stream: ipc::Stream, out: Arc<Mutex<std::io::Stdout>>, pending: Pending
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         let client_id = req.get("id").cloned().unwrap_or(Value::Null);
         let hid = next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -195,8 +205,12 @@ fn serve(stream: ipc::Stream, out: Arc<Mutex<std::io::Stdout>>, pending: Pending
         let sent = frame::write_frame(&mut *out.lock().unwrap(), &msg);
         if let Err(e) = sent {
             pending.lock().unwrap().remove(&hid);
-            let reply = json!({"id": client_id, "error": format!("could not reach the browser: {e}")});
-            if (&stream).write_all(format!("{reply}\n").as_bytes()).is_err() {
+            let reply =
+                json!({"id": client_id, "error": format!("could not reach the browser: {e}")});
+            if (&stream)
+                .write_all(format!("{reply}\n").as_bytes())
+                .is_err()
+            {
                 return;
             }
             continue;
@@ -216,8 +230,12 @@ fn serve(stream: ipc::Stream, out: Arc<Mutex<std::io::Stdout>>, pending: Pending
                 }
                 Err(_) => {
                     pending.lock().unwrap().remove(&hid);
-                    let reply = json!({"id": client_id, "error": "the browser did not answer within 60 s"});
-                    if (&stream).write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    let reply =
+                        json!({"id": client_id, "error": "the browser did not answer within 60 s"});
+                    if (&stream)
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .is_err()
+                    {
                         return;
                     }
                     break;
@@ -249,7 +267,8 @@ fn hosts() -> Vec<HostInfo> {
             else {
                 continue;
             };
-            let Some(endpoint) = j.get("endpoint").and_then(|x| x.as_str()).map(String::from) else {
+            let Some(endpoint) = j.get("endpoint").and_then(|x| x.as_str()).map(String::from)
+            else {
                 continue;
             };
             if !seen.insert(endpoint.clone()) {
@@ -257,13 +276,17 @@ fn hosts() -> Vec<HostInfo> {
             }
             v.push(HostInfo {
                 endpoint,
-                browser: j.get("browser").and_then(|b| b.as_str()).unwrap_or("browser").to_string(),
+                browser: j
+                    .get("browser")
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("browser")
+                    .to_string(),
                 started: j.get("started").and_then(|s| s.as_u64()).unwrap_or(0),
                 path: e.path(),
             });
         }
     }
-    v.sort_by(|a, b| b.started.cmp(&a.started));
+    v.sort_by_key(|h| std::cmp::Reverse(h.started));
     v
 }
 
@@ -310,7 +333,10 @@ fn call_raw_stream(
 ) -> Result<(Value, usize), CallErr> {
     if let Some(c) = cancel {
         if let Err(reason) = c.check() {
-            return Err(CallErr::Cancelled { reason, ambiguous: false });
+            return Err(CallErr::Cancelled {
+                reason,
+                ambiguous: false,
+            });
         }
     }
     let hs = hosts();
@@ -318,13 +344,22 @@ fn call_raw_stream(
         return Err(CallErr::NoHost { stale_pruned: 0 });
     }
     let is_mutating = matches!(method, "act.run" | "act.runScoped");
-    let req_id_opt = params.get("request_id").and_then(|v| v.as_str()).map(String::from);
-    let session_opt = params.get("session_id").and_then(|v| v.as_str()).map(String::from);
+    let req_id_opt = params
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let session_opt = params
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let mut stale_pruned = 0usize;
     for h in hs {
         if let Some(c) = cancel {
             if let Err(reason) = c.check() {
-                return Err(CallErr::Cancelled { reason, ambiguous: false });
+                return Err(CallErr::Cancelled {
+                    reason,
+                    ambiguous: false,
+                });
             }
         }
         let stream = match ipc::connect(&h.endpoint) {
@@ -386,7 +421,9 @@ fn call_raw_stream(
                 }
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(CallErr::Ambiguous("the browser did not answer in time after dispatch".into()));
+                return Err(CallErr::Ambiguous(
+                    "the browser did not answer in time after dispatch".into(),
+                ));
             };
             let wait = if cancel.is_some() {
                 rem.min(Duration::from_millis(25))
@@ -416,11 +453,19 @@ fn call_raw_stream(
                     }
                 }
                 Ok(StreamItem::Line(line)) => {
-                    let v: Value = serde_json::from_str(&line)
-                        .map_err(|e| CallErr::Msg(format!("bad reply from the browser host: {e}")))?;
+                    let v: Value = serde_json::from_str(&line).map_err(|e| {
+                        CallErr::Msg(format!("bad reply from the browser host: {e}"))
+                    })?;
                     return match v.get("error") {
-                        Some(e) => Err(CallErr::Msg(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()))),
-                        None => Ok((v.get("result").cloned().unwrap_or(Value::Null), stale_pruned)),
+                        Some(e) => Err(CallErr::Msg(
+                            e.as_str()
+                                .map(String::from)
+                                .unwrap_or_else(|| e.to_string()),
+                        )),
+                        None => Ok((
+                            v.get("result").cloned().unwrap_or(Value::Null),
+                            stale_pruned,
+                        )),
                     };
                 }
                 Ok(StreamItem::ReadFailed(e)) => {
@@ -437,7 +482,9 @@ fn call_raw_stream(
                     if cancel.is_some() && Instant::now() < deadline {
                         continue;
                     }
-                    return Err(CallErr::Ambiguous("the browser did not answer in time after dispatch".into()));
+                    return Err(CallErr::Ambiguous(
+                        "the browser did not answer in time after dispatch".into(),
+                    ));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(CallErr::Ambiguous(
@@ -555,7 +602,11 @@ pub fn call_auto_stream(
 }
 
 #[allow(dead_code)]
-pub fn call_auto(method: &str, params: Value, timeout: Duration) -> Result<(Value, Option<String>), String> {
+pub fn call_auto(
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<(Value, Option<String>), String> {
     let r = call_auto_stream(method, params, timeout, None, None)?;
     Ok((r.value, r.auto_note))
 }
@@ -631,6 +682,7 @@ pub fn guide_clear_all() -> Result<Value, String> {
 }
 
 /// Fast non-launching warm probe for concurrent startup preparation.
+#[cfg_attr(not(feature = "runner"), allow(dead_code))]
 pub fn warm_probe() -> bool {
     !live_hosts().is_empty()
 }
@@ -646,7 +698,13 @@ pub fn control_recording(action: &str, session_id: Option<&str>) -> Result<Value
 pub fn capture_scoped_visual(a: &Value) -> Result<(Vec<u8>, usize, usize, String), String> {
     use base64::Engine;
     let mut params = json!({});
-    for k in ["tab", "session_id", "selector", "quality", "allow_visible_capture"] {
+    for k in [
+        "tab",
+        "session_id",
+        "selector",
+        "quality",
+        "allow_visible_capture",
+    ] {
         if let Some(v) = a.get(k) {
             params[k] = v.clone();
         }
@@ -655,10 +713,7 @@ pub fn capture_scoped_visual(a: &Value) -> Result<(Vec<u8>, usize, usize, String
     let data_url = res["dataUrl"]
         .as_str()
         .ok_or("scoped browser visual capture returned no image")?;
-    let b64 = data_url
-        .split_once(',')
-        .map(|(_, b)| b)
-        .unwrap_or(data_url);
+    let b64 = data_url.split_once(',').map(|(_, b)| b).unwrap_or(data_url);
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("bad JPEG from browser capture: {e}"))?;
@@ -725,6 +780,7 @@ fn collect_verified_batch_steps(
 }
 
 impl Browser {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_redactor(Redactor::new())
     }
@@ -762,7 +818,9 @@ impl Browser {
             match TargetKey::parse_state_id(sid) {
                 Ok((tk @ TargetKey::BrowserTab(_), _)) => tk,
                 Ok((other, _)) => {
-                    return Err(format!("state_id '{sid}' belongs to {other:?}, expected a browser tab"));
+                    return Err(format!(
+                        "state_id '{sid}' belongs to {other:?}, expected a browser tab"
+                    ));
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -795,12 +853,25 @@ impl Browser {
         params["snap"] = json!(next_sid);
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
-        let filter = a.get("filter").or_else(|| a.get("query")).and_then(|v| v.as_str());
-        let info = call_auto_stream("page.stateScoped", params, Duration::from_secs(30), None, None)?;
+        let filter = a
+            .get("filter")
+            .or_else(|| a.get("query"))
+            .and_then(|v| v.as_str());
+        let info = call_auto_stream(
+            "page.stateScoped",
+            params,
+            Duration::from_secs(30),
+            None,
+            None,
+        )?;
         let st = info.value;
         let tabs = match st.get("tabs") {
             Some(t) if t.is_object() => t.clone(),
-            _ => call("tabs.list", json!({"session_id": a.get("session_id")}), Duration::from_secs(10))?,
+            _ => call(
+                "tabs.list",
+                json!({"session_id": a.get("session_id")}),
+                Duration::from_secs(10),
+            )?,
         };
         self.snap += 1;
         let sid = next_sid;
@@ -809,11 +880,16 @@ impl Browser {
         let raw = st["page"]["text"].as_str().unwrap_or("");
         let tainted = UntrustedContent::from_raw("browser_dom", raw).tainted;
         self.last_tainted.insert(tab_id, tainted);
-        let state_id = self.state_guard.issue(TargetKey::BrowserTab(tab_id), Some(url));
+        let state_id = self
+            .state_guard
+            .issue(TargetKey::BrowserTab(tab_id), Some(url));
         let meta = BrowserCallMeta {
             bridge_ready_ms: info.bridge_ready_ms,
             bridge_state: info.bridge_state,
-            visibility: st["page"]["visibility"].as_str().unwrap_or("unknown").to_string(),
+            visibility: st["page"]["visibility"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string(),
             tab_id: Some(tab_id),
             state_id: Some(state_id.clone()),
             tainted,
@@ -826,10 +902,20 @@ impl Browser {
         if details && filter.is_none() && !diff {
             let compact = crate::platform::format_tree_compact(raw, false, None);
             self.last_trees.insert(tab_id, compact);
-            return Ok((format!("{prefix}{}", format_state(&tabs, &st, &sid, Some(&state_id))), meta));
+            return Ok((
+                format!(
+                    "{prefix}{}",
+                    format_state(&tabs, &st, &sid, Some(&state_id))
+                ),
+                meta,
+            ));
         }
         let compact = crate::platform::format_tree_compact(raw, details, filter);
-        let prev = if diff { self.last_trees.get(&tab_id).cloned() } else { None };
+        let prev = if diff {
+            self.last_trees.get(&tab_id).cloned()
+        } else {
+            None
+        };
         if filter.is_none() {
             self.last_trees.insert(tab_id, compact.clone());
         }
@@ -837,7 +923,13 @@ impl Browser {
             Some(ref p) => crate::platform::diff_tree(p, &compact),
             None => compact,
         };
-        Ok((format!("{prefix}{}", format_state_compact(Some(&tabs), &st, &sid, Some(&state_id), &body)), meta))
+        Ok((
+            format!(
+                "{prefix}{}",
+                format_state_compact(Some(&tabs), &st, &sid, Some(&state_id), &body)
+            ),
+            meta,
+        ))
     }
 
     #[allow(dead_code)]
@@ -878,9 +970,15 @@ impl Browser {
         let t0 = Instant::now();
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
-        let filter = a.get("filter").or_else(|| a.get("query")).and_then(|v| v.as_str());
+        let filter = a
+            .get("filter")
+            .or_else(|| a.get("query"))
+            .and_then(|v| v.as_str());
         let want_observe = a.get("observe").and_then(|v| v.as_bool()).unwrap_or(true);
-        let session_id = a.get("session_id").and_then(|v| v.as_str()).map(String::from);
+        let session_id = a
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let target_tab = a.get("tab").and_then(|v| v.as_i64());
         let mut tainted_hint = self.is_tab_tainted(target_tab);
         let total_batches = pb.batches.len();
@@ -951,7 +1049,13 @@ impl Browser {
             }
 
             let bridge_started = Instant::now();
-            let info = match call_auto_stream("act.runScoped", params, Duration::from_secs(120), progress, cancel) {
+            let info = match call_auto_stream(
+                "act.runScoped",
+                params,
+                Duration::from_secs(120),
+                progress,
+                cancel,
+            ) {
                 Ok(info) => info,
                 Err(e) => {
                     if e.contains("cancelled") {
@@ -973,15 +1077,25 @@ impl Browser {
                 meta.first_injected_ms = r["timing"]["first_injected_ms"]
                     .as_f64()
                     .map(|ms| meta.bridge_ready_ms + ms)
-                    .or_else(|| r["timing"]["first_dispatch_ms"].as_f64().map(|ms| meta.bridge_ready_ms + ms));
+                    .or_else(|| {
+                        r["timing"]["first_dispatch_ms"]
+                            .as_f64()
+                            .map(|ms| meta.bridge_ready_ms + ms)
+                    });
             }
             if let Some(vis) = r.get("visibility").and_then(|v| v.as_str()) {
                 meta.visibility = vis.to_string();
             }
-            if r.get("ambiguous").and_then(|b| b.as_bool()).unwrap_or(false) {
+            if r.get("ambiguous")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
                 meta.ambiguous = true;
             }
-            if r.get("cancelled").and_then(|b| b.as_bool()).unwrap_or(false) {
+            if r.get("cancelled")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
                 meta.cancelled = true;
             }
             if let Some(obj) = r.get("extracted").and_then(|v| v.as_object()) {
@@ -1040,13 +1154,23 @@ impl Browser {
                     label,
                     if failed { "FAILED" } else { "ok" }
                 ));
-                for l in r.get("log").and_then(|l| l.as_array()).into_iter().flatten() {
+                for l in r
+                    .get("log")
+                    .and_then(|l| l.as_array())
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(s) = l.as_str() {
                         all_logs.push(format!("  {s}"));
                     }
                 }
             } else {
-                for l in r.get("log").and_then(|l| l.as_array()).into_iter().flatten() {
+                for l in r
+                    .get("log")
+                    .and_then(|l| l.as_array())
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(s) = l.as_str() {
                         all_logs.push(s.to_string());
                     }
@@ -1109,22 +1233,34 @@ impl Browser {
                 let tabs = if details || has_tab_step {
                     match r.get("tabs").or_else(|| st.get("tabs")) {
                         Some(t) if t.is_object() => Some(t.clone()),
-                        _ => call("tabs.list", json!({"session_id": a.get("session_id")}), Duration::from_secs(10)).ok(),
+                        _ => call(
+                            "tabs.list",
+                            json!({"session_id": a.get("session_id")}),
+                            Duration::from_secs(10),
+                        )
+                        .ok(),
                     }
                 } else {
                     None
                 };
-                let st_view = json!({"tab": st["tab"], "page": st["page"], "browser": r["browser"]});
+                let st_view =
+                    json!({"tab": st["tab"], "page": st["page"], "browser": r["browser"]});
                 let tab_id = st["tab"]["id"].as_i64().unwrap_or(0);
                 let url = st["page"]["url"].as_str().unwrap_or("");
                 let raw = st["page"]["text"].as_str().unwrap_or("");
-                let state_id = self.state_guard.issue(TargetKey::BrowserTab(tab_id), Some(url));
+                let state_id = self
+                    .state_guard
+                    .issue(TargetKey::BrowserTab(tab_id), Some(url));
                 meta.tab_id = Some(tab_id);
                 meta.state_id = Some(state_id.clone());
                 meta.tainted = UntrustedContent::from_raw("browser_dom", raw).tainted;
                 self.last_tainted.insert(tab_id, meta.tainted);
                 let compact = crate::platform::format_tree_compact(raw, details, filter);
-                let prev = if diff { self.last_trees.get(&tab_id).cloned() } else { None };
+                let prev = if diff {
+                    self.last_trees.get(&tab_id).cloned()
+                } else {
+                    None
+                };
                 if filter.is_none() {
                     self.last_trees.insert(tab_id, compact.clone());
                 }
@@ -1133,14 +1269,21 @@ impl Browser {
                     if let Some(ref t) = tabs {
                         out += &format_state(t, &st_view, &sid, Some(&state_id));
                     } else {
-                        out += &format_state_compact(None, &st_view, &sid, Some(&state_id), &compact);
+                        out +=
+                            &format_state_compact(None, &st_view, &sid, Some(&state_id), &compact);
                     }
                 } else {
                     let body = match prev {
                         Some(ref p) => crate::platform::diff_tree(p, &compact),
                         None => compact,
                     };
-                    out += &format_state_compact(tabs.as_ref(), &st_view, &sid, Some(&state_id), &body);
+                    out += &format_state_compact(
+                        tabs.as_ref(),
+                        &st_view,
+                        &sid,
+                        Some(&state_id),
+                        &body,
+                    );
                 }
             }
         }
@@ -1153,17 +1296,39 @@ impl Browser {
 }
 
 fn format_tabs(tabs: &Value, selected: Option<i64>) -> String {
-    let list = tabs.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+    let list = tabs
+        .get("tabs")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
     let hidden = tabs.get("hidden").and_then(|h| h.as_i64()).unwrap_or(0);
-    let mut s = format!("tabs: {} usable by the agent, {} others hidden from it\n", list.len(), hidden);
+    let mut s = format!(
+        "tabs: {} usable by the agent, {} others hidden from it\n",
+        list.len(),
+        hidden
+    );
     for t in list {
         let id = t.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
         s += &format!(
             "  {} tab {id} \"{}\" {}{}\n",
             if Some(id) == selected { "*" } else { "-" },
-            t.get("title").and_then(|x| x.as_str()).unwrap_or("").chars().take(80).collect::<String>().replace('"', "'"),
-            t.get("url").and_then(|x| x.as_str()).unwrap_or("").chars().take(120).collect::<String>(),
-            match (t.get("owned").and_then(|a| a.as_bool()).unwrap_or(false), t.get("active").and_then(|a| a.as_bool()).unwrap_or(false)) {
+            t.get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .replace('"', "'"),
+            t.get("url")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect::<String>(),
+            match (
+                t.get("owned").and_then(|a| a.as_bool()).unwrap_or(false),
+                t.get("active").and_then(|a| a.as_bool()).unwrap_or(false)
+            ) {
                 (true, _) => " [agent tab]",
                 (false, true) => " [shared, active]",
                 (false, false) => " [shared]",
@@ -1178,7 +1343,9 @@ fn format_state(tabs: &Value, st: &Value, snapshot: &str, state_id: Option<&str>
     let page = &st["page"];
     let selected = tab.get("id").and_then(|i| i.as_i64());
     let vp = &page["viewport"];
-    let state_kv = state_id.map(|s| format!(" state_id={s}")).unwrap_or_default();
+    let state_kv = state_id
+        .map(|s| format!(" state_id={s}"))
+        .unwrap_or_default();
     let mut s = format!(
         "browser: {} (extension {})\n{}",
         st["browser"]["name"].as_str().unwrap_or("?"),
@@ -1206,11 +1373,19 @@ fn format_state(tabs: &Value, st: &Value, snapshot: &str, state_id: Option<&str>
     s
 }
 
-fn format_state_compact(tabs: Option<&Value>, st: &Value, snapshot: &str, state_id: Option<&str>, body: &str) -> String {
+fn format_state_compact(
+    tabs: Option<&Value>,
+    st: &Value,
+    snapshot: &str,
+    state_id: Option<&str>,
+    body: &str,
+) -> String {
     let tab = &st["tab"];
     let page = &st["page"];
     let selected = tab.get("id").and_then(|i| i.as_i64());
-    let state_kv = state_id.map(|s| format!(" state_id={s}")).unwrap_or_default();
+    let state_kv = state_id
+        .map(|s| format!(" state_id={s}"))
+        .unwrap_or_default();
     let mut s = String::new();
     if let Some(t) = tabs {
         s += &format_tabs(t, selected);
@@ -1218,12 +1393,27 @@ fn format_state_compact(tabs: Option<&Value>, st: &Value, snapshot: &str, state_
     s += &format!(
         "tab={} \"{}\" {} snapshot={}{} elements={}{} ({}ms)\n",
         tab["id"],
-        page["title"].as_str().unwrap_or("").chars().take(60).collect::<String>().replace('"', "'"),
-        page["url"].as_str().unwrap_or("").chars().take(100).collect::<String>(),
+        page["title"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .replace('"', "'"),
+        page["url"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect::<String>(),
         snapshot,
         state_kv,
         page["count"],
-        if page["truncated"].as_bool().unwrap_or(false) { " truncated=true" } else { "" },
+        if page["truncated"].as_bool().unwrap_or(false) {
+            " truncated=true"
+        } else {
+            ""
+        },
         page["ms"],
     );
     s += body;
@@ -1250,7 +1440,11 @@ pub fn doctor() -> String {
                 ),
                 Err(_) => String::new(),
             };
-            s += &format!("  connected: {} (host pid file {}){st_note}\n", h.browser, h.path.display());
+            s += &format!(
+                "  connected: {} (host pid file {}){st_note}\n",
+                h.browser,
+                h.path.display()
+            );
         }
     }
     s
@@ -1263,7 +1457,11 @@ mod tests {
     #[test]
     fn host_invocation_is_detected_by_the_extension_origin() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(is_host_invocation(&a(&["fastuse", "chrome-extension://abc/", "--parent-window=0"])));
+        assert!(is_host_invocation(&a(&[
+            "fastuse",
+            "chrome-extension://abc/",
+            "--parent-window=0"
+        ])));
         assert!(is_host_invocation(&a(&["fastuse", "--native-host"])));
         assert!(!is_host_invocation(&a(&["fastuse"])));
         assert!(!is_host_invocation(&a(&["fastuse", "doctor"])));
@@ -1276,7 +1474,9 @@ mod tests {
             "page":{"title":"Docs","url":"https://a.test/","viewport":{"w":1000,"h":700,"scrollY":0,"pageH":2000},
                     "count":1,"rows":2,"truncated":false,"ms":4.2,"text":"- Heading[1] \"Docs\"\n- [0] Button \"Go\" @(1,2,3,4)"}});
         let s = format_state(&tabs, &st, "s00000001", Some("b-t7-s1"));
-        assert!(s.starts_with("browser: Brave (extension 0.0.1)\ntabs: 1 usable by the agent, 3 others hidden"));
+        assert!(s.starts_with(
+            "browser: Brave (extension 0.0.1)\ntabs: 1 usable by the agent, 3 others hidden"
+        ));
         assert!(s.contains("* tab 7 \"Docs 'x'\" https://a.test/ [shared, active]"));
         assert!(s.contains("snapshot_id=s00000001 state_id=b-t7-s1"));
         assert!(s.contains("element_token for row [N] = s00000001:N"));
@@ -1288,23 +1488,34 @@ mod tests {
         assert!(cancel_request(None, None).is_err());
         let tok = CancelToken::new();
         tok.cancel("barge-in");
-        let err = call_auto_stream("page.stateScoped", json!({}), Duration::from_secs(5), None, Some(&tok))
-            .err()
-            .unwrap();
+        let err = call_auto_stream(
+            "page.stateScoped",
+            json!({}),
+            Duration::from_secs(5),
+            None,
+            Some(&tok),
+        )
+        .err()
+        .unwrap();
         assert!(err.contains("cancelled"));
     }
 
     #[test]
     fn batch_recording_tracks_expanded_batch_and_redacts_secrets() {
         let redactor = Redactor::new();
-        let batch0 = vec![json!({"tool": "fill", "target": "Password", "value": "supersecret-value-1"})];
-        let batch1 = vec![json!({"tool": "fill", "target": "API Key", "value": "sk-proj-1234567890abcdefghijklmnop"})];
+        let batch0 =
+            vec![json!({"tool": "fill", "target": "Password", "value": "supersecret-value-1"})];
+        let batch1 = vec![
+            json!({"tool": "fill", "target": "API Key", "value": "sk-proj-1234567890abcdefghijklmnop"}),
+        ];
         let mut reps = Vec::new();
         let mut rec = Vec::new();
         collect_verified_batch_steps(
             0,
             &batch0,
-            &[json!({"index": 0, "ok": true, "selectors": [{"type": "name", "value": "Password"}]})],
+            &[
+                json!({"index": 0, "ok": true, "selectors": [{"type": "name", "value": "Password"}]}),
+            ],
             &redactor,
             &mut reps,
             &mut rec,
@@ -1329,16 +1540,30 @@ mod tests {
     #[test]
     fn state_guard_isolates_tabs_per_target() {
         let mut b = Browser::new();
-        let s1 = b.state_guard.issue(TargetKey::BrowserTab(10), Some("https://a.test"));
-        let s2 = b.state_guard.issue(TargetKey::BrowserTab(20), Some("https://b.test"));
+        let s1 = b
+            .state_guard
+            .issue(TargetKey::BrowserTab(10), Some("https://a.test"));
+        let s2 = b
+            .state_guard
+            .issue(TargetKey::BrowserTab(20), Some("https://b.test"));
         assert_eq!(s1, "b-t10-s1");
         assert_eq!(s2, "b-t20-s1");
-        assert!(b.check_state_id_arg(&json!({"tab": 10, "state_id": s1})).is_ok());
-        assert!(b.check_state_id_arg(&json!({"tab": 20, "state_id": s1})).is_err());
-        let s1_next = b.state_guard.issue(TargetKey::BrowserTab(10), Some("https://a.test/2"));
+        assert!(b
+            .check_state_id_arg(&json!({"tab": 10, "state_id": s1}))
+            .is_ok());
+        assert!(b
+            .check_state_id_arg(&json!({"tab": 20, "state_id": s1}))
+            .is_err());
+        let s1_next = b
+            .state_guard
+            .issue(TargetKey::BrowserTab(10), Some("https://a.test/2"));
         assert_eq!(s1_next, "b-t10-s2");
-        assert!(b.check_state_id_arg(&json!({"tab": 10, "state_id": s1})).is_err());
-        assert!(b.check_state_id_arg(&json!({"tab": 20, "state_id": s2})).is_ok());
+        assert!(b
+            .check_state_id_arg(&json!({"tab": 10, "state_id": s1}))
+            .is_err());
+        assert!(b
+            .check_state_id_arg(&json!({"tab": 20, "state_id": s2}))
+            .is_ok());
     }
 
     #[test]

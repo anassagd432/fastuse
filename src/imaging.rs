@@ -15,8 +15,8 @@ pub struct Opts {
     pub region: Option<[usize; 4]>, // x, y, w, h in frame pixels
     pub max_dim: usize,             // 0 = no downscale
     pub quality: u8,
-    pub max_age_ms: u128,           // reuse a cached frame younger than this
-    pub screen: bool,               // ask the platform for a screen-region grab
+    pub max_age_ms: u128, // reuse a cached frame younger than this
+    pub screen: bool,     // ask the platform for a screen-region grab
 }
 
 pub struct Out {
@@ -35,12 +35,14 @@ pub struct Cache {
 
 impl Cache {
     /// `id` keys the cache (0 = desktop). `grab` is only called when no fresh-enough frame exists.
-    pub fn capture(&mut self, id: i64, o: &Opts, grab: &mut dyn FnMut() -> Result<Frame, String>) -> Result<Out, String> {
+    pub fn capture(
+        &mut self,
+        id: i64,
+        o: &Opts,
+        grab: &mut dyn FnMut() -> Result<Frame, String>,
+    ) -> Result<Out, String> {
         let t0 = Instant::now();
-        let fresh = match self.frames.get(&id) {
-            Some(f) if o.max_age_ms > 0 && f.at.elapsed().as_millis() < o.max_age_ms => false,
-            _ => true,
-        };
+        let fresh = !matches!(self.frames.get(&id), Some(f) if o.max_age_ms > 0 && f.at.elapsed().as_millis() < o.max_age_ms);
         if fresh {
             let f = grab()?;
             self.frames.insert(id, f);
@@ -60,7 +62,10 @@ impl Cache {
         let big = rw.max(rh);
         let (ow, oh) = if o.max_dim > 0 && big > o.max_dim {
             let s = o.max_dim as f32 / big as f32;
-            (((rw as f32 * s) as usize).max(1), ((rh as f32 * s) as usize).max(1))
+            (
+                ((rw as f32 * s) as usize).max(1),
+                ((rh as f32 * s) as usize).max(1),
+            )
         } else {
             (rw, rh)
         };
@@ -92,7 +97,14 @@ impl Cache {
         jpeg_encoder::Encoder::new(&mut jpeg, o.quality)
             .encode(&buf, ow as u16, oh as u16, jpeg_encoder::ColorType::Bgra)
             .map_err(|e| e.to_string())?;
-        Ok(Out { jpeg, w: ow, h: oh, from_cache: !fresh, capture_us, encode_us: t1.elapsed().as_micros() })
+        Ok(Out {
+            jpeg,
+            w: ow,
+            h: oh,
+            from_cache: !fresh,
+            capture_us,
+            encode_us: t1.elapsed().as_micros(),
+        })
     }
 }
 
@@ -101,11 +113,22 @@ mod tests {
     use super::*;
 
     fn solid(w: usize, h: usize) -> Frame {
-        Frame { w, h, bgra: vec![200; w * h * 4], at: Instant::now() }
+        Frame {
+            w,
+            h,
+            bgra: vec![200; w * h * 4],
+            at: Instant::now(),
+        }
     }
 
     fn opts() -> Opts {
-        Opts { region: None, max_dim: 0, quality: 70, max_age_ms: 0, screen: false }
+        Opts {
+            region: None,
+            max_dim: 0,
+            quality: 70,
+            max_age_ms: 0,
+            screen: false,
+        }
     }
 
     #[test]

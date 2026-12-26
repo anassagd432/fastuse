@@ -38,6 +38,7 @@ impl fmt::Debug for SecretVault {
     }
 }
 
+#[allow(dead_code)]
 impl SecretVault {
     pub fn new() -> Self {
         Self {
@@ -133,12 +134,14 @@ impl Redactor {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_vault(&self) {
         if let Ok(mut v) = self.vault.lock() {
             v.clear();
         }
     }
 
+    #[allow(dead_code)]
     pub fn contains_secret(&self, input: &str) -> bool {
         if input.is_empty() {
             return false;
@@ -150,11 +153,7 @@ impl Redactor {
         if input.is_empty() {
             return String::new();
         }
-        let vault_items = self
-            .vault
-            .lock()
-            .map(|v| v.snapshot())
-            .unwrap_or_default();
+        let vault_items = self.vault.lock().map(|v| v.snapshot()).unwrap_or_default();
         let mut out = self.redact_with_vault(input, &vault_items, true);
         // Zeroize temporary snapshot copy.
         for mut item in vault_items {
@@ -246,7 +245,8 @@ impl Redactor {
                 for (k, v) in map {
                     let key_secret = is_sensitive_json_key(k);
                     let field_secret = obj_looks_secret && is_step_value_key(k);
-                    if (key_secret || field_secret) && !matches!(v, Value::Object(_) | Value::Null) {
+                    if (key_secret || field_secret) && !matches!(v, Value::Object(_) | Value::Null)
+                    {
                         out.insert(k.clone(), Value::String(REDACTED.to_string()));
                     } else if key_secret && matches!(v, Value::Object(_)) {
                         out.insert(k.clone(), self.redact_json_inner(v, true));
@@ -605,7 +605,9 @@ fn collect_env_kv_spans(s: &str, spans: &mut Vec<(usize, usize, &'static str)>) 
             continue;
         }
         let key_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        {
             i += 1;
         }
         let key = &s[key_start..i];
@@ -685,7 +687,10 @@ fn collect_url_query_spans(s: &str, spans: &mut Vec<(usize, usize, &'static str)
         }
         let name_start = i + 1;
         let mut eq = name_start;
-        while eq < bytes.len() && bytes[eq] != b'=' && !matches!(bytes[eq], b'&' | b'#' | b' ' | b'\n' | b'\r') {
+        while eq < bytes.len()
+            && bytes[eq] != b'='
+            && !matches!(bytes[eq], b'&' | b'#' | b' ' | b'\n' | b'\r')
+        {
             eq += 1;
         }
         if eq >= bytes.len() || bytes[eq] != b'=' {
@@ -806,7 +811,8 @@ fn collect_base64_spans(
     let mut probes = 0usize;
     while i < bytes.len() && probes < MAX_B64_PROBES {
         // '=' is only valid as trailing padding (max 2 bytes), never as a prefix like `payload=`.
-        let is_b64_body = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-');
+        let is_b64_body =
+            |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-');
         if !is_b64_body(bytes[i]) {
             i += 1;
             continue;
@@ -965,7 +971,17 @@ fn is_step_value_key(key: &str) -> bool {
 }
 
 fn step_metadata_looks_secret(map: &serde_json::Map<String, Value>) -> bool {
-    for meta_key in ["label", "name", "field", "target", "selector", "aria_label", "autocomplete", "input_type", "type"] {
+    for meta_key in [
+        "label",
+        "name",
+        "field",
+        "target",
+        "selector",
+        "aria_label",
+        "autocomplete",
+        "input_type",
+        "type",
+    ] {
         if let Some(Value::String(s)) = map.get(meta_key) {
             let l = s.to_ascii_lowercase();
             if l.contains("password")
@@ -1022,7 +1038,10 @@ mod tests {
             let out = r.redact_str(s);
             assert!(out.contains("[REDACTED"), "failed to redact: {s} -> {out}");
         }
-        assert_eq!(r.redact_str("normal text with ok=1"), "normal text with ok=1");
+        assert_eq!(
+            r.redact_str("normal text with ok=1"),
+            "normal text with ok=1"
+        );
     }
 
     #[test]
@@ -1041,13 +1060,19 @@ mod tests {
         let ansi = "sk-\x1b[31mproj-Z9x8C7v6\x1b[0mB5n4M3l2K1j0";
         let ansi_out = r.redact_str(ansi);
         assert!(!ansi_out.contains("Z9x8C7v6"), "ansi leak: {ansi_out}");
-        assert!(!ansi_out.contains("B5n4M3l2K1j0"), "ansi leak tail: {ansi_out}");
+        assert!(
+            !ansi_out.contains("B5n4M3l2K1j0"),
+            "ansi leak tail: {ansi_out}"
+        );
 
         // Vault secret with ANSI split.
         r.register_secret("MyCustomVaultSecret#99");
         let vault_ansi = "val=MyCustom\x1b[1mVaultSecret#99\x1b[0m!";
         let vault_out = r.redact_str(vault_ansi);
-        assert!(!vault_out.contains("VaultSecret"), "vault ansi leak: {vault_out}");
+        assert!(
+            !vault_out.contains("VaultSecret"),
+            "vault ansi leak: {vault_out}"
+        );
         assert!(vault_out.contains("val=") && vault_out.ends_with('!'));
         r.clear_vault();
     }
@@ -1125,7 +1150,10 @@ mod tests {
             }
         }
         assert!(total >= 500);
-        assert_eq!(leaks, 0, "detected {leaks} secret leaks across {total} samples");
+        assert_eq!(
+            leaks, 0,
+            "detected {leaks} secret leaks across {total} samples"
+        );
     }
 
     #[test]

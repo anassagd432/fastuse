@@ -28,9 +28,14 @@ pub fn raise(top: isize) -> bool {
             return true;
         }
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.0.is_null() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
         let my_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let attached =
+            fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
         for _ in 0..20 {
             if GetForegroundWindow() == h(top) {
                 break;
@@ -57,15 +62,21 @@ pub fn invoke(el: &IUIAutomationElement) -> Result<&'static str, String> {
             p.Toggle().map_err(|e| e.to_string())?;
             return Ok("TogglePattern");
         }
-        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+        if let Ok(p) =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
             p.Select().map_err(|e| e.to_string())?;
             return Ok("SelectionItemPattern");
         }
-        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+        if let Ok(p) = el
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
             p.Expand().map_err(|e| e.to_string())?;
             return Ok("ExpandCollapsePattern");
         }
-        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+        if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) {
             p.DoDefaultAction().map_err(|e| e.to_string())?;
             return Ok("LegacyIAccessiblePattern");
         }
@@ -86,7 +97,10 @@ pub fn set_value(el: &IUIAutomationElement, v: &str) -> Result<(), String> {
 pub fn focus_target(top: isize) -> HWND {
     unsafe {
         let tid = GetWindowThreadProcessId(h(top), None);
-        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let mut gi = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
         if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.0.is_null() {
             return gi.hwndFocus;
         }
@@ -95,7 +109,11 @@ pub fn focus_target(top: isize) -> HWND {
 }
 
 pub fn element_hwnd(el: &IUIAutomationElement) -> Option<HWND> {
-    unsafe { el.CurrentNativeWindowHandle().ok().filter(|w| !w.0.is_null()) }
+    unsafe {
+        el.CurrentNativeWindowHandle()
+            .ok()
+            .filter(|w| !w.0.is_null())
+    }
 }
 
 /// Post WM_CHAR for every UTF-16 unit. No sleeps: this is the whole point.
@@ -114,7 +132,13 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
         },
     }
 }
@@ -123,7 +147,10 @@ static LAST_SELF_INPUT_TICK: AtomicU32 = AtomicU32::new(0);
 
 pub fn last_input_tick() -> u32 {
     unsafe {
-        let mut lii = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
         if GetLastInputInfo(&mut lii).as_bool() {
             lii.dwTime
         } else {
@@ -210,7 +237,12 @@ pub fn vk(name: &str) -> Option<u16> {
                 _ => return None,
             }
         }
-        s if s.starts_with('f') && s[1..].parse::<u16>().map(|k| (1..=24).contains(&k)).unwrap_or(false) => {
+        s if s.starts_with('f')
+            && s[1..]
+                .parse::<u16>()
+                .map(|k| (1..=24).contains(&k))
+                .unwrap_or(false) =>
+        {
             VK_F1.0 + s[1..].parse::<u16>().unwrap() - 1
         }
         _ => return None,
@@ -220,7 +252,16 @@ pub fn vk(name: &str) -> Option<u16> {
 fn is_ext(vk: u16) -> bool {
     matches!(
         VIRTUAL_KEY(vk),
-        VK_INSERT | VK_DELETE | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT
+        VK_INSERT
+            | VK_DELETE
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_UP
+            | VK_DOWN
+            | VK_LEFT
+            | VK_RIGHT
     )
 }
 
@@ -231,14 +272,23 @@ pub fn post_key(target: HWND, vkey: u16) {
         let ext = if is_ext(vkey) { 1isize << 24 } else { 0 };
         let down = 1 | (scan << 16) | ext;
         let up = down | (1isize << 30) | (1isize << 31);
-        let _ = PostMessageW(Some(target), WM_KEYDOWN, WPARAM(vkey as usize), LPARAM(down));
+        let _ = PostMessageW(
+            Some(target),
+            WM_KEYDOWN,
+            WPARAM(vkey as usize),
+            LPARAM(down),
+        );
         let _ = PostMessageW(Some(target), WM_KEYUP, WPARAM(vkey as usize), LPARAM(up));
     }
 }
 
 /// Chord like "ctrl+shift+t" via SendInput. Raises `top` first; this is a visible focus change.
 pub fn hotkey(top: isize, keys: &str) -> Result<(), String> {
-    let parts: Vec<&str> = keys.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = keys
+        .split('+')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let vks: Option<Vec<u16>> = parts.iter().map(|p| vk(p)).collect();
     let vks = vks.ok_or_else(|| format!("unknown key in '{keys}'"))?;
     if vks.is_empty() {
@@ -249,11 +299,19 @@ pub fn hotkey(top: isize, keys: &str) -> Result<(), String> {
     }
     let mut v = Vec::new();
     for &k in &vks {
-        let f = if is_ext(k) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        let f = if is_ext(k) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            KEYBD_EVENT_FLAGS(0)
+        };
         v.push(key_input(k, 0, f));
     }
     for &k in vks.iter().rev() {
-        let f = if is_ext(k) { KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP } else { KEYEVENTF_KEYUP };
+        let f = if is_ext(k) {
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+        } else {
+            KEYEVENTF_KEYUP
+        };
         v.push(key_input(k, 0, f));
     }
     send(&v);
@@ -261,7 +319,16 @@ pub fn hotkey(top: isize, keys: &str) -> Result<(), String> {
 }
 
 /// Click at window-local pixel (x, y). Background = posted mouse messages to the deepest child.
-pub fn click_xy(top: isize, left: i32, topy: i32, x: i32, y: i32, double: bool, right: bool, foreground: bool) -> Result<String, String> {
+pub fn click_xy(
+    top: isize,
+    left: i32,
+    topy: i32,
+    x: i32,
+    y: i32,
+    double: bool,
+    right: bool,
+    foreground: bool,
+) -> Result<String, String> {
     let (sx, sy) = (left + x, topy + y);
     unsafe {
         if foreground {
@@ -278,7 +345,16 @@ pub fn click_xy(top: isize, left: i32, topy: i32, x: i32, y: i32, double: bool, 
             };
             let mk = |f| INPUT {
                 r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } },
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: f,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
             };
             let mut v = vec![mk(d), mk(u)];
             if double {
@@ -295,7 +371,11 @@ pub fn click_xy(top: isize, left: i32, topy: i32, x: i32, y: i32, double: bool, 
         loop {
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(target, &mut pt);
-            let c = ChildWindowFromPointEx(target, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+            let c = ChildWindowFromPointEx(
+                target,
+                pt,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+            );
             if c.0.is_null() || c == target {
                 break;
             }
@@ -304,7 +384,11 @@ pub fn click_xy(top: isize, left: i32, topy: i32, x: i32, y: i32, double: bool, 
         let mut pt = POINT { x: sx, y: sy };
         let _ = ScreenToClient(target, &mut pt);
         let lp = LPARAM((((pt.y as isize) & 0xffff) << 16) | ((pt.x as isize) & 0xffff));
-        let (dn, up, mk) = if right { (WM_RBUTTONDOWN, WM_RBUTTONUP, 2usize) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP, 1usize) };
+        let (dn, up, mk) = if right {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP, 2usize)
+        } else {
+            (WM_LBUTTONDOWN, WM_LBUTTONUP, 1usize)
+        };
         let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp);
         let _ = PostMessageW(Some(target), dn, WPARAM(mk), lp);
         let _ = PostMessageW(Some(target), up, WPARAM(0), lp);
@@ -327,18 +411,37 @@ pub fn click_screen_bg(sx: i32, sy: i32) -> Result<String, String> {
         let root = if top.0.is_null() { w } else { top };
         let mut r = Default::default();
         let _ = GetWindowRect(root, &mut r);
-        click_xy(root.0 as isize, r.left, r.top, sx - r.left, sy - r.top, false, false, false)
+        click_xy(
+            root.0 as isize,
+            r.left,
+            r.top,
+            sx - r.left,
+            sy - r.top,
+            false,
+            false,
+            false,
+        )
     }
 }
 
 /// Scroll at screen point (sx, sy) inside `top` via posted WM_MOUSEWHEEL / WM_MOUSEHWHEEL.
-pub fn scroll_xy(top: isize, sx: i32, sy: i32, direction: &str, amount: i32) -> Result<String, String> {
+pub fn scroll_xy(
+    top: isize,
+    sx: i32,
+    sy: i32,
+    direction: &str,
+    amount: i32,
+) -> Result<String, String> {
     unsafe {
         let mut target = h(top);
         loop {
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(target, &mut pt);
-            let c = ChildWindowFromPointEx(target, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+            let c = ChildWindowFromPointEx(
+                target,
+                pt,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+            );
             if c.0.is_null() || c == target {
                 break;
             }
@@ -350,12 +453,18 @@ pub fn scroll_xy(top: isize, sx: i32, sy: i32, direction: &str, amount: i32) -> 
             "down" => (WM_MOUSEWHEEL, -120 * ticks),
             "right" => (WM_MOUSEHWHEEL, 120 * ticks),
             "left" => (WM_MOUSEHWHEEL, -120 * ticks),
-            other => return Err(format!("unknown scroll direction '{other}' (use up, down, left, right)")),
+            other => {
+                return Err(format!(
+                    "unknown scroll direction '{other}' (use up, down, left, right)"
+                ))
+            }
         };
         let wp = WPARAM(((delta as i16 as u16 as usize) << 16) & 0xffff_0000);
         let lp = LPARAM((((sy as isize) & 0xffff) << 16) | ((sx as isize) & 0xffff));
         let _ = PostMessageW(Some(target), msg, wp, lp);
-        Ok(format!("scroll {direction} {ticks} via WM_MOUSEWHEEL (background)"))
+        Ok(format!(
+            "scroll {direction} {ticks} via WM_MOUSEWHEEL (background)"
+        ))
     }
 }
 

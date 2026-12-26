@@ -26,7 +26,9 @@ use serde_json::{json, Value};
 use crate::control::{CancelToken, RequestRegistry, TaskControl};
 use crate::fsutil;
 use crate::overlay::{self, ConfirmCardDecision, ConfirmCardSpec, GuideCue};
-use crate::policy::{ApprovalBroker, ApprovalOutcome, ApprovalRequest, Decision, PolicyEngine, RiskClass};
+use crate::policy::{
+    ApprovalBroker, ApprovalOutcome, ApprovalRequest, Decision, PolicyEngine, RiskClass,
+};
 use crate::redact::Redactor;
 use crate::store::{ApprovalRecord, TaskRecord, TaskState, TaskStore};
 use crate::voice::{ProviderTranscriber, SttProvider};
@@ -112,17 +114,24 @@ pub struct LiveDeps {
     pub req_reg: Arc<RequestRegistry>,
 }
 
+pub type TreeReaderFn = Box<dyn FnMut() -> Result<String, String> + Send>;
+pub type FrameCaptureFn =
+    Box<dyn FnMut() -> Result<Option<(Vec<u8>, usize, usize)>, String> + Send>;
+pub type ToolDispatchFn =
+    Box<dyn FnMut(&str, &Value, SessionMode, u64, &CancelToken) -> Result<Value, String> + Send>;
+
 /// Host callbacks decoupling `realtime` from `server::Server`.
 pub struct LiveHostHooks {
-    pub read_tree: Box<dyn FnMut() -> Result<String, String> + Send>,
-    pub capture_frame: Box<dyn FnMut() -> Result<Option<(Vec<u8>, usize, usize)>, String> + Send>,
-    pub dispatch_tool: Box<dyn FnMut(&str, &Value, SessionMode, u64, &CancelToken) -> Result<Value, String> + Send>,
+    pub read_tree: TreeReaderFn,
+    pub capture_frame: FrameCaptureFn,
+    pub dispatch_tool: ToolDispatchFn,
     pub tool_decls: Vec<RealtimeToolDecl>,
     pub show_guide: Box<dyn FnMut(Vec<GuideCue>) + Send>,
     pub clear_guide: Box<dyn FnMut() + Send>,
 }
 
 impl LiveHostHooks {
+    #[allow(dead_code)]
     pub fn noop() -> Self {
         Self {
             read_tree: Box::new(|| Ok(String::new())),
@@ -131,7 +140,7 @@ impl LiveHostHooks {
                 Err(format!("no live host attached to dispatch tool '{name}'"))
             }),
             tool_decls: Vec::new(),
-            show_guide: Box::new(|cues| overlay::set_guide(cues)),
+            show_guide: Box::new(overlay::set_guide),
             clear_guide: Box::new(|| overlay::set_guide(Vec::new())),
         }
     }
@@ -211,15 +220,16 @@ fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
-fn resolve_provider(cfg: &LiveConfig, deps: &LiveDeps, tools: Vec<RealtimeToolDecl>) -> Result<Box<dyn RealtimeProvider>, String> {
-    let instructions = cfg
-        .system_instructions
-        .clone()
-        .unwrap_or_else(|| {
-            "You are FastUse live voice companion. Be concise and interruptible. \
+fn resolve_provider(
+    cfg: &LiveConfig,
+    deps: &LiveDeps,
+    tools: Vec<RealtimeToolDecl>,
+) -> Result<Box<dyn RealtimeProvider>, String> {
+    let instructions = cfg.system_instructions.clone().unwrap_or_else(|| {
+        "You are FastUse live voice companion. Be concise and interruptible. \
              In Guide mode explain and highlight without clicking or typing."
-                .into()
-        });
+            .into()
+    });
     let choice = cfg.provider.trim().to_ascii_lowercase();
     match choice.as_str() {
         "openai" => {
@@ -244,7 +254,9 @@ fn resolve_provider(cfg: &LiveConfig, deps: &LiveDeps, tools: Vec<RealtimeToolDe
         "gemini" => {
             let key = std::env::var("GEMINI_API_KEY")
                 .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                .map_err(|_| "set GEMINI_API_KEY or GOOGLE_API_KEY for --provider gemini".to_string())?;
+                .map_err(|_| {
+                    "set GEMINI_API_KEY or GOOGLE_API_KEY for --provider gemini".to_string()
+                })?;
             let model = cfg
                 .model
                 .clone()
@@ -282,7 +294,10 @@ fn resolve_provider(cfg: &LiveConfig, deps: &LiveDeps, tools: Vec<RealtimeToolDe
             Ok(Box::new(p))
         }
         "auto" | "" => {
-            if std::env::var("OPENAI_API_KEY").map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if std::env::var("OPENAI_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
                 let mut c = cfg.clone();
                 c.provider = "openai".into();
                 resolve_provider(&c, deps, tools)
@@ -312,7 +327,9 @@ fn default_audio(sample_rate: u32, mock_audio: bool) -> Result<Box<dyn AudioDupl
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(Box::new(audio::mac_audio::MacAudioQueueDuplex::new(sample_rate)))
+        Ok(Box::new(audio::mac_audio::MacAudioQueueDuplex::new(
+            sample_rate,
+        )))
     }
     #[cfg(windows)]
     {
@@ -353,8 +370,14 @@ fn authorize_tool_call(
         Decision::RequireApproval(risk) => {
             let summary = format!("{}({})", name, deps.redactor.redact_json(args));
             let is_overwrite = risk == RiskClass::Overwrite
-                || args.get("overwrite").and_then(Value::as_bool).unwrap_or(false)
-                || args.get("is_overwrite").and_then(Value::as_bool).unwrap_or(false);
+                || args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || args
+                    .get("is_overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let req = deps.policy.build_approval_request(
                 task_id,
                 call_id,
@@ -393,8 +416,17 @@ fn authorize_tool_call(
                 // Headless fallback: delegate to broker; broker must enforce overwrite rejection.
                 let o = deps.broker.request_approval(&req);
                 // Double-enforce invariant: overwrite is strictly card-click-only.
-                if req.is_overwrite && !matches!(o, ApprovalOutcome::Denied(_) | ApprovalOutcome::TimedOut | ApprovalOutcome::Cancelled) {
-                    ApprovalOutcome::Denied("overwrite requires interactive card-click approval".into())
+                if req.is_overwrite
+                    && !matches!(
+                        o,
+                        ApprovalOutcome::Denied(_)
+                            | ApprovalOutcome::TimedOut
+                            | ApprovalOutcome::Cancelled
+                    )
+                {
+                    ApprovalOutcome::Denied(
+                        "overwrite requires interactive card-click approval".into(),
+                    )
                 } else {
                     o
                 }
@@ -402,7 +434,11 @@ fn authorize_tool_call(
 
             overlay::show_confirm_card(None);
             turn.set_pending_confirm_card(None);
-            let decided_by = if overlay::enabled() { "confirm_card" } else { "broker" };
+            let decided_by = if overlay::enabled() {
+                "confirm_card"
+            } else {
+                "broker"
+            };
             let _ = deps.store.record_approval_outcome(
                 &req.approval_id,
                 outcome.as_str(),
@@ -426,7 +462,9 @@ fn wait_for_card_reply(card_id: &str, expires_at_ms: u64, cancel: &CancelToken) 
             if reply.id == card_id {
                 return match reply.decision {
                     ConfirmCardDecision::Approve => ApprovalOutcome::ApprovedOnce,
-                    ConfirmCardDecision::Deny => ApprovalOutcome::Denied("denied via confirmation card".into()),
+                    ConfirmCardDecision::Deny => {
+                        ApprovalOutcome::Denied("denied via confirmation card".into())
+                    }
                     ConfirmCardDecision::Expired => ApprovalOutcome::TimedOut,
                 };
             }
@@ -583,7 +621,13 @@ pub fn run_live_session(
                 match cmd {
                     KeyCmd::ToggleMode => {
                         mode = mode.toggle();
-                        render_status_bar(mode, provider.name(), "mode toggled", &last_transcript, &deps.redactor);
+                        render_status_bar(
+                            mode,
+                            provider.name(),
+                            "mode toggled",
+                            &last_transcript,
+                            &deps.redactor,
+                        );
                     }
                     KeyCmd::Stop => {
                         deps.task_ctrl.request_stop("user pressed Esc/Ctrl-C");
@@ -624,7 +668,9 @@ pub fn run_live_session(
             }
 
             // 2. Adaptive context delta stream (every ~500 ms; 0 tokens when AX/DOM tree unchanged).
-            if mode != SessionMode::Paused && last_context_poll.elapsed() >= Duration::from_millis(500) {
+            if mode != SessionMode::Paused
+                && last_context_poll.elapsed() >= Duration::from_millis(500)
+            {
                 last_context_poll = Instant::now();
                 let tree = (hooks.read_tree)().unwrap_or_default();
                 let frame = if cfg.visual_fallback {
@@ -632,10 +678,13 @@ pub fn run_live_session(
                 } else {
                     None
                 };
-                let frame_ref = frame
-                    .as_ref()
-                    .map(|(b, w, h)| (b.as_slice(), *w, *h));
-                if let Some(delta) = streamer.next_delta(&tree, frame_ref, cfg.visual_fallback && frame_ref.is_some(), Instant::now())? {
+                let frame_ref = frame.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+                if let Some(delta) = streamer.next_delta(
+                    &tree,
+                    frame_ref,
+                    cfg.visual_fallback && frame_ref.is_some(),
+                    Instant::now(),
+                )? {
                     let clean_delta = delta
                         .tree_delta
                         .as_deref()
@@ -661,14 +710,24 @@ pub fn run_live_session(
                         record_transcript_event(deps, &task_id, "user", &clean, is_final);
                         render_status_bar(mode, provider.name(), "user", &clean, &deps.redactor);
                     }
-                    ProviderEvent::TranscriptAssistant { text, is_final, item_id } => {
+                    ProviderEvent::TranscriptAssistant {
+                        text,
+                        is_final,
+                        item_id,
+                    } => {
                         if let Some(id) = item_id {
                             turn.set_active_item_id(Some(id));
                         }
                         let clean = deps.redactor.redact_str(&text);
                         last_transcript = clean.clone();
                         record_transcript_event(deps, &task_id, "assistant", &clean, is_final);
-                        render_status_bar(mode, provider.name(), "assistant", &clean, &deps.redactor);
+                        render_status_bar(
+                            mode,
+                            provider.name(),
+                            "assistant",
+                            &clean,
+                            &deps.redactor,
+                        );
                     }
                     ProviderEvent::SpeechStarted => {
                         let mut b_hooks = BargeInHooks {
@@ -686,11 +745,16 @@ pub fn run_live_session(
                     ProviderEvent::SpeechStopped => {}
                     ProviderEvent::ToolCancel { call_ids } => {
                         for cid in call_ids {
-                            deps.req_reg.cancel_by_id(&cid, "provider toolCallCancellation");
+                            deps.req_reg
+                                .cancel_by_id(&cid, "provider toolCallCancellation");
                             turn.mark_ambiguous_if_dispatched(&cid);
                         }
                     }
-                    ProviderEvent::ToolCall { call_id, name, args } => {
+                    ProviderEvent::ToolCall {
+                        call_id,
+                        name,
+                        args,
+                    } => {
                         let epoch = turn.current_epoch();
                         if !turn.should_dispatch_tool(epoch) {
                             let _ = provider.send_tool_result(
@@ -713,7 +777,15 @@ pub fn run_live_session(
                             .get("tainted_hint")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        if let Err(reason) = authorize_tool_call(deps, &turn, &task_id, &call_id, &name, &args, tainted_hint) {
+                        if let Err(reason) = authorize_tool_call(
+                            deps,
+                            &turn,
+                            &task_id,
+                            &call_id,
+                            &name,
+                            &args,
+                            tainted_hint,
+                        ) {
                             let _ = provider.send_tool_result(
                                 &call_id,
                                 &name,
@@ -779,10 +851,13 @@ pub fn run_live_session(
     } else {
         TaskState::Failed
     };
-    let err_str = session_res.as_ref().err().map(|e| deps.redactor.redact_str(e));
-    let _ = deps
-        .store
-        .update_task_state(&task_id, final_state, err_str.as_deref(), fsutil::now_ms());
+    let err_str = session_res
+        .as_ref()
+        .err()
+        .map(|e| deps.redactor.redact_str(e));
+    let _ =
+        deps.store
+            .update_task_state(&task_id, final_state, err_str.as_deref(), fsutil::now_ms());
     session_res
 }
 
@@ -816,7 +891,8 @@ fn parse_guide_cues(args: &Value, redactor: &Redactor) -> Vec<GuideCue> {
                                 item.get("label").and_then(Value::as_str).unwrap_or(""),
                             );
                             cues.push(GuideCue::Pin {
-                                index: item.get("index").and_then(Value::as_u64).unwrap_or(1) as u32,
+                                index: item.get("index").and_then(Value::as_u64).unwrap_or(1)
+                                    as u32,
                                 pos: [
                                     p[0].as_i64().unwrap_or(0) as i32,
                                     p[1].as_i64().unwrap_or(0) as i32,
@@ -829,9 +905,8 @@ fn parse_guide_cues(args: &Value, redactor: &Redactor) -> Vec<GuideCue> {
                 "pill" => {
                     if let Some(p) = item.get("pos").and_then(Value::as_array) {
                         if p.len() == 2 {
-                            let text = redactor.redact_str(
-                                item.get("text").and_then(Value::as_str).unwrap_or(""),
-                            );
+                            let text = redactor
+                                .redact_str(item.get("text").and_then(Value::as_str).unwrap_or(""));
                             cues.push(GuideCue::Pill {
                                 pos: [
                                     p[0].as_i64().unwrap_or(0) as i32,
@@ -872,12 +947,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<LiveConfig, String> {
             }
             "--mode" => {
                 i += 1;
-                let m = args.get(i).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let m = args
+                    .get(i)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
                 cfg.mode = match m.as_str() {
                     "guide" => SessionMode::Guide,
                     "takeover" => SessionMode::Takeover,
                     "paused" => SessionMode::Paused,
-                    other => return Err(format!("unknown --mode '{other}' (guide|takeover|paused)")),
+                    other => {
+                        return Err(format!("unknown --mode '{other}' (guide|takeover|paused)"))
+                    }
                 };
             }
             "--stt-provider" => {
@@ -899,20 +979,47 @@ pub fn parse_cli_args(args: &[String]) -> Result<LiveConfig, String> {
             "--ptt" => cfg.ptt_mode = true,
             "--no-vision" => cfg.visual_fallback = false,
             "--mock-audio" => cfg.mock_audio = true,
-            other => return Err(format!("fastuse live: unknown option '{other}'")),
+            other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
     Ok(cfg)
 }
 
+fn print_live_help() {
+    println!(
+        "fastuse live — live duplex voice & vision companion (Guide / Takeover Mode)\n\n\
+USAGE:\n  fastuse live [options]\n\n\
+OPTIONS:\n  --provider <name>      auto | openai | gemini | local\n  \
+--model <name>         Realtime/live model ID\n  \
+--endpoint <url>       Custom loopback/provider endpoint\n  \
+--voice <name>         Voice preset\n  \
+--mode <mode>          guide | takeover | paused (default: guide)\n  \
+--stt-provider <name>  Local fallback STT (openai | whisper-cpp | gemini | command)\n  \
+--stt-model <name>     STT model override\n  \
+--stt-endpoint <url>   STT endpoint override\n  \
+--stt-cmd <cmd>        Fixed-argv external STT command\n  \
+--ptt                  Push-to-talk mode\n  \
+--no-vision            Disable visual fallback frames\n  \
+--mock-audio           Use silent mock audio duplex (testing)"
+    );
+}
+
 /// CLI `fastuse live ...` entry point with default noop hooks.
+#[allow(dead_code)]
 pub fn run_cli(args: &[String], deps: LiveDeps) -> i32 {
     run_cli_with_hooks(args, deps, LiveHostHooks::noop())
 }
 
 /// CLI `fastuse live ...` entry point allowing `server-integrator` to attach real host hooks.
 pub fn run_cli_with_hooks(args: &[String], deps: LiveDeps, hooks: LiveHostHooks) -> i32 {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "help"))
+    {
+        print_live_help();
+        return 0;
+    }
     let cfg = match parse_cli_args(args) {
         Ok(c) => c,
         Err(e) => {

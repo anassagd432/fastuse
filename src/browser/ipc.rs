@@ -5,21 +5,28 @@
 
 use std::io;
 
-#[cfg(windows)]
-pub use win::{connect, Listener, Stream};
 #[cfg(unix)]
 pub use unix::{connect, Listener, Stream};
+#[cfg(windows)]
+pub use win::{connect, Listener, Stream};
 
 /// Where the host of process `pid` listens.
 pub fn endpoint_name(pid: u32) -> String {
     #[cfg(windows)]
     {
         let user = std::env::var("USERNAME").unwrap_or_default();
-        format!(r"\\.\pipe\fastuse-browser-{}-{pid}", user.replace(['\\', '/', ' '], "_"))
+        format!(
+            r"\\.\pipe\fastuse-browser-{}-{pid}",
+            user.replace(['\\', '/', ' '], "_")
+        )
     }
     #[cfg(unix)]
     {
-        super::data_dir().join("sock").join(format!("{pid}.sock")).display().to_string()
+        super::data_dir()
+            .join("sock")
+            .join(format!("{pid}.sock"))
+            .display()
+            .to_string()
     }
 }
 
@@ -36,17 +43,23 @@ mod win {
     use std::sync::Mutex;
 
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
     };
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub type Stream = File;
 
@@ -92,7 +105,14 @@ mod win {
                 return None;
             }
             let mut buf = vec![0u8; needed as usize];
-            let ok = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as *mut _), needed, &mut needed).is_ok();
+            let ok = GetTokenInformation(
+                tok,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut _),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
             let _ = CloseHandle(tok);
             if !ok {
                 return None;
@@ -119,19 +139,29 @@ mod win {
             };
             let sddl_w: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
             unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl_w.as_ptr()), SDDL_REVISION_1, &mut psd, None)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl_w.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut psd,
+                    None,
+                )
+                .map_err(|e| io::Error::other(e.to_string()))?;
             }
             let sd = psd.0 as isize;
             let first = unsafe { make_instance(&name, sd)? };
-            Ok(Listener { name, sd, pending: Mutex::new(first) })
+            Ok(Listener {
+                name,
+                sd,
+                pending: Mutex::new(first),
+            })
         }
 
         pub fn accept(&self) -> io::Result<Stream> {
             let h = *self.pending.lock().unwrap();
             unsafe {
                 let handle = HANDLE(h as *mut std::ffi::c_void);
-                if ConnectNamedPipe(handle, None).is_err() && GetLastError() != ERROR_PIPE_CONNECTED {
+                if ConnectNamedPipe(handle, None).is_err() && GetLastError() != ERROR_PIPE_CONNECTED
+                {
                     return Err(io::Error::last_os_error());
                 }
                 *self.pending.lock().unwrap() = make_instance(&self.name, self.sd)?;

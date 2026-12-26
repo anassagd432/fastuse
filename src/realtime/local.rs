@@ -48,6 +48,7 @@ impl LocalFallbackProvider {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_custom_tts(mut self, tts: TtsSink) -> Self {
         self.custom_tts = Some(tts);
         self
@@ -72,8 +73,8 @@ impl LocalFallbackProvider {
             is_final: true,
         });
 
-        let reply = (self.runner)(&text, &self.last_context)
-            .map_err(|e| self.redactor.redact_str(&e))?;
+        let reply =
+            (self.runner)(&text, &self.last_context).map_err(|e| self.redactor.redact_str(&e))?;
         let clean_reply = self.redactor.redact_str(reply.trim());
         self.events.push_back(ProviderEvent::TranscriptAssistant {
             text: clean_reply.clone(),
@@ -140,7 +141,11 @@ impl RealtimeProvider for LocalFallbackProvider {
         Ok(())
     }
 
-    fn cancel_response(&mut self, _item_id: Option<&str>, _audio_end_ms: u64) -> Result<(), String> {
+    fn cancel_response(
+        &mut self,
+        _item_id: Option<&str>,
+        _audio_end_ms: u64,
+    ) -> Result<(), String> {
         self.tts.stop();
         self.utterance_pcm.clear();
         self.vad.reset();
@@ -186,14 +191,18 @@ mod tests {
 
         p.send_context_delta("inbox", None).unwrap();
         let speech: Vec<i16> = (0..(16_000 * 140 / 1000))
-            .map(|i| (((i as f32 / 16_000.0) * 440.0 * std::f32::consts::TAU).sin() * 6000.0) as i16)
+            .map(|i| {
+                (((i as f32 / 16_000.0) * 440.0 * std::f32::consts::TAU).sin() * 6000.0) as i16
+            })
             .collect();
         let silence = vec![0i16; 16_000 * 600 / 1000];
         p.send_audio(&speech).unwrap();
         p.send_audio(&silence).unwrap();
 
         let evs = p.poll_events(Duration::from_millis(10)).unwrap();
-        assert!(evs.iter().any(|e| matches!(e, ProviderEvent::SpeechStarted)));
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::SpeechStarted)));
         assert!(evs.iter().any(|e| matches!(
             e,
             ProviderEvent::TranscriptUser { text, is_final: true } if text == "check mail"
@@ -202,6 +211,9 @@ mod tests {
             e,
             ProviderEvent::TranscriptAssistant { text, is_final: true, .. } if text == "done:check mail:inbox"
         )));
-        assert_eq!(spoken.lock().unwrap().as_slice(), &["done:check mail:inbox"]);
+        assert_eq!(
+            spoken.lock().unwrap().as_slice(),
+            &["done:check mail:inbox"]
+        );
     }
 }

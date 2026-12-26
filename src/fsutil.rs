@@ -89,11 +89,13 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
             return Err(format!("refusing symlink directory: {}", path.display()));
         }
         if !meta.is_dir() {
-            return Err(format!("path exists and is not a directory: {}", path.display()));
+            return Err(format!(
+                "path exists and is not a directory: {}",
+                path.display()
+            ));
         }
     } else {
-        fs::create_dir_all(path)
-            .map_err(|e| format!("create_dir_all {}: {e}", path.display()))?;
+        fs::create_dir_all(path).map_err(|e| format!("create_dir_all {}: {e}", path.display()))?;
     }
     #[cfg(unix)]
     {
@@ -126,8 +128,8 @@ pub fn private_temp_dir() -> Result<PathBuf, String> {
         extern "C" {
             fn getuid() -> u32;
         }
-        let meta = fs::symlink_metadata(&dir)
-            .map_err(|e| format!("stat {}: {e}", dir.display()))?;
+        let meta =
+            fs::symlink_metadata(&dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
         if meta.file_type().is_symlink() || meta.uid() != unsafe { getuid() } {
             return Err(format!("unsafe temp dir ownership: {}", dir.display()));
         }
@@ -183,6 +185,7 @@ fn open_new_exclusive(path: &Path, private: bool) -> Result<File, std::io::Error
 }
 
 /// Create a unique `O_EXCL` (`create_new(true)`) `0o600` temp file inside `dir`.
+#[cfg_attr(not(any(feature = "runner", feature = "realtime")), allow(dead_code))]
 pub fn create_private_temp(
     dir: &Path,
     prefix: &str,
@@ -243,7 +246,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<(), Stri
     for _ in 0..32 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let rand = random_hex(6).unwrap_or_else(|_| format!("{:012x}", now_ms() ^ seq));
-        let tmp_path = parent.join(format!(".{fname}.tmp.{}.{}.{}", std::process::id(), seq, rand));
+        let tmp_path = parent.join(format!(
+            ".{fname}.tmp.{}.{}.{}",
+            std::process::id(),
+            seq,
+            rand
+        ));
         match open_new_exclusive(&tmp_path, private) {
             Ok(f) => {
                 tmp_file = Some(f);
@@ -256,7 +264,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<(), Stri
     }
     let (mut file, mut guard) = match (tmp_file, tmp_guard) {
         (Some(f), Some(g)) => (f, g),
-        _ => return Err(format!("failed to allocate temp file near {}", path.display())),
+        _ => {
+            return Err(format!(
+                "failed to allocate temp file near {}",
+                path.display()
+            ))
+        }
     };
 
     if let Err(e) = file.write_all(bytes) {
@@ -327,6 +340,7 @@ pub fn html_escape(s: &str) -> String {
 }
 
 /// Escape a JSON string so it cannot break out of `<script>` tags or JS line terminators.
+#[allow(dead_code)]
 pub fn json_script_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -348,7 +362,10 @@ pub fn sanitize_bidi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}'
+            '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}' => {
                 out.push_str(&format!("\\u{{{:X}}}", c as u32));
             }
@@ -423,7 +440,9 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_eq!(b.len(), 32);
         assert_ne!(a, b);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[cfg(unix)]

@@ -7,8 +7,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible,
+    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible,
 };
 
 use crate::platform::{Rect, WindowInfo, WindowQuery};
@@ -42,7 +42,12 @@ unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         id: h.0 as isize as i64,
         pid,
         title: String::from_utf16_lossy(&buf[..n]),
-        rect: Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        rect: Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
         minimized: IsIconic(h).as_bool(),
     });
     BOOL(1)
@@ -63,7 +68,12 @@ pub fn exe_name(pid: u32) -> String {
         };
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
         let _ = windows::Win32::Foundation::CloseHandle(h);
         if ok.is_err() {
             return String::new();

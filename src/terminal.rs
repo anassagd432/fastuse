@@ -18,6 +18,7 @@ pub const DEFAULT_WAIT_MS: u64 = 5_000;
 pub const MAX_WAIT_MS: u64 = 60_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
+#[allow(dead_code)]
 pub const WINDOWS_PENDING_MSG: &str =
     "Windows Job Object + CreateRestrictedToken isolation pending on Windows host";
 
@@ -129,6 +130,7 @@ impl RingBuf {
         }
     }
 
+    #[allow(dead_code)]
     fn clear(&mut self) {
         self.buf.clear();
         self.truncated = false;
@@ -321,8 +323,11 @@ fn build_seatbelt_profile(
            (literal \"/dev/zero\"))\n",
     );
     // Allow stat/metadata traversal along root and parent directories without directory listing.
-    sbpl.push_str("(allow file-read-metadata (literal \"/\") (literal \"/var\") (literal \"/private\") (literal \"/private/var\") (literal \"/private/var/select\"))\n");
-    for ancestor in workspace_canon.ancestors().chain(task_tmp_canon.ancestors()) {
+    sbpl.push_str("(allow file-read-metadata (literal \"/\") (literal \"/Library\") (literal \"/Library/Developer\") (literal \"/Library/Developer/CommandLineTools\") (literal \"/var\") (literal \"/private\") (literal \"/private/var\") (literal \"/private/var/select\"))\n");
+    for ancestor in workspace_canon
+        .ancestors()
+        .chain(task_tmp_canon.ancestors())
+    {
         if let Ok(a) = validate_sbpl_path(ancestor, "ancestor") {
             sbpl.push_str(&format!("(allow file-read-metadata (literal \"{a}\"))\n"));
         }
@@ -481,7 +486,8 @@ mod unix_impl {
             let marker = format!("{ERR_SENTINEL_PREFIX}{}__\n", self.nonce);
             let mb = marker.as_bytes();
             if let Some(rel) = combined.windows(mb.len()).position(|w| w == mb) {
-                let valid = (rel == 0 && !self.saw_any_stderr) || (rel > 0 && combined[rel - 1] == b'\n');
+                let valid =
+                    (rel == 0 && !self.saw_any_stderr) || (rel > 0 && combined[rel - 1] == b'\n');
                 if valid {
                     if rel > 0 {
                         self.stderr.push_slice(&combined[..rel]);
@@ -503,7 +509,11 @@ mod unix_impl {
     }
 
     /// Look for `\n__FU_END_<nonce>_<rc>__\n` (or at byte 0 when nothing was emitted yet).
-    fn find_sentinel(buf: &[u8], marker_start: &[u8], saw_any: bool) -> Option<(usize, i32, usize)> {
+    fn find_sentinel(
+        buf: &[u8],
+        marker_start: &[u8],
+        saw_any: bool,
+    ) -> Option<(usize, i32, usize)> {
         let mut search_from = 0usize;
         while search_from + marker_start.len() < buf.len() {
             let rel = buf[search_from..]
@@ -514,10 +524,16 @@ mod unix_impl {
             if valid_start {
                 let digits_start = abs + marker_start.len();
                 let mut i = digits_start;
-                while i < buf.len() && (buf[i].is_ascii_digit() || (i == digits_start && buf[i] == b'-')) {
+                while i < buf.len()
+                    && (buf[i].is_ascii_digit() || (i == digits_start && buf[i] == b'-'))
+                {
                     i += 1;
                 }
-                if i > digits_start && i + 2 < buf.len() && &buf[i..i + 2] == b"__" && buf[i + 2] == b'\n' {
+                if i > digits_start
+                    && i + 2 < buf.len()
+                    && &buf[i..i + 2] == b"__"
+                    && buf[i + 2] == b'\n'
+                {
                     let rc_str = std::str::from_utf8(&buf[digits_start..i]).ok()?;
                     let rc = rc_str.parse::<i32>().ok()?;
                     let cut_end = if abs > 0 { abs - 1 } else { 0 };
@@ -582,7 +598,10 @@ mod unix_impl {
                             )?),
                         )
                     } else if cfg!(target_os = "macos") {
-                        return Err("Seatbelt unavailable on macOS; refusing unsandboxed auto session".into());
+                        return Err(
+                            "Seatbelt unavailable on macOS; refusing unsandboxed auto session"
+                                .into(),
+                        );
                     } else {
                         (false, None)
                     }
@@ -599,9 +618,14 @@ mod unix_impl {
                 c.args(["--noprofile", "--norc"]);
                 c
             };
+            let base_path = if Path::new("/Library/Developer/CommandLineTools/usr/bin").is_dir() {
+                "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            } else {
+                "/usr/bin:/bin:/usr/sbin:/sbin"
+            };
             cmd.current_dir(&ws_canon)
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("PATH", base_path)
                 .env("HOME", &task_tmp_canon)
                 .env("TERM", "dumb")
                 .env("HISTFILE", "/dev/null")
@@ -714,7 +738,9 @@ mod unix_impl {
                                 Ok(n) => {
                                     if let Ok(mut st) = s.state.lock() {
                                         if let Some(ref mut op) = st.current {
-                                            if !op.stderr_done && op.scan_and_append_stderr(&buf[..n]) {
+                                            if !op.stderr_done
+                                                && op.scan_and_append_stderr(&buf[..n])
+                                            {
                                                 op.stderr_done = true;
                                                 if op.stdout_done {
                                                     op.finished = true;
@@ -786,7 +812,7 @@ mod unix_impl {
         fn is_busy(&self) -> bool {
             self.state
                 .lock()
-                .map(|g| g.current.as_ref().map_or(false, |op| !op.finished))
+                .map(|g| g.current.as_ref().is_some_and(|op| !op.finished))
                 .unwrap_or(false)
         }
 
@@ -795,7 +821,7 @@ mod unix_impl {
             let (alive, busy, idle_ms) = match st {
                 Some(g) => (
                     g.alive,
-                    g.current.as_ref().map_or(false, |op| !op.finished),
+                    g.current.as_ref().is_some_and(|op| !op.finished),
                     g.last_used.elapsed().as_millis() as u64,
                 ),
                 None => (false, false, 0),
@@ -810,11 +836,7 @@ mod unix_impl {
             }
         }
 
-        fn snapshot_op(
-            &self,
-            op: &ActiveOp,
-            redactor: &Redactor,
-        ) -> ExecResult {
+        fn snapshot_op(&self, op: &ActiveOp, redactor: &Redactor) -> ExecResult {
             let (raw_out, trunc_out) = op.stdout.to_lossy_string();
             let (raw_err, trunc_err) = op.stderr.to_lossy_string();
             ExecResult {
@@ -845,7 +867,8 @@ mod unix_impl {
             let res = self.snapshot_op(&op, redactor);
             st.last_used = Instant::now();
             st.completed_order.push_back(res.operation_id.clone());
-            st.last_completed.insert(res.operation_id.clone(), res.clone());
+            st.last_completed
+                .insert(res.operation_id.clone(), res.clone());
             while st.completed_order.len() > 16 {
                 if let Some(old) = st.completed_order.pop_front() {
                     st.last_completed.remove(&old);
@@ -874,8 +897,10 @@ mod unix_impl {
                 if !st.alive {
                     return Err("terminal session has exited".into());
                 }
-                if st.current.as_ref().map_or(false, |op| !op.finished) {
-                    return Err("terminal session is busy; poll or cancel current operation first".into());
+                if st.current.as_ref().is_some_and(|op| !op.finished) {
+                    return Err(
+                        "terminal session is busy; poll or cancel current operation first".into(),
+                    );
                 }
                 st.last_used = now;
                 st.current = Some(ActiveOp {
@@ -907,7 +932,9 @@ mod unix_impl {
                 .lock()
                 .map_err(|_| "stdin mutex poisoned".to_string())
                 .and_then(|mut g| {
-                    let stdin = g.as_mut().ok_or_else(|| "terminal stdin closed".to_string())?;
+                    let stdin = g
+                        .as_mut()
+                        .ok_or_else(|| "terminal stdin closed".to_string())?;
                     stdin
                         .write_all(wrapped.as_bytes())
                         .and_then(|()| stdin.flush())
@@ -949,7 +976,7 @@ mod unix_impl {
                                     return;
                                 }
                             }
-                            if op.cancel.as_ref().map_or(false, |c| c.is_cancelled()) {
+                            if op.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                                 op.status = ExecStatus::Cancelled;
                                 op.finished = true;
                                 op.flush_carry();
@@ -1003,7 +1030,12 @@ mod unix_impl {
                     .current
                     .as_ref()
                     .map(|op| op.operation_id == op_id)
-                    .map(|m| (m, st.current.as_ref().map(|op| op.finished).unwrap_or(false)));
+                    .map(|m| {
+                        (
+                            m,
+                            st.current.as_ref().map(|op| op.finished).unwrap_or(false),
+                        )
+                    });
                 if let Some((true, finished)) = is_matching_finished {
                     if finished {
                         if let Some(res) = self.finalize_if_done(&mut st, redactor) {
@@ -1087,7 +1119,9 @@ mod unix_impl {
                 .stdin
                 .lock()
                 .map_err(|_| "stdin mutex poisoned".to_string())?;
-            let stdin = g.as_mut().ok_or_else(|| "terminal stdin closed".to_string())?;
+            let stdin = g
+                .as_mut()
+                .ok_or_else(|| "terminal stdin closed".to_string())?;
             stdin
                 .write_all(data.as_bytes())
                 .and_then(|()| stdin.flush())
@@ -1137,7 +1171,9 @@ mod unix_impl {
                 .iter()
                 .filter_map(|(sid, s)| {
                     let info = s.info();
-                    if !info.alive || (!info.busy && Duration::from_millis(info.idle_ms) >= IDLE_TTL) {
+                    if !info.alive
+                        || (!info.busy && Duration::from_millis(info.idle_ms) >= IDLE_TTL)
+                    {
                         Some(sid.clone())
                     } else {
                         None
@@ -1218,9 +1254,7 @@ mod unix_impl {
                 } else {
                     evicted = None;
                 }
-                inner
-                    .by_key
-                    .insert(canon_key, new_sess.session_id.clone());
+                inner.by_key.insert(canon_key, new_sess.session_id.clone());
                 inner
                     .sessions
                     .insert(new_sess.session_id.clone(), Arc::clone(&new_sess));
@@ -1458,11 +1492,18 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_seatbelt_blocks_escapes_and_scrubs_env() {
-        assert!(probe_seatbelt().is_ok(), "seatbelt probe must pass on macOS");
+        assert!(
+            probe_seatbelt().is_ok(),
+            "seatbelt probe must pass on macOS"
+        );
 
         let ws = make_temp_workspace("sb");
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
-        std::fs::write(ws.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
+        std::fs::write(
+            ws.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
 
         // Secret outside workspace for symlink escape test.
         let secret_dir = make_temp_workspace("secret");
@@ -1554,24 +1595,34 @@ mod tests {
         assert!(!env_out.stdout.contains("sk-test-env-scrub"));
 
         // 9. Sentinel spoof immunity & trailing comment safety.
-        let spoof = run("echo '__FU_END_00000000000000000000000000000000_0__'; false # trailing comment");
+        let spoof =
+            run("echo '__FU_END_00000000000000000000000000000000_0__'; false # trailing comment");
         assert_eq!(spoof.exit_code, Some(1));
 
         // 10. Shell injection safety: command metachars inside single quotes stay literal.
         let inj = run("printf '%s' '$(echo PWNED)'");
         assert_eq!(inj.stdout, "$(echo PWNED)");
 
-        // 11. Empirical dev tool probes under Seatbelt.
-        for tool_cmd in ["git --version", "python3 --version", "node --version"] {
+        // 11. Dev tool probes under strict Seatbelt (CLT git/python3 bypass xcrun license shim).
+        for tool_cmd in ["git --version", "python3 --version"] {
             let res = run(tool_cmd);
-            eprintln!(
-                "SEATBELT_PROBE `{tool_cmd}`: status={:?} exit={:?} stdout={:?} stderr={:?}",
-                res.status,
-                res.exit_code,
-                res.stdout.trim(),
-                res.stderr.trim()
-            );
+            if Path::new("/Library/Developer/CommandLineTools/usr/bin").is_dir() {
+                assert_eq!(
+                    res.exit_code,
+                    Some(0),
+                    "expected `{tool_cmd}` to succeed via CLT under Seatbelt, got stderr={:?}",
+                    res.stderr
+                );
+            }
         }
+        let node_res = run("node --version");
+        eprintln!(
+            "SEATBELT_PROBE `node --version`: status={:?} exit={:?} stdout={:?} stderr={:?}",
+            node_res.status,
+            node_res.exit_code,
+            node_res.stdout.trim(),
+            node_res.stderr.trim()
+        );
 
         pool.close_all();
         std::env::remove_var("OPENAI_API_KEY");
@@ -1603,7 +1654,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(r.status, ExecStatus::TimedOut);
-        assert!(t0.elapsed() < Duration::from_millis(650), "timeout took {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_millis(650),
+            "timeout took {:?}",
+            t0.elapsed()
+        );
 
         // CancelToken test.
         let tok = CancelToken::new();
@@ -1625,7 +1680,11 @@ mod tests {
             .unwrap();
         jh.join().unwrap();
         assert_eq!(rc.status, ExecStatus::Cancelled);
-        assert!(c0.elapsed() < Duration::from_millis(600), "cancel took {:?}", c0.elapsed());
+        assert!(
+            c0.elapsed() < Duration::from_millis(600),
+            "cancel took {:?}",
+            c0.elapsed()
+        );
 
         pool.close_all();
         let _ = std::fs::remove_dir_all(&ws);

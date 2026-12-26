@@ -38,12 +38,21 @@ pub fn parse_hex(s: &str) -> Option<(f32, f32, f32)> {
         return None;
     }
     let n = u32::from_str_radix(s, 16).ok()?;
-    Some((((n >> 16) & 255) as f32, ((n >> 8) & 255) as f32, (n & 255) as f32))
+    Some((
+        ((n >> 16) & 255) as f32,
+        ((n >> 8) & 255) as f32,
+        (n & 255) as f32,
+    ))
 }
 
 pub fn color() -> (f32, f32, f32) {
     static C: OnceLock<(f32, f32, f32)> = OnceLock::new();
-    *C.get_or_init(|| std::env::var("FASTUSE_COLOR").ok().and_then(|v| parse_hex(&v)).unwrap_or(DEFAULT_COLOR))
+    *C.get_or_init(|| {
+        std::env::var("FASTUSE_COLOR")
+            .ok()
+            .and_then(|v| parse_hex(&v))
+            .unwrap_or(DEFAULT_COLOR)
+    })
 }
 
 fn env_off(name: &str) -> bool {
@@ -170,13 +179,22 @@ fn blend_px(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, c: (f32, f32, f32
     }
     let idx = (y * bw + x) as usize;
     let cur = buf[idx];
-    let mut p = [((cur >> 16) & 255) as f32, ((cur >> 8) & 255) as f32, (cur & 255) as f32, (cur >> 24) as f32];
+    let mut p = [
+        ((cur >> 16) & 255) as f32,
+        ((cur >> 8) & 255) as f32,
+        (cur & 255) as f32,
+        (cur >> 24) as f32,
+    ];
     over(&mut p, c, a);
     buf[idx] = pack(&p);
 }
 
 fn mix(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+    )
 }
 
 /// 0xAARRGGBB pixels -> R,G,B,A bytes (what CoreGraphics / AppKit bitmaps expect).
@@ -189,7 +207,15 @@ pub fn to_rgba_bytes(px: &[u32]) -> Vec<u8> {
     v
 }
 
-const ARROW: [(f32, f32); 7] = [(0.0, 0.0), (0.0, 17.0), (4.0, 13.0), (7.0, 20.0), (10.0, 19.0), (7.0, 12.0), (12.0, 12.0)];
+const ARROW: [(f32, f32); 7] = [
+    (0.0, 0.0),
+    (0.0, 17.0),
+    (4.0, 13.0),
+    (7.0, 20.0),
+    (10.0, 19.0),
+    (7.0, 12.0),
+    (12.0, 12.0),
+];
 
 fn pts(s: f32) -> [(f32, f32); 7] {
     let mut o = [(0.0, 0.0); 7];
@@ -280,7 +306,11 @@ pub fn render_cursor(size: i32, s: f32, ring: Option<(f32, f32)>) -> Vec<u32> {
                 }
             }
             // white outline, then the graded fill, both analytically anti-aliased
-            over(&mut p, (255.0, 255.0, 255.0), (0.5 - (d - ow)).clamp(0.0, 1.0));
+            over(
+                &mut p,
+                (255.0, 255.0, 255.0),
+                (0.5 - (d - ow)).clamp(0.0, 1.0),
+            );
             let g = ((py - tip) / height).clamp(0.0, 1.0);
             over(&mut p, mix(top, bottom, g), (0.5 - d).clamp(0.0, 1.0));
             out[(y * size + x) as usize] = pack(&p);
@@ -374,7 +404,12 @@ pub fn composite_text(pill: &mut [u32], coverage: &[u8]) {
         if *cov == 0 {
             continue;
         }
-        let mut p = [((*px >> 16) & 255) as f32, ((*px >> 8) & 255) as f32, (*px & 255) as f32, (*px >> 24) as f32];
+        let mut p = [
+            ((*px >> 16) & 255) as f32,
+            ((*px >> 8) & 255) as f32,
+            (*px & 255) as f32,
+            (*px >> 24) as f32,
+        ];
         over(&mut p, (255.0, 255.0, 255.0), *cov as f32 / 255.0);
         *px = pack(&p);
     }
@@ -405,7 +440,11 @@ pub fn render_target_box(w: i32, h: i32, s: f32) -> Vec<u32> {
             if d <= 0.5 {
                 over(&mut p, col, 0.12);
                 let edge_cov = (0.5 - (d + sw).abs()).clamp(0.0, 1.0);
-                let stroke_cov = if -d <= sw { (0.5 - d).clamp(0.0, 1.0) } else { edge_cov };
+                let stroke_cov = if -d <= sw {
+                    (0.5 - d).clamp(0.0, 1.0)
+                } else {
+                    edge_cov
+                };
                 over(&mut p, border, stroke_cov * 0.95);
             }
             out[(y * w + x) as usize] = pack(&p);
@@ -496,7 +535,18 @@ fn text_logical_size(text: &str, px_step: f32) -> (f32, f32) {
     ((n as f32 * 6.0 - 1.0) * px_step, 7.0 * px_step)
 }
 
-fn draw_text_5x7(buf: &mut [u32], bw: i32, bh: i32, x0: f32, y0: f32, text: &str, cell: f32, rgb: (f32, f32, f32), alpha: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_text_5x7(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    x0: f32,
+    y0: f32,
+    text: &str,
+    cell: f32,
+    rgb: (f32, f32, f32),
+    alpha: f32,
+) {
     let cell_px = cell.max(1.0).round() as i32;
     let mut cx = x0.round() as i32;
     let cy = y0.round() as i32;
@@ -507,7 +557,15 @@ fn draw_text_5x7(buf: &mut [u32], bw: i32, bh: i32, x0: f32, y0: f32, text: &str
                 if (bits & (1 << (4 - rx))) != 0 {
                     for dy in 0..cell_px {
                         for dx in 0..cell_px {
-                            blend_px(buf, bw, bh, cx + rx * cell_px + dx, cy + ry as i32 * cell_px + dy, rgb, alpha);
+                            blend_px(
+                                buf,
+                                bw,
+                                bh,
+                                cx + rx * cell_px + dx,
+                                cy + ry as i32 * cell_px + dy,
+                                rgb,
+                                alpha,
+                            );
                         }
                     }
                 }
@@ -525,15 +583,34 @@ fn pill_logical_dims(text: &str) -> (f32, f32) {
 
 /// Draw a glowing rounded-rectangle target ring / halo into `buf` (premultiplied `0xAARRGGBB`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_ring(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, rect: [i32; 4], pulse: bool, rgb: Option<[u8; 3]>) {
-    let base = rgb.map(|c| (c[0] as f32, c[1] as f32, c[2] as f32)).unwrap_or_else(color);
+pub fn render_ring(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    rect: [i32; 4],
+    pulse: bool,
+    rgb: Option<[u8; 3]>,
+) {
+    let base = rgb
+        .map(|c| (c[0] as f32, c[1] as f32, c[2] as f32))
+        .unwrap_or_else(color);
     let stroke = mix(base, (255.0, 255.0, 255.0), 0.30);
     let [l, t, r, b] = rect;
-    let (rl, rt, rr, rb) = (l.min(r) as f32, t.min(b) as f32, l.max(r) as f32, t.max(b) as f32);
+    let (rl, rt, rr, rb) = (
+        l.min(r) as f32,
+        t.min(b) as f32,
+        l.max(r) as f32,
+        t.max(b) as f32,
+    );
     let pad = if pulse { 10.0 } else { 7.0 };
     let sw = if pulse { 3.2 } else { 2.4 } * s;
     let glow_w = (if pulse { 8.0 } else { 5.0 }) * s;
-    let rad = (8.0 * s).min(((rr - rl).max(4.0) * s) / 2.0).min(((rb - rt).max(4.0) * s) / 2.0);
+    let rad = (8.0 * s)
+        .min(((rr - rl).max(4.0) * s) / 2.0)
+        .min(((rb - rt).max(4.0) * s) / 2.0);
     let (lx0, ly0) = ((rl - ox) * s, (rt - oy) * s);
     let (lx1, ly1) = ((rr - ox) * s, (rb - oy) * s);
     let (cx0, cy0) = ((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5);
@@ -553,7 +630,15 @@ pub fn render_ring(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, 
                 blend_px(buf, bw, bh, x, y, base, 0.14);
             } else if d >= 0.0 && d < glow_w {
                 let k = 1.0 - (d / glow_w);
-                blend_px(buf, bw, bh, x, y, base, (if pulse { 0.52 } else { 0.36 }) * k * k);
+                blend_px(
+                    buf,
+                    bw,
+                    bh,
+                    x,
+                    y,
+                    base,
+                    (if pulse { 0.52 } else { 0.36 }) * k * k,
+                );
             }
             let ring_cov = (0.5 - (d.abs() - sw * 0.5)).clamp(0.0, 1.0);
             if ring_cov > 0.0 {
@@ -565,7 +650,16 @@ pub fn render_ring(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, 
 
 /// Draw a rounded pill label centered at logical `pos` into `buf` (premultiplied `0xAARRGGBB`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_pill_label(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, pos: [i32; 2], text: &str) {
+pub fn render_pill_label(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    pos: [i32; 2],
+    text: &str,
+) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
@@ -574,8 +668,8 @@ pub fn render_pill_label(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s:
     let fill = (col.0 * 0.32, col.1 * 0.32, col.2 * 0.32);
     let border = mix(col, (255.0, 255.0, 255.0), 0.45);
     let (lw, lh) = pill_logical_dims(trimmed);
-    let wpx = (lw * s).ceil() as f32;
-    let hpx = (lh * s).ceil() as f32;
+    let wpx = (lw * s).ceil();
+    let hpx = (lh * s).ceil();
     let x_left = (pos[0] as f32 - lw * 0.5 - ox) * s;
     let y_top = (pos[1] as f32 - lh * 0.5 - oy) * s;
     let r = hpx * 0.5;
@@ -606,12 +700,32 @@ pub fn render_pill_label(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s:
     let (tw, th) = text_logical_size(trimmed, 1.5 * s);
     let tx = x_left + (wpx - tw) * 0.5;
     let ty = y_top + (hpx - th) * 0.5;
-    draw_text_5x7(buf, bw, bh, tx, ty, trimmed, 1.5 * s, (255.0, 255.0, 255.0), 1.0);
+    draw_text_5x7(
+        buf,
+        bw,
+        bh,
+        tx,
+        ty,
+        trimmed,
+        1.5 * s,
+        (255.0, 255.0, 255.0),
+        1.0,
+    );
 }
 
 /// Draw an anti-aliased arrow from `from` to `to` (with optional centered pill label).
 #[allow(clippy::too_many_arguments)]
-pub fn render_arrow(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, from: [i32; 2], to: [i32; 2], label: Option<&str>) {
+pub fn render_arrow(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    from: [i32; 2],
+    to: [i32; 2],
+    label: Option<&str>,
+) {
     let col = color();
     let bright = mix(col, (255.0, 255.0, 255.0), 0.28);
     let (fx, fy) = ((from[0] as f32 - ox) * s, (from[1] as f32 - oy) * s);
@@ -632,9 +746,13 @@ pub fn render_arrow(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32,
     let outline = 1.2 * s;
 
     let min_x = (fx.min(tx).min(h1x).min(h2x) - 6.0 * s).floor().max(0.0) as i32;
-    let max_x = (fx.max(tx).max(h1x).max(h2x) + 6.0 * s).ceil().min(bw as f32) as i32;
+    let max_x = (fx.max(tx).max(h1x).max(h2x) + 6.0 * s)
+        .ceil()
+        .min(bw as f32) as i32;
     let min_y = (fy.min(ty).min(h1y).min(h2y) - 6.0 * s).floor().max(0.0) as i32;
-    let max_y = (fy.max(ty).max(h1y).max(h2y) + 6.0 * s).ceil().min(bh as f32) as i32;
+    let max_y = (fy.max(ty).max(h1y).max(h2y) + 6.0 * s)
+        .ceil()
+        .min(bh as f32) as i32;
 
     let point_in_tri = |px: f32, py: f32| -> bool {
         let s1 = (px - h1x) * (ty - h1y) - (tx - h1x) * (py - h1y);
@@ -652,7 +770,11 @@ pub fn render_arrow(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32,
             let dt_edge = seg_dist(tx, ty, h1x, h1y, px, py)
                 .min(seg_dist(h1x, h1y, h2x, h2y, px, py))
                 .min(seg_dist(h2x, h2y, tx, ty, px, py));
-            let dt = if point_in_tri(px, py) { -dt_edge } else { dt_edge };
+            let dt = if point_in_tri(px, py) {
+                -dt_edge
+            } else {
+                dt_edge
+            };
             let d = ds.min(dt);
             let out_cov = (0.5 - (d - outline)).clamp(0.0, 1.0);
             if out_cov > 0.0 {
@@ -672,7 +794,17 @@ pub fn render_arrow(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32,
 
 /// Draw a numbered callout pin at `pos` with optional side label pill.
 #[allow(clippy::too_many_arguments)]
-pub fn render_pin(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, index: u32, pos: [i32; 2], label: &str) {
+pub fn render_pin(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    index: u32,
+    pos: [i32; 2],
+    label: &str,
+) {
     let col = color();
     let rad = 12.0 * s;
     let cx = (pos[0] as f32 - ox) * s;
@@ -702,7 +834,17 @@ pub fn render_pin(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, i
     }
     let idx_txt = index.to_string();
     let (tw, th) = text_logical_size(&idx_txt, 1.5 * s);
-    draw_text_5x7(buf, bw, bh, cx - tw * 0.5, cy - th * 0.5, &idx_txt, 1.5 * s, (255.0, 255.0, 255.0), 1.0);
+    draw_text_5x7(
+        buf,
+        bw,
+        bh,
+        cx - tw * 0.5,
+        cy - th * 0.5,
+        &idx_txt,
+        1.5 * s,
+        (255.0, 255.0, 255.0),
+        1.0,
+    );
     if !label.trim().is_empty() {
         let (lw, _) = pill_logical_dims(label);
         let lp = [pos[0] + 18 + (lw * 0.5).ceil() as i32, pos[1]];
@@ -711,7 +853,15 @@ pub fn render_pin(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, i
 }
 
 /// Draw a smooth stroked polyline path through `points`.
-pub fn render_path(buf: &mut [u32], bw: i32, bh: i32, ox: f32, oy: f32, s: f32, points: &[[i32; 2]]) {
+pub fn render_path(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    points: &[[i32; 2]],
+) {
     if points.len() < 2 {
         return;
     }
@@ -762,31 +912,65 @@ pub fn render_guide_scene(w: i32, h: i32, scale: f32, cues: &[GuideCue]) -> Opti
 
     for cue in cues {
         match cue {
-            GuideCue::Halo { rect: [l, t, r, b], pulse, .. } => {
+            GuideCue::Halo {
+                rect: [l, t, r, b],
+                pulse,
+                ..
+            } => {
                 let p = if *pulse { 14.0 } else { 10.0 };
                 expand(*l as f32 - p, *t as f32 - p, *r as f32 + p, *b as f32 + p);
             }
             GuideCue::Arrow { from, to, label } => {
-                expand(from[0] as f32 - 18.0, from[1] as f32 - 18.0, from[0] as f32 + 18.0, from[1] as f32 + 18.0);
-                expand(to[0] as f32 - 18.0, to[1] as f32 - 18.0, to[0] as f32 + 18.0, to[1] as f32 + 18.0);
+                expand(
+                    from[0] as f32 - 18.0,
+                    from[1] as f32 - 18.0,
+                    from[0] as f32 + 18.0,
+                    from[1] as f32 + 18.0,
+                );
+                expand(
+                    to[0] as f32 - 18.0,
+                    to[1] as f32 - 18.0,
+                    to[0] as f32 + 18.0,
+                    to[1] as f32 + 18.0,
+                );
                 if let Some(txt) = label.as_deref().filter(|t| !t.trim().is_empty()) {
                     let (lw, lh) = pill_logical_dims(txt);
                     let mx = ((from[0] + to[0]) / 2) as f32;
                     let my = ((from[1] + to[1]) / 2 - 14) as f32;
-                    expand(mx - lw * 0.5 - 4.0, my - lh * 0.5 - 4.0, mx + lw * 0.5 + 4.0, my + lh * 0.5 + 4.0);
+                    expand(
+                        mx - lw * 0.5 - 4.0,
+                        my - lh * 0.5 - 4.0,
+                        mx + lw * 0.5 + 4.0,
+                        my + lh * 0.5 + 4.0,
+                    );
                 }
             }
             GuideCue::Pin { pos, label, .. } => {
-                expand(pos[0] as f32 - 18.0, pos[1] as f32 - 18.0, pos[0] as f32 + 18.0, pos[1] as f32 + 18.0);
+                expand(
+                    pos[0] as f32 - 18.0,
+                    pos[1] as f32 - 18.0,
+                    pos[0] as f32 + 18.0,
+                    pos[1] as f32 + 18.0,
+                );
                 if !label.trim().is_empty() {
                     let (lw, lh) = pill_logical_dims(label);
                     let lx = pos[0] as f32 + 18.0;
-                    expand(lx - 4.0, pos[1] as f32 - lh * 0.5 - 4.0, lx + lw + 6.0, pos[1] as f32 + lh * 0.5 + 4.0);
+                    expand(
+                        lx - 4.0,
+                        pos[1] as f32 - lh * 0.5 - 4.0,
+                        lx + lw + 6.0,
+                        pos[1] as f32 + lh * 0.5 + 4.0,
+                    );
                 }
             }
             GuideCue::Path { points } => {
                 for pt in points {
-                    expand(pt[0] as f32 - 8.0, pt[1] as f32 - 8.0, pt[0] as f32 + 8.0, pt[1] as f32 + 8.0);
+                    expand(
+                        pt[0] as f32 - 8.0,
+                        pt[1] as f32 - 8.0,
+                        pt[0] as f32 + 8.0,
+                        pt[1] as f32 + 8.0,
+                    );
                 }
             }
             GuideCue::Pill { pos, text } => {
@@ -824,7 +1008,9 @@ pub fn render_guide_scene(w: i32, h: i32, scale: f32, cues: &[GuideCue]) -> Opti
     };
     let mut bw = (lw as f32 * eff_scale).ceil().max(1.0) as i32;
     let mut bh = (lh as f32 * eff_scale).ceil().max(1.0) as i32;
-    while (bw as usize).saturating_mul(bh as usize).saturating_mul(4) > MAX_GUIDE_BYTES && (bw > 1 || bh > 1) {
+    while (bw as usize).saturating_mul(bh as usize).saturating_mul(4) > MAX_GUIDE_BYTES
+        && (bw > 1 || bh > 1)
+    {
         bw = (bw * 9 / 10).max(1);
         bh = (bh * 9 / 10).max(1);
     }
@@ -840,17 +1026,47 @@ pub fn render_guide_scene(w: i32, h: i32, scale: f32, cues: &[GuideCue]) -> Opti
     }
     for cue in cues {
         if let GuideCue::Halo { rect, pulse, color } = cue {
-            render_ring(&mut pixels, bw, bh, oxf, oyf, draw_scale, *rect, *pulse, *color);
+            render_ring(
+                &mut pixels,
+                bw,
+                bh,
+                oxf,
+                oyf,
+                draw_scale,
+                *rect,
+                *pulse,
+                *color,
+            );
         }
     }
     for cue in cues {
         if let GuideCue::Arrow { from, to, label } = cue {
-            render_arrow(&mut pixels, bw, bh, oxf, oyf, draw_scale, *from, *to, label.as_deref());
+            render_arrow(
+                &mut pixels,
+                bw,
+                bh,
+                oxf,
+                oyf,
+                draw_scale,
+                *from,
+                *to,
+                label.as_deref(),
+            );
         }
     }
     for cue in cues {
         if let GuideCue::Pin { index, pos, label } = cue {
-            render_pin(&mut pixels, bw, bh, oxf, oyf, draw_scale, *index, *pos, label);
+            render_pin(
+                &mut pixels,
+                bw,
+                bh,
+                oxf,
+                oyf,
+                draw_scale,
+                *index,
+                *pos,
+                label,
+            );
         }
     }
     for cue in cues {
@@ -918,6 +1134,7 @@ enum Msg {
         rect: Option<[i32; 4]>,
         label: Option<String>,
     },
+    #[cfg_attr(not(any(feature = "runner", feature = "realtime")), allow(dead_code))]
     Banner(Option<String>),
     Guide(Vec<GuideCue>),
     ConfirmCard {
@@ -947,7 +1164,10 @@ fn deadline_from_expires_ms(expires_ms: u64) -> Instant {
         return Instant::now() + DEFAULT_CARD_TTL;
     }
     if expires_ms >= 1_000_000_000_000 {
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         Instant::now() + Duration::from_millis(expires_ms.saturating_sub(now_ms))
     } else {
         Instant::now() + Duration::from_millis(expires_ms)
@@ -963,7 +1183,11 @@ where
     if env_off("FASTUSE_CURSOR") {
         return;
     }
-    let _ = SYNC.set(std::env::var("FASTUSE_CURSOR_SYNC").map(|v| v == "1").unwrap_or(false));
+    let _ = SYNC.set(
+        std::env::var("FASTUSE_CURSOR_SYNC")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+    );
     let (tx, rx) = mpsc::channel();
     if TX.set(tx).is_ok() {
         std::thread::spawn(move || {
@@ -980,18 +1204,34 @@ pub fn go(x: i32, y: i32, click: bool) {
     let Some(tx) = TX.get() else { return };
     if SYNC.get().copied().unwrap_or(false) {
         let (atx, arx) = mpsc::channel();
-        if tx.send(Msg::Glide { x, y, click, ack: Some(atx) }).is_ok() {
+        if tx
+            .send(Msg::Glide {
+                x,
+                y,
+                click,
+                ack: Some(atx),
+            })
+            .is_ok()
+        {
             let _ = arx.recv_timeout(Duration::from_millis(800));
         }
     } else {
-        let _ = tx.send(Msg::Glide { x, y, click, ack: None });
+        let _ = tx.send(Msg::Glide {
+            x,
+            y,
+            click,
+            ack: None,
+        });
     }
 }
 
 /// Keep the screen-edge glow and banner alive while FastUse is delivering foreground input.
 pub fn set_active(active: bool) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Active { on: active, ack: None });
+        let _ = tx.send(Msg::Active {
+            on: active,
+            ack: None,
+        });
     }
 }
 
@@ -1000,7 +1240,13 @@ pub fn dismiss_frame() -> Option<f64> {
     let tx = TX.get()?;
     let t0 = Instant::now();
     let (atx, arx) = mpsc::channel();
-    if tx.send(Msg::Active { on: false, ack: Some(atx) }).is_err() {
+    if tx
+        .send(Msg::Active {
+            on: false,
+            ack: Some(atx),
+        })
+        .is_err()
+    {
         return None;
     }
     let _ = arx.recv_timeout(Duration::from_millis(450));
@@ -1015,6 +1261,7 @@ pub fn annotate(rect: Option<[i32; 4]>, label: Option<String>) {
 }
 
 /// Temporarily set custom banner text (e.g., push-to-talk listening indicator) or restore default.
+#[cfg_attr(not(any(feature = "runner", feature = "realtime")), allow(dead_code))]
 pub fn set_banner_override(text: Option<String>) {
     if let Some(tx) = TX.get() {
         let _ = tx.send(Msg::Banner(text));
@@ -1055,7 +1302,8 @@ pub fn clear_all_sync(timeout_ms: u64) -> bool {
     if tx.send(Msg::ClearAll { ack: Some(atx) }).is_err() {
         return false;
     }
-    arx.recv_timeout(Duration::from_millis(timeout_ms.max(1))).is_ok()
+    arx.recv_timeout(Duration::from_millis(timeout_ms.max(1)))
+        .is_ok()
 }
 
 /// True when the overlay thread was started (it is skipped when FASTUSE_CURSOR=0).
@@ -1093,7 +1341,10 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
     macro_rules! tick_frame {
         () => {
             if frame_on {
-                let (g, b) = frame_levels(frame_since.elapsed().max(Duration::from_millis(250)), t0.elapsed().as_secs_f32());
+                let (g, b) = frame_levels(
+                    frame_since.elapsed().max(Duration::from_millis(250)),
+                    t0.elapsed().as_secs_f32(),
+                );
                 sf.frame_alpha(g, b);
                 last_frame = Instant::now();
             }
@@ -1176,7 +1427,11 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                 }
             }
             if let Some(reply) = sf.poll_card_reply() {
-                if active_card.as_ref().map(|(id, _)| id == &reply.id).unwrap_or(false) {
+                if active_card
+                    .as_ref()
+                    .map(|(id, _)| id == &reply.id)
+                    .unwrap_or(false)
+                {
                     active_card = None;
                     sf.show_confirm_card(None);
                 }
@@ -1227,7 +1482,12 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                             let mut aborted_motion = false;
                             while let Ok(next) = rx.try_recv() {
                                 match next {
-                                    Msg::Glide { x: nx, y: ny, click: nc, ack: na } => {
+                                    Msg::Glide {
+                                        x: nx,
+                                        y: ny,
+                                        click: nc,
+                                        ack: na,
+                                    } => {
                                         tx_ = nx;
                                         ty_ = ny;
                                         click_ |= nc;
@@ -1263,7 +1523,10 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                             let dist = (dx * dx + dy * dy).sqrt();
                             let ms = (160.0 + dist / sc * 0.45).clamp(180.0, 420.0);
                             let steps = (ms / 14.0) as i32;
-                            let (cx, cy) = ((pos.0 + tx_) / 2.0 - dy * 0.18, (pos.1 + ty_) / 2.0 + dx * 0.18);
+                            let (cx, cy) = (
+                                (pos.0 + tx_) / 2.0 - dy * 0.18,
+                                (pos.1 + ty_) / 2.0 + dx * 0.18,
+                            );
                             if !aborted_motion {
                                 for i in 1..=steps {
                                     while let Ok(urgent) = rx.try_recv() {
@@ -1272,9 +1535,15 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                                                 apply_active!(false, ack);
                                                 aborted_motion = true;
                                             }
-                                            Msg::Active { on: true, ack } => apply_active!(true, ack),
-                                            Msg::Annotate { rect, label } => sf.annotate(rect, label.as_deref()),
-                                            Msg::Banner(text) => sf.set_banner_text(text.as_deref()),
+                                            Msg::Active { on: true, ack } => {
+                                                apply_active!(true, ack)
+                                            }
+                                            Msg::Annotate { rect, label } => {
+                                                sf.annotate(rect, label.as_deref())
+                                            }
+                                            Msg::Banner(text) => {
+                                                sf.set_banner_text(text.as_deref())
+                                            }
                                             Msg::Guide(cues) => apply_guide!(cues),
                                             Msg::ConfirmCard { card } => apply_card!(card),
                                             Msg::ClearAll { ack } => {
@@ -1294,7 +1563,10 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                                     let t = i as f32 / steps as f32;
                                     let e = t * t * t * (t * (t * 6.0 - 15.0) + 10.0); // smootherstep: soft start and stop
                                     let u = 1.0 - e;
-                                    sf.cursor_place(u * u * pos.0 + 2.0 * u * e * cx + e * e * tx_, u * u * pos.1 + 2.0 * u * e * cy + e * e * ty_);
+                                    sf.cursor_place(
+                                        u * u * pos.0 + 2.0 * u * e * cx + e * e * tx_,
+                                        u * u * pos.1 + 2.0 * u * e * cy + e * e * ty_,
+                                    );
                                     if last_frame.elapsed() >= Duration::from_millis(50) {
                                         tick_frame!();
                                     }
@@ -1413,7 +1685,7 @@ mod tests {
         }
     }
 
-    fn make_recording() -> (
+    type RecordingBundle = (
         RecordingSurface,
         mpsc::Receiver<bool>,
         mpsc::Receiver<Option<[i32; 4]>>,
@@ -1421,7 +1693,9 @@ mod tests {
         mpsc::Receiver<Option<String>>,
         mpsc::Receiver<Option<String>>,
         std::sync::Arc<Mutex<Option<ConfirmCardReply>>>,
-    ) {
+    );
+
+    fn make_recording() -> RecordingBundle {
         let (frames, updates) = mpsc::channel();
         let (ann_tx, ann_rx) = mpsc::channel();
         let (g_tx, g_rx) = mpsc::channel();
@@ -1455,26 +1729,57 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || run(rx, sf));
         let (ack, arrived) = mpsc::channel();
-        tx.send(Msg::Glide { x: 100, y: 100, click: false, ack: Some(ack) }).unwrap();
+        tx.send(Msg::Glide {
+            x: 100,
+            y: 100,
+            click: false,
+            ack: Some(ack),
+        })
+        .unwrap();
         arrived.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(updates.try_recv().is_err());
 
-        tx.send(Msg::Active { on: true, ack: None }).unwrap();
+        tx.send(Msg::Active {
+            on: true,
+            ack: None,
+        })
+        .unwrap();
         assert!(updates.recv_timeout(Duration::from_secs(1)).unwrap());
 
         // Start a long glide and immediately dismiss the frame; dismissal must happen well under 500ms.
-        tx.send(Msg::Glide { x: 900, y: 700, click: true, ack: None }).unwrap();
+        tx.send(Msg::Glide {
+            x: 900,
+            y: 700,
+            click: true,
+            ack: None,
+        })
+        .unwrap();
         let t_dismiss = Instant::now();
         let (d_tx, d_rx) = mpsc::channel();
-        tx.send(Msg::Active { on: false, ack: Some(d_tx) }).unwrap();
+        tx.send(Msg::Active {
+            on: false,
+            ack: Some(d_tx),
+        })
+        .unwrap();
         d_rx.recv_timeout(Duration::from_millis(250)).unwrap();
         assert!(!updates.recv_timeout(Duration::from_millis(250)).unwrap());
         assert!(t_dismiss.elapsed() < Duration::from_millis(300));
 
         // Scoped annotation renders and clears cleanly.
-        tx.send(Msg::Annotate { rect: Some([10, 20, 110, 70]), label: Some("Go".into()) }).unwrap();
-        assert_eq!(ann_rx.recv_timeout(Duration::from_secs(1)).unwrap(), Some([10, 20, 110, 70]));
-        tx.send(Msg::Annotate { rect: None, label: None }).unwrap();
+        tx.send(Msg::Annotate {
+            rect: Some([10, 20, 110, 70]),
+            label: Some("Go".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            ann_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Some([10, 20, 110, 70])
+        );
+        tx.send(Msg::Annotate {
+            rect: None,
+            label: None,
+        })
+        .unwrap();
         assert_eq!(ann_rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
 
         drop(tx);
@@ -1485,13 +1790,22 @@ mod tests {
     fn guide_ttl_card_expiry_and_clear_all() {
         let (sf, updates, ann_rx, g_rx, c_rx, b_rx, _reply) = make_recording();
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || run_with_guide_ttl(rx, sf, Duration::from_millis(120)));
+        let worker =
+            std::thread::spawn(move || run_with_guide_ttl(rx, sf, Duration::from_millis(120)));
 
         // Guide cues show then auto-expire after TTL.
         if guide_enabled() {
-            tx.send(Msg::Guide(vec![GuideCue::Pin { index: 1, pos: [40, 40], label: "Step 1".into() }])).unwrap();
+            tx.send(Msg::Guide(vec![GuideCue::Pin {
+                index: 1,
+                pos: [40, 40],
+                label: "Step 1".into(),
+            }]))
+            .unwrap();
             assert_eq!(g_rx.recv_timeout(Duration::from_secs(1)).unwrap().len(), 1);
-            assert!(g_rx.recv_timeout(Duration::from_secs(1)).unwrap().is_empty());
+            assert!(g_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_empty());
         }
 
         // ConfirmCard expires and emits Expired reply.
@@ -1505,7 +1819,12 @@ mod tests {
             expires_ms: 80,
         };
         tx.send(Msg::ConfirmCard { card: Some(card) }).unwrap();
-        assert_eq!(c_rx.recv_timeout(Duration::from_secs(1)).unwrap().as_deref(), Some("card-exp-1"));
+        assert_eq!(
+            c_rx.recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .as_deref(),
+            Some("card-exp-1")
+        );
         assert_eq!(c_rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
         let mut saw_expired = false;
         for _ in 0..20 {
@@ -1522,14 +1841,24 @@ mod tests {
 
         // ClearAll resets frame, annotation, guide, card, and banner override synchronously.
         if !env_off("FASTUSE_GLOW") {
-            tx.send(Msg::Active { on: true, ack: None }).unwrap();
+            tx.send(Msg::Active {
+                on: true,
+                ack: None,
+            })
+            .unwrap();
             assert!(updates.recv_timeout(Duration::from_secs(1)).unwrap());
         }
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Msg::ClearAll { ack: Some(ack_tx) }).unwrap();
         ack_rx.recv_timeout(Duration::from_millis(300)).unwrap();
-        assert_eq!(ann_rx.recv_timeout(Duration::from_millis(200)).unwrap(), None);
-        assert!(g_rx.recv_timeout(Duration::from_millis(200)).unwrap().is_empty());
+        assert_eq!(
+            ann_rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+            None
+        );
+        assert!(g_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap()
+            .is_empty());
         assert_eq!(c_rx.recv_timeout(Duration::from_millis(200)).unwrap(), None);
         assert_eq!(b_rx.recv_timeout(Duration::from_millis(200)).unwrap(), None);
         if !env_off("FASTUSE_GLOW") {
@@ -1547,7 +1876,10 @@ mod tests {
     fn assert_premultiplied(px: &[u32]) {
         for p in px {
             let a = alpha(*p);
-            assert!(((p >> 16) & 255) <= a && ((p >> 8) & 255) <= a && (p & 255) <= a, "pixel 0x{p:08x} is not premultiplied");
+            assert!(
+                ((p >> 16) & 255) <= a && ((p >> 8) & 255) <= a && (p & 255) <= a,
+                "pixel 0x{p:08x} is not premultiplied"
+            );
         }
     }
 
@@ -1594,7 +1926,10 @@ mod tests {
 
     #[test]
     fn rgba_bytes_order() {
-        assert_eq!(to_rgba_bytes(&[0x80_10_20_30]), vec![0x10, 0x20, 0x30, 0x80]);
+        assert_eq!(
+            to_rgba_bytes(&[0x80_10_20_30]),
+            vec![0x10, 0x20, 0x30, 0x80]
+        );
     }
 
     #[test]
@@ -1602,16 +1937,36 @@ mod tests {
         assert!(render_guide_scene(1440, 900, 2.0, &[]).is_none());
 
         let cues = vec![
-            GuideCue::Halo { rect: [100, 120, 220, 160], pulse: true, color: Some([255, 120, 40]) },
-            GuideCue::Arrow { from: [60, 80], to: [140, 140], label: Some("CLICK".into()) },
-            GuideCue::Pin { index: 1, pos: [200, 120], label: "SUBMIT".into() },
-            GuideCue::Path { points: vec![[50, 50], [90, 80], [130, 120]] },
-            GuideCue::Pill { pos: [160, 210], text: "STEP 1".into() },
+            GuideCue::Halo {
+                rect: [100, 120, 220, 160],
+                pulse: true,
+                color: Some([255, 120, 40]),
+            },
+            GuideCue::Arrow {
+                from: [60, 80],
+                to: [140, 140],
+                label: Some("CLICK".into()),
+            },
+            GuideCue::Pin {
+                index: 1,
+                pos: [200, 120],
+                label: "SUBMIT".into(),
+            },
+            GuideCue::Path {
+                points: vec![[50, 50], [90, 80], [130, 120]],
+            },
+            GuideCue::Pill {
+                pos: [160, 210],
+                text: "STEP 1".into(),
+            },
         ];
         let bmp = render_guide_scene(1440, 900, 2.0, &cues).expect("guide bitmap");
         assert!(bmp.w > 0 && bmp.h > 0);
         assert!(bmp.pixels.len() * 4 <= MAX_GUIDE_BYTES);
-        assert!(bmp.logical_w < 1440.0 && bmp.logical_h < 900.0, "bounding box should crop tightly");
+        assert!(
+            bmp.logical_w < 1440.0 && bmp.logical_h < 900.0,
+            "bounding box should crop tightly"
+        );
         assert!(bmp.pixels.iter().any(|&p| alpha(p) > 200));
         assert_premultiplied(&bmp.pixels);
     }
@@ -1619,8 +1974,16 @@ mod tests {
     #[test]
     fn guide_scene_caps_huge_retina_bbox_under_24mb() {
         let cues = vec![
-            GuideCue::Pin { index: 1, pos: [10, 10], label: "A".into() },
-            GuideCue::Pin { index: 2, pos: [5100, 2860], label: "B".into() },
+            GuideCue::Pin {
+                index: 1,
+                pos: [10, 10],
+                label: "A".into(),
+            },
+            GuideCue::Pin {
+                index: 2,
+                pos: [5100, 2860],
+                label: "B".into(),
+            },
         ];
         let bmp = render_guide_scene(5120, 2880, 2.0, &cues).expect("clamped bitmap");
         assert!(bmp.pixels.len() * 4 <= 24 * 1024 * 1024);

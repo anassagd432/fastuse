@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::fsutil;
 use crate::redact::Redactor;
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RiskClass {
     ReadOnly,
@@ -58,6 +59,7 @@ pub struct ApprovalRequest {
     pub expires_at_ms: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     ApprovedOnce,
@@ -112,6 +114,7 @@ impl ApprovalBroker for AutoApproveNonOverwriteBroker {
 }
 
 /// Wrapper marking external DOM/AX/stdout content as untrusted and flagging prompt injection.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct UntrustedContent {
     pub source: String,
@@ -178,17 +181,9 @@ impl PolicyEngine {
     pub fn evaluate(&self, tool: &str, args: &Value, tainted_hint: bool) -> Decision {
         match tool {
             // Read-only tools stay free.
-            "list_windows"
-            | "get_window_state"
-            | "browser_list_tabs"
-            | "browser_tabs"
-            | "browser_state"
-            | "browser_read"
-            | "list_tasks"
-            | "task_status"
-            | "trace_export"
-            | "models"
-            | "doctor" => Decision::Allow,
+            "list_windows" | "get_window_state" | "browser_list_tabs" | "browser_tabs"
+            | "browser_state" | "browser_read" | "list_tasks" | "task_status" | "trace_export"
+            | "models" | "doctor" => Decision::Allow,
 
             "navigate" | "browser_navigate" => {
                 let url = args.get("url").and_then(Value::as_str).unwrap_or("");
@@ -235,13 +230,19 @@ impl PolicyEngine {
                     return path_dec;
                 }
                 let resolved = Self::resolve_symlink_safe(&expand_tilde(&path));
-                let is_overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false)
+                let is_overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
                     || resolved.exists();
                 self.gate_mutation(RiskClass::FileWrite, is_overwrite, tainted_hint)
             }
 
             "save_workflow" | "save_verified_workflow" => {
-                let is_overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                let is_overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.gate_mutation(RiskClass::FileWrite, is_overwrite, tainted_hint)
             }
 
@@ -264,7 +265,11 @@ impl PolicyEngine {
             }
 
             // Fail-closed on unknown tools: never silently Allow!
-            _ => self.gate_mutation(RiskClass::DesktopWrite, args_imply_overwrite(args), tainted_hint),
+            _ => self.gate_mutation(
+                RiskClass::DesktopWrite,
+                args_imply_overwrite(args),
+                tainted_hint,
+            ),
         }
     }
 
@@ -293,7 +298,10 @@ impl PolicyEngine {
         if u.is_empty() {
             return Decision::Deny("empty URL".into());
         }
-        if u.starts_with("javascript:") || u.starts_with("vbscript:") || u.starts_with("data:text/html") {
+        if u.starts_with("javascript:")
+            || u.starts_with("vbscript:")
+            || u.starts_with("data:text/html")
+        {
             return Decision::Deny(format!("blocked dangerous URL scheme: {u}"));
         }
         if u.starts_with("file://") && !self.config.allow_file_urls {
@@ -329,7 +337,15 @@ impl PolicyEngine {
         let s = canon.to_string_lossy();
         if matches!(
             s.as_ref(),
-            "/Users" | "/home" | "/System" | "/etc" | "/var" | "/private" | "/private/var" | "/bin" | "/usr"
+            "/Users"
+                | "/home"
+                | "/System"
+                | "/etc"
+                | "/var"
+                | "/private"
+                | "/private/var"
+                | "/bin"
+                | "/usr"
         ) {
             return Err(format!("refusing sensitive system root as workspace: {s}"));
         }
@@ -489,12 +505,22 @@ impl PolicyEngine {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_else(|| head_raw.to_ascii_lowercase());
-            let arg1 = seg.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let arg1 = seg
+                .get(1)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
 
             // Credential / privilege / escape binaries.
             if matches!(
                 head.as_str(),
-                "security" | "osascript" | "open" | "sudo" | "su" | "doas" | "launchctl" | "crontab"
+                "security"
+                    | "osascript"
+                    | "open"
+                    | "sudo"
+                    | "su"
+                    | "doas"
+                    | "launchctl"
+                    | "crontab"
             ) {
                 reasons.push(format!("restricted binary '{head}'"));
                 elevate(&mut risk, RiskClass::CredentialAccess);
@@ -509,9 +535,11 @@ impl PolicyEngine {
             if matches!(
                 head.as_str(),
                 "python" | "python3" | "node" | "perl" | "ruby" | "bash" | "sh" | "zsh"
-            ) && seg.iter().skip(1).any(|a| {
-                matches!(a.as_str(), "-c" | "-e" | "--eval" | "-command" | "-ec")
-            }) {
+            ) && seg
+                .iter()
+                .skip(1)
+                .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval" | "-command" | "-ec"))
+            {
                 reasons.push(format!("inline interpreter '{head}'"));
                 elevate(&mut risk, RiskClass::ShellWrite);
             }
@@ -519,7 +547,17 @@ impl PolicyEngine {
             // Network commands.
             if matches!(
                 head.as_str(),
-                "curl" | "wget" | "nc" | "netcat" | "ncat" | "socat" | "telnet" | "ftp" | "ssh" | "scp" | "sftp"
+                "curl"
+                    | "wget"
+                    | "nc"
+                    | "netcat"
+                    | "ncat"
+                    | "socat"
+                    | "telnet"
+                    | "ftp"
+                    | "ssh"
+                    | "scp"
+                    | "sftp"
             ) {
                 reasons.push(format!("network binary '{head}'"));
                 elevate(&mut risk, RiskClass::Network);
@@ -530,7 +568,10 @@ impl PolicyEngine {
             }
 
             // Overwrite / destructive commands.
-            if matches!(head.as_str(), "rm" | "mv" | "cp" | "dd" | "truncate" | "shred" | "mkfs" | "tee") {
+            if matches!(
+                head.as_str(),
+                "rm" | "mv" | "cp" | "dd" | "truncate" | "shred" | "mkfs" | "tee"
+            ) {
                 reasons.push(format!("overwrite/destructive command '{head}'"));
                 elevate(&mut risk, RiskClass::Overwrite);
             }
@@ -540,7 +581,8 @@ impl PolicyEngine {
             }
             if head == "git"
                 && ((arg1 == "reset" && seg.iter().any(|a| a == "--hard"))
-                    || (arg1 == "clean" && seg.iter().any(|a| a.starts_with("-f") || a == "--force"))
+                    || (arg1 == "clean"
+                        && seg.iter().any(|a| a.starts_with("-f") || a == "--force"))
                     || (arg1 == "checkout" && seg.iter().any(|a| a == "--"))
                     || (arg1 == "push" && seg.iter().any(|a| a == "--force" || a == "-f")))
             {
@@ -553,9 +595,15 @@ impl PolicyEngine {
                 "ls" | "pwd" | "echo" | "cat" | "head" | "tail" | "wc" | "grep" | "rg"
                 | "which" | "whoami" | "uname" | "date" | "stat" | "file" => true,
                 "find" => !seg.iter().any(|a| {
-                    matches!(a.as_str(), "-exec" | "-execdir" | "-delete" | "-ok" | "-okdir")
+                    matches!(
+                        a.as_str(),
+                        "-exec" | "-execdir" | "-delete" | "-ok" | "-okdir"
+                    )
                 }),
-                "git" => matches!(arg1.as_str(), "status" | "log" | "diff" | "show" | "branch" | "rev-parse"),
+                "git" => matches!(
+                    arg1.as_str(),
+                    "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
+                ),
                 _ => false,
             };
             if !is_safe_read {
@@ -663,15 +711,31 @@ fn risk_rank(r: RiskClass) -> u8 {
 }
 
 fn args_imply_overwrite(args: &Value) -> bool {
-    if args.get("overwrite").and_then(Value::as_bool).unwrap_or(false)
-        || args.get("is_overwrite").and_then(Value::as_bool).unwrap_or(false)
-        || args.get("replace_existing").and_then(Value::as_bool).unwrap_or(false)
+    if args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || args
+            .get("is_overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || args
+            .get("replace_existing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     {
         return true;
     }
-    if let Some(op) = args.get("action").or_else(|| args.get("op")).and_then(Value::as_str) {
+    if let Some(op) = args
+        .get("action")
+        .or_else(|| args.get("op"))
+        .and_then(Value::as_str)
+    {
         let l = op.to_ascii_lowercase();
-        if matches!(l.as_str(), "delete" | "remove" | "overwrite" | "truncate" | "wipe" | "submit_payment") {
+        if matches!(
+            l.as_str(),
+            "delete" | "remove" | "overwrite" | "truncate" | "wipe" | "submit_payment"
+        ) {
             return true;
         }
     }
@@ -724,7 +788,10 @@ fn is_sensitive_token_or_path(tok: &str) -> bool {
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
-    let s = path.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    let s = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
     if s.contains("/.git/config")
         || s.ends_with("/.git/config")
         || s.contains("/.git/hooks")
@@ -931,8 +998,14 @@ mod tests {
     #[test]
     fn fail_closed_and_overwrite_rules() {
         let e = engine(false);
-        assert_eq!(e.evaluate("list_windows", &json!({}), false), Decision::Allow);
-        assert_eq!(e.evaluate("browser_state", &json!({}), false), Decision::Allow);
+        assert_eq!(
+            e.evaluate("list_windows", &json!({}), false),
+            Decision::Allow
+        );
+        assert_eq!(
+            e.evaluate("browser_state", &json!({}), false),
+            Decision::Allow
+        );
         assert_eq!(
             e.evaluate("unknown_future_tool", &json!({}), false),
             Decision::RequireApproval(RiskClass::DesktopWrite)
@@ -1000,34 +1073,89 @@ mod tests {
             "node -e 'console.log(1)'",
         ] {
             let (risk, reasons) = e.classify_shell(cmd);
-            assert_ne!(risk, RiskClass::ShellRead, "missed shell risk for `{cmd}` ({reasons:?})");
+            assert_ne!(
+                risk,
+                RiskClass::ShellRead,
+                "missed shell risk for `{cmd}` ({reasons:?})"
+            );
         }
 
-        assert_eq!(e.classify_shell("echo hi >| out.txt").0, RiskClass::Overwrite);
+        assert_eq!(
+            e.classify_shell("echo hi >| out.txt").0,
+            RiskClass::Overwrite
+        );
         assert_eq!(e.classify_shell("rm -rf build").0, RiskClass::Overwrite);
-        assert_eq!(e.classify_shell("cp src.txt dst.txt").0, RiskClass::Overwrite);
+        assert_eq!(
+            e.classify_shell("cp src.txt dst.txt").0,
+            RiskClass::Overwrite
+        );
         assert_eq!(e.classify_shell("cat .env").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat .env.production").0, RiskClass::CredentialAccess);
+        assert_eq!(
+            e.classify_shell("cat .env.production").0,
+            RiskClass::CredentialAccess
+        );
         assert_eq!(e.classify_shell("cat .env.example").0, RiskClass::ShellRead);
-        assert_eq!(e.classify_shell("cat server.pem").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat cert.p12").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat cert.pfx").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat secrets.kdbx").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat ~/.ssh/id_ed25519").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("echo x > .git/config").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("echo x > .git/hooks/pre-commit").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat .git/modules/sub").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("cat ~/.fastuse/tasks.db").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("security find-generic-password").0, RiskClass::CredentialAccess);
-        assert_eq!(e.classify_shell("curl https://example.com").0, RiskClass::Network);
+        assert_eq!(
+            e.classify_shell("cat server.pem").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat cert.p12").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat cert.pfx").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat secrets.kdbx").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat ~/.ssh/id_ed25519").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("echo x > .git/config").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("echo x > .git/hooks/pre-commit").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat .git/modules/sub").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("cat ~/.fastuse/tasks.db").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("security find-generic-password").0,
+            RiskClass::CredentialAccess
+        );
+        assert_eq!(
+            e.classify_shell("curl https://example.com").0,
+            RiskClass::Network
+        );
     }
 
     #[test]
     fn navigate_guard_and_workspace_jail() {
         let e = engine(false);
-        assert!(matches!(e.check_navigate_url("file:///etc/passwd"), Decision::Deny(_)));
-        assert!(matches!(e.check_navigate_url("chrome://settings"), Decision::Deny(_)));
-        assert!(matches!(e.check_navigate_url("javascript:alert(1)"), Decision::Deny(_)));
+        assert!(matches!(
+            e.check_navigate_url("file:///etc/passwd"),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            e.check_navigate_url("chrome://settings"),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            e.check_navigate_url("javascript:alert(1)"),
+            Decision::Deny(_)
+        ));
         assert_eq!(e.check_navigate_url("https://example.com"), Decision::Allow);
 
         assert!(PolicyEngine::canonicalize_workspace(Path::new("/")).is_err());
@@ -1036,10 +1164,9 @@ mod tests {
         }
 
         // Symlink escape test.
-        let tmp = fsutil::private_temp_dir().unwrap().join(format!(
-            "policy-jail-{}",
-            fsutil::random_hex(4).unwrap()
-        ));
+        let tmp = fsutil::private_temp_dir()
+            .unwrap()
+            .join(format!("policy-jail-{}", fsutil::random_hex(4).unwrap()));
         let ws = tmp.join("ws");
         let outside = tmp.join("outside");
         fsutil::private_dir(&ws).unwrap();
@@ -1084,10 +1211,9 @@ mod tests {
 
     #[test]
     fn file_write_resolves_symlink_and_tilde_for_overwrite_and_sensitive_ext() {
-        let tmp = fsutil::private_temp_dir().unwrap().join(format!(
-            "policy-fw-{}",
-            fsutil::random_hex(4).unwrap()
-        ));
+        let tmp = fsutil::private_temp_dir()
+            .unwrap()
+            .join(format!("policy-fw-{}", fsutil::random_hex(4).unwrap()));
         let ws = tmp.join("ws");
         fsutil::private_dir(&ws).unwrap();
         let existing = ws.join("existing.txt");
@@ -1103,13 +1229,21 @@ mod tests {
         );
         // Existing file triggers Overwrite even with --approve-tools.
         assert_eq!(
-            e_auto.evaluate("file_write", &json!({"path": existing.to_string_lossy()}), false),
+            e_auto.evaluate(
+                "file_write",
+                &json!({"path": existing.to_string_lossy()}),
+                false
+            ),
             Decision::RequireApproval(RiskClass::Overwrite)
         );
         // Sensitive extensions denied even inside workspace.
         for name in [".env", "priv.pem", "bundle.p12", "bundle.pfx", "vault.kdbx"] {
             assert!(matches!(
-                e_auto.evaluate("file_write", &json!({"path": ws.join(name).to_string_lossy()}), false),
+                e_auto.evaluate(
+                    "file_write",
+                    &json!({"path": ws.join(name).to_string_lossy()}),
+                    false
+                ),
                 Decision::Deny(_)
             ));
         }
@@ -1119,7 +1253,11 @@ mod tests {
             let link = ws.join("alias.txt");
             std::os::unix::fs::symlink(&existing, &link).unwrap();
             assert_eq!(
-                e_auto.evaluate("file_write", &json!({"path": link.to_string_lossy()}), false),
+                e_auto.evaluate(
+                    "file_write",
+                    &json!({"path": link.to_string_lossy()}),
+                    false
+                ),
                 Decision::RequireApproval(RiskClass::Overwrite)
             );
             // Also verify `~/` expansion resolves to real existing path when HOME points to tmp.

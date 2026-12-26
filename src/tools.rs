@@ -207,16 +207,18 @@ mod tests {
         assert!(!names.contains(&"guide_show"));
         assert!(!names.contains(&"guide_clear"));
         for tool in list {
-            assert!(tool["description"].as_str().map_or(false, |d| !d.is_empty()));
+            assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
         let coord = list.iter().find(|x| x["name"] == "coordinate").unwrap();
-        let kinds = coord["inputSchema"]["properties"]["stages"]["items"]["properties"]["kind"]["enum"]
+        let kinds = coord["inputSchema"]["properties"]["stages"]["items"]["properties"]["kind"]
+            ["enum"]
             .as_array()
             .unwrap();
         assert!(kinds.iter().any(|k| k == "terminal"));
         for name in ["act", "browser_act"] {
-            let props = &list.iter().find(|x| x["name"] == name).unwrap()["inputSchema"]["properties"];
+            let props =
+                &list.iter().find(|x| x["name"] == name).unwrap()["inputSchema"]["properties"];
             assert!(props.get("state_id").is_some());
             assert!(props.get("idempotency_key").is_some());
             assert!(props.get("task_id").is_some());
@@ -228,11 +230,16 @@ mod tests {
         let t = tools();
         let list = t["tools"].as_array().unwrap();
         let task = list.iter().find(|x| x["name"] == "task").unwrap();
-        let actions = task["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        let actions = task["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
         assert!(!actions.iter().any(|v| v == "respond"));
         let props = task["inputSchema"]["properties"].as_object().unwrap();
         for forbidden in ["approval_id", "decision", "approve_tools"] {
-            assert!(!props.contains_key(forbidden), "task schema leaked `{forbidden}`");
+            assert!(
+                !props.contains_key(forbidden),
+                "task schema leaked `{forbidden}`"
+            );
         }
         assert!(task["description"].as_str().unwrap().contains("loopback"));
         let serialized = serde_json::to_string(&t).unwrap();
@@ -247,7 +254,10 @@ mod tests {
 
     #[test]
     fn base_tools_exclude_delegate() {
-        let names: Vec<String> = base_tools().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+        let names: Vec<String> = base_tools()
+            .iter()
+            .map(|x| x["name"].as_str().unwrap().to_string())
+            .collect();
         assert!(!names.contains(&"delegate".to_string()));
     }
 

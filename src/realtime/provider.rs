@@ -47,7 +47,12 @@ pub trait RealtimeProvider: Send {
     fn sample_rate(&self) -> u32;
     fn send_audio(&mut self, pcm: &[i16]) -> Result<(), String>;
     fn send_context_delta(&mut self, text: &str, image_jpeg: Option<&[u8]>) -> Result<(), String>;
-    fn send_tool_result(&mut self, call_id: &str, name: &str, result_json: &Value) -> Result<(), String>;
+    fn send_tool_result(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        result_json: &Value,
+    ) -> Result<(), String>;
     fn cancel_response(&mut self, item_id: Option<&str>, audio_end_ms: u64) -> Result<(), String>;
     fn poll_events(&mut self, timeout: Duration) -> Result<Vec<ProviderEvent>, String>;
     fn close(&mut self) -> Result<(), String>;

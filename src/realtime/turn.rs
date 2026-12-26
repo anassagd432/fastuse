@@ -16,6 +16,7 @@ pub enum ToolDispatchState {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct DispatchedTool {
     pub call_id: String,
     pub epoch: u64,
@@ -24,6 +25,7 @@ pub struct DispatchedTool {
     pub state: ToolDispatchState,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct BargeInReport {
     pub new_epoch: u64,
@@ -79,6 +81,7 @@ impl TurnEpoch {
     }
 
     /// Mint a fresh child `CancelToken` linked to `TaskControl` for a new turn.
+    #[allow(dead_code)]
     pub fn begin_turn(&self) -> (u64, CancelToken) {
         let next = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let tok = self.task_ctrl.child_token();
@@ -97,6 +100,7 @@ impl TurnEpoch {
         }
     }
 
+    #[allow(dead_code)]
     pub fn active_item_id(&self) -> Option<String> {
         self.active_item_id.lock().ok().and_then(|g| g.clone())
     }
@@ -106,7 +110,7 @@ impl TurnEpoch {
         epoch: u64,
         req_id: String,
         token: CancelToken,
-        on_cancel: Option<Box<dyn Fn(&str) + Send>>,
+        on_cancel: Option<crate::control::CancelHook>,
     ) -> bool {
         if epoch != self.current_epoch() {
             token.cancel("stale turn epoch");
@@ -156,6 +160,7 @@ impl TurnEpoch {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tool_state(&self, call_id: &str) -> Option<ToolDispatchState> {
         self.dispatched
             .lock()
@@ -183,7 +188,10 @@ impl TurnEpoch {
     }
 
     pub fn pending_confirm_card(&self) -> Option<String> {
-        self.pending_confirm_card.lock().ok().and_then(|g| g.clone())
+        self.pending_confirm_card
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Execute strict barge-in sequence targeting `<150 ms` total:
@@ -271,6 +279,7 @@ impl TurnEpoch {
 }
 
 /// Short spoken approval code challenge for non-overwrite voice approvals.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ApprovalChallenge {
     pub approval_id: String,
@@ -279,8 +288,13 @@ pub struct ApprovalChallenge {
     pub expires_at_ms: u64,
 }
 
+#[allow(dead_code)]
 impl ApprovalChallenge {
-    pub fn generate(approval_id: impl Into<String>, is_overwrite: bool, expires_at_ms: u64) -> Self {
+    pub fn generate(
+        approval_id: impl Into<String>,
+        is_overwrite: bool,
+        expires_at_ms: u64,
+    ) -> Self {
         let hex = crate::fsutil::random_hex(3).unwrap_or_else(|_| "a7c9e1".into());
         Self {
             approval_id: approval_id.into(),
@@ -297,6 +311,7 @@ impl ApprovalChallenge {
 /// - `is_overwrite == true` is **card-click-only** — voice NEVER approves overwrites.
 /// - Requires active PTT/mic session (never ambient speakers).
 /// - Loose `"yes"` / `"approve"` / `"ok"` NEVER approves without the matching challenge code.
+#[allow(dead_code)]
 pub fn evaluate_voice_approval(
     challenge: &ApprovalChallenge,
     transcript: &str,
@@ -375,8 +390,16 @@ mod tests {
         assert!(stopped_audio && cleared_guide);
         assert_eq!(cancelled_item.as_deref(), Some("item-42"));
         assert_eq!(cancelled_ms, 320);
-        assert!(report.audio_stop_ms < 15.0, "audio_stop_ms={}", report.audio_stop_ms);
-        assert!(report.guide_clear_ms < 30.0, "guide_clear_ms={}", report.guide_clear_ms);
+        assert!(
+            report.audio_stop_ms < 15.0,
+            "audio_stop_ms={}",
+            report.audio_stop_ms
+        );
+        assert!(
+            report.guide_clear_ms < 30.0,
+            "guide_clear_ms={}",
+            report.guide_clear_ms
+        );
         assert!(
             report.provider_cancel_ms < 50.0,
             "provider_cancel_ms={}",
@@ -387,14 +410,20 @@ mod tests {
         // Stale epoch tool dropped, dispatched mutating tool marked AMBIGUOUS (never replayed!).
         assert!(!turn.should_dispatch_tool(ep1));
         assert!(turn.should_dispatch_tool(report.new_epoch));
-        assert_eq!(turn.tool_state("call-mut"), Some(ToolDispatchState::Ambiguous));
+        assert_eq!(
+            turn.tool_state("call-mut"),
+            Some(ToolDispatchState::Ambiguous)
+        );
         assert_eq!(report.marked_ambiguous, vec!["call-mut"]);
         assert!(tok1.is_cancelled());
         assert!(req_cancelled.load(Ordering::SeqCst));
 
         // ConfirmCard preserved across passive barge-in; parent TaskControl NOT cancelled!
         assert!(report.preserved_confirm_card);
-        assert_eq!(turn.pending_confirm_card().as_deref(), Some("card-overwrite-9"));
+        assert_eq!(
+            turn.pending_confirm_card().as_deref(),
+            Some("card-overwrite-9")
+        );
         assert!(!ctrl.token().is_cancelled());
 
         // Parent TaskControl stop DOES cancel active child turn token.
@@ -421,12 +450,9 @@ mod tests {
             expires_at_ms: now + 30_000,
         };
         assert!(evaluate_voice_approval(&normal, "approve 7B2C", false, now).is_err());
-        assert_eq!(evaluate_voice_approval(&normal, "yes", true, now).unwrap(), false);
-        assert_eq!(evaluate_voice_approval(&normal, "approve", true, now).unwrap(), false);
+        assert!(!evaluate_voice_approval(&normal, "yes", true, now).unwrap());
+        assert!(!evaluate_voice_approval(&normal, "approve", true, now).unwrap());
         assert!(evaluate_voice_approval(&normal, "approve 7B2C", true, now + 31_000).is_err());
-        assert_eq!(
-            evaluate_voice_approval(&normal, "approve 7b2c", true, now).unwrap(),
-            true
-        );
+        assert!(evaluate_voice_approval(&normal, "approve 7b2c", true, now).unwrap());
     }
 }

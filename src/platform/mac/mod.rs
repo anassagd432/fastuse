@@ -17,8 +17,8 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 use crate::imaging::Frame;
 use crate::platform::{
-    center_in, pick_window, resolve_in, Capabilities, CaptureTarget, ClickKind, ElementMeta, Platform,
-    TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery,
+    center_in, pick_window, resolve_in, Capabilities, CaptureTarget, ClickKind, ElementMeta,
+    Platform, TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery,
 };
 
 const SELF_INPUT_GRACE_MS: u64 = 250;
@@ -69,18 +69,30 @@ impl Platform for MacPlatform {
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
-        cg::list(std::process::id()).into_iter().map(|w| w.info).collect()
+        cg::list(std::process::id())
+            .into_iter()
+            .map(|w| w.info)
+            .collect()
     }
 
     fn exe_name(&self, pid: u32) -> String {
-        cg::list(std::process::id()).into_iter().find(|w| w.info.pid == pid).map(|w| w.owner).unwrap_or_default()
+        cg::list(std::process::id())
+            .into_iter()
+            .find(|w| w.info.pid == pid)
+            .map(|w| w.owner)
+            .unwrap_or_default()
     }
 
     fn find_window(&self, q: &WindowQuery) -> Option<WindowInfo> {
         pick_window(self.list_windows(), q)
     }
 
-    fn read_tree(&mut self, w: &WindowInfo, max_elements: usize, max_depth: usize) -> Result<TreeRead, String> {
+    fn read_tree(
+        &mut self,
+        w: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Result<TreeRead, String> {
         let t0 = Instant::now();
         let win = ax::find_window(w.pid as i32, w.rect)?;
         let build_us = t0.elapsed().as_micros();
@@ -123,13 +135,18 @@ impl Platform for MacPlatform {
     fn click_element(&mut self, i: usize) -> Result<String, String> {
         let center = self.element_center(i);
         let pid = self.last_pid;
-        let el = self.elements.get(i).ok_or_else(|| format!("no element [{i}] in snapshot"))?;
+        let el = self
+            .elements
+            .get(i)
+            .ok_or_else(|| format!("no element [{i}] in snapshot"))?;
         match ax::press(el) {
             Ok(how) => Ok(how.to_string()),
             Err(e) => {
                 if pid != 0 {
                     if let Some((cx, cy)) = center {
-                        if let Ok(how) = cg::click_point(pid as i32, cx, cy, ClickKind::Single, false) {
+                        if let Ok(how) =
+                            cg::click_point(pid as i32, cx, cy, ClickKind::Single, false)
+                        {
                             return Ok(format!("{how} (AX fallback)"));
                         }
                     }
@@ -140,20 +157,43 @@ impl Platform for MacPlatform {
     }
 
     fn set_value(&mut self, i: usize, value: &str) -> Result<(), String> {
-        let el = self.elements.get(i).ok_or_else(|| format!("no element [{i}] in snapshot"))?;
+        let el = self
+            .elements
+            .get(i)
+            .ok_or_else(|| format!("no element [{i}] in snapshot"))?;
         ax::set_value(el, value)
     }
 
-    fn type_text(&mut self, w: Option<&WindowInfo>, el: Option<usize>, text: &str, foreground: bool) -> Result<String, String> {
+    fn type_text(
+        &mut self,
+        w: Option<&WindowInfo>,
+        el: Option<usize>,
+        text: &str,
+        foreground: bool,
+    ) -> Result<String, String> {
         if let Some(e) = el.and_then(|i| self.elements.get(i)) {
             ax::focus(e);
         }
-        let pid = w.map(|w| w.pid).or(if self.last_pid != 0 { Some(self.last_pid) } else { None }).ok_or("type_text needs a window")?;
+        let pid = w
+            .map(|w| w.pid)
+            .or(if self.last_pid != 0 {
+                Some(self.last_pid)
+            } else {
+                None
+            })
+            .ok_or("type_text needs a window")?;
         if foreground && !raise_pid(pid) {
             return Err("could not activate the target app for foreground typing".into());
         }
         let n = cg::type_text(pid as i32, text, foreground);
-        Ok(format!("type_text {n} chars via CGEvent ({})", if foreground { "foreground" } else { "background" }))
+        Ok(format!(
+            "type_text {n} chars via CGEvent ({})",
+            if foreground {
+                "foreground"
+            } else {
+                "background"
+            }
+        ))
     }
 
     fn press_key(&mut self, w: &WindowInfo, key: &str) -> Result<String, String> {
@@ -165,17 +205,39 @@ impl Platform for MacPlatform {
     fn hotkey(&mut self, w: &WindowInfo, keys: &str) -> Result<String, String> {
         let fg = raise_pid(w.pid);
         cg::hotkey(w.pid as i32, keys, fg)?;
-        Ok(format!("hotkey {keys} via CGEvent ({})", if fg { "foreground" } else { "background" }))
+        Ok(format!(
+            "hotkey {keys} via CGEvent ({})",
+            if fg { "foreground" } else { "background" }
+        ))
     }
 
-    fn click_point(&mut self, w: &WindowInfo, x: i32, y: i32, kind: ClickKind, foreground: bool) -> Result<String, String> {
+    fn click_point(
+        &mut self,
+        w: &WindowInfo,
+        x: i32,
+        y: i32,
+        kind: ClickKind,
+        foreground: bool,
+    ) -> Result<String, String> {
         if foreground && !raise_pid(w.pid) {
             return Err("could not activate the target app for foreground click".into());
         }
-        cg::click_point(w.pid as i32, w.rect.left + x, w.rect.top + y, kind, foreground)
+        cg::click_point(
+            w.pid as i32,
+            w.rect.left + x,
+            w.rect.top + y,
+            kind,
+            foreground,
+        )
     }
 
-    fn scroll(&mut self, w: &WindowInfo, _el: Option<usize>, direction: &str, amount: i32) -> Result<String, String> {
+    fn scroll(
+        &mut self,
+        w: &WindowInfo,
+        _el: Option<usize>,
+        direction: &str,
+        amount: i32,
+    ) -> Result<String, String> {
         cg::scroll(w.pid as i32, direction, amount)
     }
 
@@ -201,7 +263,12 @@ impl Platform for MacPlatform {
 
     fn takeover_snapshot(&self, expected_fg_window: Option<i64>) -> TakeoverSnapshot {
         let fg_pid = expected_fg_window
-            .and_then(|wid| cg::list(std::process::id()).into_iter().find(|w| w.info.id == wid).map(|w| w.info.pid as isize))
+            .and_then(|wid| {
+                cg::list(std::process::id())
+                    .into_iter()
+                    .find(|w| w.info.id == wid)
+                    .map(|w| w.info.pid as isize)
+            })
             .or_else(|| expected_fg_window.and_then(|_| cg::frontmost_pid().map(|p| p as isize)));
         TakeoverSnapshot {
             input_tick: self.elapsed_ms().max(1),
@@ -249,20 +316,37 @@ impl Platform for MacPlatform {
     fn doctor(&self) -> String {
         let ax_ok = ax::trusted();
         let sr_ok = unsafe { cg::CGPreflightScreenCaptureAccess() };
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into());
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "?".into());
         let wins = cg::list(std::process::id());
         let titled = wins.iter().filter(|w| w.info.title.contains(" — ")).count();
         let mut s = String::new();
-        s += &format!("fastuse {} on macOS\nbinary: {exe}\n\n", env!("CARGO_PKG_VERSION"));
+        s += &format!(
+            "fastuse {} on macOS\nbinary: {exe}\n\n",
+            env!("CARGO_PKG_VERSION")
+        );
         s += &format!(
             "Accessibility:    {}\n",
-            if ax_ok { "granted" } else { "NOT granted: needed to read and press elements" }
+            if ax_ok {
+                "granted"
+            } else {
+                "NOT granted: needed to read and press elements"
+            }
         );
         s += &format!(
             "Screen Recording: {}\n",
-            if sr_ok { "granted" } else { "NOT granted: window titles stay hidden (app names still work); screenshots need it" }
+            if sr_ok {
+                "granted"
+            } else {
+                "NOT granted: window titles stay hidden (app names still work); screenshots need it"
+            }
         );
-        s += &format!("Visible windows:  {} ({} with titles)\n\n", wins.len(), titled);
+        s += &format!(
+            "Visible windows:  {} ({} with titles)\n\n",
+            wins.len(),
+            titled
+        );
         if !ax_ok || !sr_ok {
             s += "macOS attaches these permissions to the app that LAUNCHED fastuse (Terminal, iTerm,\n";
             s += "Antigravity, or agy's host app), not to fastuse itself. Open System Settings > Privacy &\n";

@@ -18,17 +18,25 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
     }
     let n = u32::from_ne_bytes(len) as usize;
     if n > MAX_FROM_BROWSER {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "native message too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native message too large",
+        ));
     }
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
-    serde_json::from_slice(&buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    serde_json::from_slice(&buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 pub fn write_frame(w: &mut impl Write, v: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(v).map_err(io::Error::other)?;
     if body.len() > MAX_TO_BROWSER {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "message to the browser exceeds 1 MB"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message to the browser exceeds 1 MB",
+        ));
     }
     w.write_all(&(body.len() as u32).to_ne_bytes())?;
     w.write_all(&body)?;

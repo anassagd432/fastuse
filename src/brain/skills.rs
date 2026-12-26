@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::store::{SkillStatRecord, TaskStore};
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Skill {
     pub name: String,
@@ -134,7 +135,9 @@ fn builtin_skills() -> Vec<Skill> {
             description: "Inspect repository status in the sandboxed terminal.".into(),
             trigger_keywords: vec!["check git status".into(), "run git status".into()],
             surface: "terminal".into(),
-            steps: vec![json!({"tool": "terminal", "args": {"action": "exec", "command": "git status -s"}})],
+            steps: vec![
+                json!({"tool": "terminal", "args": {"action": "exec", "command": "git status -s"}}),
+            ],
             builtin: true,
         },
     ]
@@ -178,10 +181,12 @@ impl SkillRegistry {
         Self { skills }
     }
 
+    #[allow(dead_code)]
     pub fn list(&self) -> &[Skill] {
         &self.skills
     }
 
+    #[allow(dead_code)]
     pub fn get(&self, name: &str) -> Option<&Skill> {
         self.skills.iter().find(|s| s.name == name)
     }
@@ -201,6 +206,7 @@ impl SkillRegistry {
         store.record_skill_result(skill_name, succeeded, elapsed_ms, crate::fsutil::now_ms())
     }
 
+    #[allow(dead_code)]
     pub fn get_stat(
         &self,
         store: &dyn TaskStore,
@@ -244,11 +250,13 @@ mod tests {
         assert!(reg.get("open_docs").is_some());
         assert!(reg.get("evil_skill").is_none());
         assert_eq!(
-            reg.match_deterministic("please open rust docs").map(|s| s.name.as_str()),
+            reg.match_deterministic("please open rust docs")
+                .map(|s| s.name.as_str()),
             Some("open_docs")
         );
         assert_eq!(
-            reg.match_deterministic("workflow:git_status").map(|s| s.name.as_str()),
+            reg.match_deterministic("workflow:git_status")
+                .map(|s| s.name.as_str()),
             Some("git_status")
         );
 

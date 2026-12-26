@@ -18,6 +18,7 @@ pub struct PcmRing {
     dropped: AtomicU64,
 }
 
+#[allow(dead_code)]
 impl PcmRing {
     /// Create a ring buffer capped strictly at `MAX_RING_BYTES` (256 KB).
     /// Rounds down to the nearest power of two >= 2 if not already a power of two.
@@ -29,7 +30,10 @@ impl PcmRing {
         } else {
             (clamped / 2).next_power_of_two().max(2)
         };
-        let buf = (0..cap).map(|_| AtomicI16::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let buf = (0..cap)
+            .map(|_| AtomicI16::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             buf,
             cap,
@@ -132,11 +136,13 @@ pub struct MockAudioDuplex {
     input_ring: PcmRing,
     playback_ring: PcmRing,
     played_samples: u64,
+    #[allow(dead_code)]
     pub captured_playback: Vec<i16>,
     pub flush_count: usize,
     pub simulated_flush_delay: Duration,
 }
 
+#[allow(dead_code)]
 impl MockAudioDuplex {
     pub fn new(sample_rate: u32) -> Self {
         Self {
@@ -260,6 +266,7 @@ impl Vad {
         self.in_speech
     }
 
+    #[allow(dead_code)]
     pub fn frame_samples(&self) -> usize {
         self.frame_samples
     }
@@ -322,7 +329,11 @@ impl Vad {
             } else {
                 self.speech_frames = 0;
                 // Adaptive noise floor update only on non-speech frames.
-                let alpha = if rms < self.noise_floor_rms { 0.12 } else { 0.02 };
+                let alpha = if rms < self.noise_floor_rms {
+                    0.12
+                } else {
+                    0.02
+                };
                 self.noise_floor_rms =
                     (self.noise_floor_rms * (1.0 - alpha) + rms * alpha).clamp(0.002, 0.08);
             }
@@ -612,11 +623,7 @@ pub mod mac_audio {
         }
     }
 
-    extern "C" fn output_cb(
-        user_data: *mut c_void,
-        aq: AudioQueueRef,
-        buf: *mut AudioQueueBuffer,
-    ) {
+    extern "C" fn output_cb(user_data: *mut c_void, aq: AudioQueueRef, buf: *mut AudioQueueBuffer) {
         if user_data.is_null() || buf.is_null() {
             return;
         }
@@ -874,7 +881,10 @@ pub mod mac_audio {
     }
 
     /// Push-to-talk 16 kHz mono PCM16 capture via macOS AudioQueue (used by `src/voice.rs`).
-    pub fn capture_macos_ptt(max_seconds: u64, cancel: &Arc<AtomicBool>) -> Result<Vec<i16>, String> {
+    pub fn capture_macos_ptt(
+        max_seconds: u64,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<i16>, String> {
         use std::io::BufRead;
         let max_s = max_seconds.clamp(1, 30);
         let mut dev = MacAudioQueueDuplex::new(16_000);
@@ -985,7 +995,10 @@ mod tests {
 
         // Remaining 360 ms silence ends utterance.
         let rest_gap = vec![0i16; (sr as usize * 360) / 1000];
-        assert_eq!(vad.process_samples(&rest_gap, false), vec![VadEvent::SpeechEnd]);
+        assert_eq!(
+            vad.process_samples(&rest_gap, false),
+            vec![VadEvent::SpeechEnd]
+        );
         assert!(!vad.is_speaking());
 
         // Quiet speaker echo (~0.03 RMS) is ducked while playback is active.

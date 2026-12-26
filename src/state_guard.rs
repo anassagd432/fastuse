@@ -60,15 +60,9 @@ impl TargetKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateError {
     Malformed(String),
-    WrongTarget {
-        expected: TargetKey,
-        got: TargetKey,
-    },
+    WrongTarget { expected: TargetKey, got: TargetKey },
     UnknownTarget(TargetKey),
-    Stale {
-        expected_seq: u64,
-        got_seq: u64,
-    },
+    Stale { expected_seq: u64, got_seq: u64 },
 }
 
 impl std::fmt::Display for StateError {
@@ -76,13 +70,21 @@ impl std::fmt::Display for StateError {
         match self {
             StateError::Malformed(s) => write!(f, "malformed state_id '{s}'"),
             StateError::WrongTarget { expected, got } => {
-                write!(f, "state_id target mismatch: expected {expected:?}, got {got:?}")
+                write!(
+                    f,
+                    "state_id target mismatch: expected {expected:?}, got {got:?}"
+                )
             }
-            StateError::UnknownTarget(t) => write!(f, "no snapshot recorded (or evicted) for {t:?}"),
+            StateError::UnknownTarget(t) => {
+                write!(f, "no snapshot recorded (or evicted) for {t:?}")
+            }
             StateError::Stale {
                 expected_seq,
                 got_seq,
-            } => write!(f, "stale state_id: expected seq {expected_seq}, got {got_seq}"),
+            } => write!(
+                f,
+                "stale state_id: expected seq {expected_seq}, got {got_seq}"
+            ),
         }
     }
 }
@@ -160,6 +162,7 @@ impl StateGuard {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn current_fingerprint(&self, target: TargetKey) -> Option<&str> {
         self.entries
             .iter()
@@ -167,10 +170,12 @@ impl StateGuard {
             .and_then(|e| e.fingerprint.as_deref())
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -208,10 +213,15 @@ pub fn request_sha256(tool: &str, target: Option<&str>, args: &Value) -> String 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdempotencyCheck {
     Acquired,
-    Replay { response_json: Option<String> },
+    Replay {
+        response_json: Option<String>,
+    },
     InFlight,
     Ambiguous,
-    Conflict { existing_sha256: String, new_sha256: String },
+    Conflict {
+        existing_sha256: String,
+        new_sha256: String,
+    },
 }
 
 /// Atomically acquire an idempotency slot before dispatching a side-effecting step.
@@ -241,7 +251,9 @@ pub fn begin_idempotent(
         return Ok(IdempotencyCheck::Acquired);
     }
     let Some(existing) = store.get_idempotency(idem_key)? else {
-        return Err(format!("idempotency key '{idem_key}' vanished during check"));
+        return Err(format!(
+            "idempotency key '{idem_key}' vanished during check"
+        ));
     };
     if existing.request_sha256 != req_sha256 {
         return Ok(IdempotencyCheck::Conflict {
@@ -298,7 +310,10 @@ mod tests {
         assert_eq!(id_w1_b, "d-w101-s2");
         assert!(matches!(
             guard.check_state_id(w1, &id_w1_a),
-            Err(StateError::Stale { expected_seq: 2, got_seq: 1 })
+            Err(StateError::Stale {
+                expected_seq: 2,
+                got_seq: 1
+            })
         ));
 
         // Insert 15 more distinct windows (total 17) -> oldest target (`t1`) evicted.
@@ -321,33 +336,93 @@ mod tests {
         assert_eq!(d1, d2);
 
         assert_eq!(
-            begin_idempotent(&store, "ik-1", None, Some("b-t1-s1"), "browser_act", &d1, 10).unwrap(),
+            begin_idempotent(
+                &store,
+                "ik-1",
+                None,
+                Some("b-t1-s1"),
+                "browser_act",
+                &d1,
+                10
+            )
+            .unwrap(),
             IdempotencyCheck::Acquired
         );
         // Same key while in flight -> InFlight (do NOT replay).
         assert_eq!(
-            begin_idempotent(&store, "ik-1", None, Some("b-t1-s1"), "browser_act", &d1, 11).unwrap(),
+            begin_idempotent(
+                &store,
+                "ik-1",
+                None,
+                Some("b-t1-s1"),
+                "browser_act",
+                &d1,
+                11
+            )
+            .unwrap(),
             IdempotencyCheck::InFlight
         );
         // Same key with different body -> Conflict.
         let d_other = request_sha256("browser_act", Some("b-t1-s1"), &json!({"a": 999}));
         assert!(matches!(
-            begin_idempotent(&store, "ik-1", None, Some("b-t1-s1"), "browser_act", &d_other, 12).unwrap(),
+            begin_idempotent(
+                &store,
+                "ik-1",
+                None,
+                Some("b-t1-s1"),
+                "browser_act",
+                &d_other,
+                12
+            )
+            .unwrap(),
             IdempotencyCheck::Conflict { .. }
         ));
         // Mark ambiguous -> Ambiguous (never auto-replayed).
         finish_idempotent(&store, "ik-1", IdempotencyState::Ambiguous, None, 13).unwrap();
         assert_eq!(
-            begin_idempotent(&store, "ik-1", None, Some("b-t1-s1"), "browser_act", &d1, 14).unwrap(),
+            begin_idempotent(
+                &store,
+                "ik-1",
+                None,
+                Some("b-t1-s1"),
+                "browser_act",
+                &d1,
+                14
+            )
+            .unwrap(),
             IdempotencyCheck::Ambiguous
         );
 
         // Succeeded row replays stored response.
-        begin_idempotent(&store, "ik-2", None, Some("b-t1-s1"), "browser_act", &d1, 20).unwrap();
-        finish_idempotent(&store, "ik-2", IdempotencyState::Succeeded, Some("{\"ok\":true}"), 21)
-            .unwrap();
+        begin_idempotent(
+            &store,
+            "ik-2",
+            None,
+            Some("b-t1-s1"),
+            "browser_act",
+            &d1,
+            20,
+        )
+        .unwrap();
+        finish_idempotent(
+            &store,
+            "ik-2",
+            IdempotencyState::Succeeded,
+            Some("{\"ok\":true}"),
+            21,
+        )
+        .unwrap();
         assert_eq!(
-            begin_idempotent(&store, "ik-2", None, Some("b-t1-s1"), "browser_act", &d1, 22).unwrap(),
+            begin_idempotent(
+                &store,
+                "ik-2",
+                None,
+                Some("b-t1-s1"),
+                "browser_act",
+                &d1,
+                22
+            )
+            .unwrap(),
             IdempotencyCheck::Replay {
                 response_json: Some("{\"ok\":true}".into())
             }

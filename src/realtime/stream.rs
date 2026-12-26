@@ -116,14 +116,21 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Downscale BGRA to `<= MAX_VISUAL_DIM` (768 px) and encode JPEG at `q=50`.
-pub fn encode_visual_jpeg(bgra: &[u8], w: usize, h: usize) -> Result<(Vec<u8>, usize, usize), String> {
+pub fn encode_visual_jpeg(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<(Vec<u8>, usize, usize), String> {
     if w == 0 || h == 0 || bgra.len() < w * h * 4 {
         return Err("invalid BGRA frame dimensions".into());
     }
     let big = w.max(h);
     let (ow, oh) = if big > MAX_VISUAL_DIM {
         let s = MAX_VISUAL_DIM as f32 / big as f32;
-        (((w as f32 * s) as usize).max(1), ((h as f32 * s) as usize).max(1))
+        (
+            ((w as f32 * s) as usize).max(1),
+            ((h as f32 * s) as usize).max(1),
+        )
     } else {
         (w, h)
     };
@@ -242,12 +249,22 @@ mod tests {
         assert!(d1.image_jpeg.is_none());
 
         let d2 = st
-            .next_delta("[1] Button: Save\n[2] Text: Ready", None, false, t0 + Duration::from_secs(5))
+            .next_delta(
+                "[1] Button: Save\n[2] Text: Ready",
+                None,
+                false,
+                t0 + Duration::from_secs(5),
+            )
             .unwrap();
         assert!(d2.is_none());
 
         let d3 = st
-            .next_delta("[1] Button: Save\n[2] Text: Saved!", None, false, t0 + Duration::from_secs(6))
+            .next_delta(
+                "[1] Button: Save\n[2] Text: Saved!",
+                None,
+                false,
+                t0 + Duration::from_secs(6),
+            )
             .unwrap()
             .unwrap();
         let txt = d3.tree_delta.unwrap();
@@ -305,19 +322,34 @@ mod tests {
         // Second frame 1 s later is throttled (<= 0.5 fps).
         let f2 = solid_bgra(1600, 1000, 220, 220, 220);
         let d2 = st
-            .next_delta("root", Some((&f2, 1600, 1000)), true, t0 + Duration::from_millis(1000))
+            .next_delta(
+                "root",
+                Some((&f2, 1600, 1000)),
+                true,
+                t0 + Duration::from_millis(1000),
+            )
             .unwrap();
         assert!(d2.is_none());
 
         // Identical frame after 2 s is suppressed by MAE gate.
         let d3 = st
-            .next_delta("root", Some((&f1, 1600, 1000)), true, t0 + Duration::from_millis(2500))
+            .next_delta(
+                "root",
+                Some((&f1, 1600, 1000)),
+                true,
+                t0 + Duration::from_millis(2500),
+            )
             .unwrap();
         assert!(d3.is_none());
 
         // Changed frame after 2.5 s fires.
         let d4 = st
-            .next_delta("root", Some((&f2, 1600, 1000)), true, t0 + Duration::from_millis(2500))
+            .next_delta(
+                "root",
+                Some((&f2, 1600, 1000)),
+                true,
+                t0 + Duration::from_millis(2500),
+            )
             .unwrap()
             .unwrap();
         assert!(d4.image_jpeg.is_some());

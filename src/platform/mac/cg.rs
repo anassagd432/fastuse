@@ -15,7 +15,9 @@ use core_foundation::string::CFString;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFGetTypeID, CFRelease};
 use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
-use core_foundation_sys::number::{kCFNumberFloat64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef};
+use core_foundation_sys::number::{
+    kCFNumberFloat64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+};
 use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
 
 use crate::imaging::Frame;
@@ -32,14 +34,34 @@ struct CGPoint {
 extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
     pub fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGEventCreateKeyboardEvent(source: *const c_void, virtual_key: u16, key_down: bool) -> *mut c_void;
-    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, string_length: usize, unicode_string: *const u16);
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *mut c_void,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventPostToPid(pid: i32, event: *mut c_void);
     fn CGEventPost(tap: u32, event: *mut c_void);
-    fn CGEventCreateMouseEvent(source: *const c_void, mouse_type: u32, mouse_cursor_position: CGPoint, mouse_button: u32) -> *mut c_void;
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> *mut c_void;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-    fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> *mut c_void;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> *mut c_void;
     fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
     fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
 }
@@ -54,7 +76,12 @@ const K_VK_ESCAPE: u16 = 53;
 
 /// Seconds since the last physical HID input event (keyboard, mouse, or trackpad).
 pub fn seconds_since_last_user_input() -> f64 {
-    unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, K_CG_ANY_INPUT_EVENT_TYPE) }
+    unsafe {
+        CGEventSourceSecondsSinceLastEventType(
+            K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
+            K_CG_ANY_INPUT_EVENT_TYPE,
+        )
+    }
 }
 
 /// True if the Escape key is currently physically pressed.
@@ -99,7 +126,11 @@ unsafe fn num(v: *const c_void) -> Option<f64> {
         return None;
     }
     let mut out = 0f64;
-    if CFNumberGetValue(v as CFNumberRef, kCFNumberFloat64Type, &mut out as *mut f64 as *mut c_void) {
+    if CFNumberGetValue(
+        v as CFNumberRef,
+        kCFNumberFloat64Type,
+        &mut out as *mut f64 as *mut c_void,
+    ) {
         Some(out)
     } else {
         None
@@ -126,10 +157,15 @@ pub fn list(self_pid: u32) -> Vec<Win> {
             if d.is_null() {
                 continue;
             }
-            if num(get(d, "kCGWindowLayer")).map_or(true, |l| l != 0.0) {
+            if num(get(d, "kCGWindowLayer")).is_none_or(|l| l != 0.0) {
                 continue;
             }
-            let (Some(id), Some(pid)) = (num(get(d, "kCGWindowNumber")), num(get(d, "kCGWindowOwnerPID"))) else { continue };
+            let (Some(id), Some(pid)) = (
+                num(get(d, "kCGWindowNumber")),
+                num(get(d, "kCGWindowOwnerPID")),
+            ) else {
+                continue;
+            };
             if pid as u32 == self_pid {
                 continue;
             }
@@ -137,8 +173,14 @@ pub fn list(self_pid: u32) -> Vec<Win> {
             if b.is_null() {
                 continue;
             }
-            let (x, y) = (num(get(b, "X")).unwrap_or(0.0), num(get(b, "Y")).unwrap_or(0.0));
-            let (w, h) = (num(get(b, "Width")).unwrap_or(0.0), num(get(b, "Height")).unwrap_or(0.0));
+            let (x, y) = (
+                num(get(b, "X")).unwrap_or(0.0),
+                num(get(b, "Y")).unwrap_or(0.0),
+            );
+            let (w, h) = (
+                num(get(b, "Width")).unwrap_or(0.0),
+                num(get(b, "Height")).unwrap_or(0.0),
+            );
             if w < 1.0 || h < 1.0 {
                 continue;
             }
@@ -154,7 +196,12 @@ pub fn list(self_pid: u32) -> Vec<Win> {
                     id: id as i64,
                     pid: pid as u32,
                     title,
-                    rect: Rect { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 },
+                    rect: Rect {
+                        left: x as i32,
+                        top: y as i32,
+                        right: (x + w) as i32,
+                        bottom: (y + h) as i32,
+                    },
                     minimized: false,
                 },
                 owner,
@@ -316,7 +363,11 @@ pub fn type_text(pid: i32, text: &str, foreground: bool) -> usize {
 }
 
 pub fn hotkey(pid: i32, keys: &str, foreground: bool) -> Result<(), String> {
-    let parts: Vec<&str> = keys.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = keys
+        .split('+')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return Err("empty hotkey".into());
     }
@@ -329,7 +380,8 @@ pub fn hotkey(pid: i32, keys: &str, foreground: bool) -> Result<(), String> {
             "alt" | "option" | "opt" => flags |= FLAG_ALT,
             "ctrl" | "control" => flags |= FLAG_CTRL,
             other => {
-                main_vk = Some(vk(other).ok_or_else(|| format!("unknown key '{other}' in '{keys}'"))?);
+                main_vk =
+                    Some(vk(other).ok_or_else(|| format!("unknown key '{other}' in '{keys}'"))?);
             }
         }
     }
@@ -338,15 +390,37 @@ pub fn hotkey(pid: i32, keys: &str, foreground: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn click_point(pid: i32, sx: i32, sy: i32, kind: ClickKind, foreground: bool) -> Result<String, String> {
-    let pt = CGPoint { x: sx as f64, y: sy as f64 };
+pub fn click_point(
+    pid: i32,
+    sx: i32,
+    sy: i32,
+    kind: ClickKind,
+    foreground: bool,
+) -> Result<String, String> {
+    let pt = CGPoint {
+        x: sx as f64,
+        y: sy as f64,
+    };
     let (dn, up, btn) = match kind {
-        ClickKind::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
-        _ => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+        ClickKind::Right => (
+            K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            K_CG_EVENT_RIGHT_MOUSE_UP,
+            K_CG_MOUSE_BUTTON_RIGHT,
+        ),
+        _ => (
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            K_CG_MOUSE_BUTTON_LEFT,
+        ),
     };
     let clicks = if kind == ClickKind::Double { 2 } else { 1 };
     unsafe {
-        let mv = CGEventCreateMouseEvent(ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT);
+        let mv = CGEventCreateMouseEvent(
+            ptr::null(),
+            K_CG_EVENT_MOUSE_MOVED,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
         post(pid, foreground, mv);
         for c in 1..=clicks {
             for ty in [dn, up] {
@@ -358,7 +432,11 @@ pub fn click_point(pid: i32, sx: i32, sy: i32, kind: ClickKind, foreground: bool
             }
         }
     }
-    Ok(if foreground { "CGEventPost (foreground)".into() } else { "CGEventPostToPid (background)".into() })
+    Ok(if foreground {
+        "CGEventPost (foreground)".into()
+    } else {
+        "CGEventPostToPid (background)".into()
+    })
 }
 
 pub fn scroll(pid: i32, direction: &str, amount: i32) -> Result<String, String> {
@@ -368,13 +446,20 @@ pub fn scroll(pid: i32, direction: &str, amount: i32) -> Result<String, String> 
         "down" => (-ticks, 0),
         "left" => (0, ticks),
         "right" => (0, -ticks),
-        other => return Err(format!("unknown scroll direction '{other}' (use up, down, left, right)")),
+        other => {
+            return Err(format!(
+                "unknown scroll direction '{other}' (use up, down, left, right)"
+            ))
+        }
     };
     unsafe {
-        let ev = CGEventCreateScrollWheelEvent2(ptr::null(), K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, dx, 0);
+        let ev =
+            CGEventCreateScrollWheelEvent2(ptr::null(), K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, dx, 0);
         post(pid, false, ev);
     }
-    Ok(format!("scroll {direction} {ticks} via CGEvent (background)"))
+    Ok(format!(
+        "scroll {direction} {ticks} via CGEvent (background)"
+    ))
 }
 
 static CAP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -389,9 +474,13 @@ impl TempCapture {
         let uid = unsafe { geteuid() };
         let dir = std::env::temp_dir().join(format!("fastuse-cap-u{uid}"));
         if dir.exists() {
-            let meta = fs::symlink_metadata(&dir).map_err(|e| format!("capture temp dir stat failed: {e}"))?;
+            let meta = fs::symlink_metadata(&dir)
+                .map_err(|e| format!("capture temp dir stat failed: {e}"))?;
             if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-                return Err("capture temp directory is unsafe (not owned by current user or is symlink)".into());
+                return Err(
+                    "capture temp directory is unsafe (not owned by current user or is symlink)"
+                        .into(),
+                );
             }
             if (meta.mode() & 0o777) != 0o700 {
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
@@ -404,11 +493,19 @@ impl TempCapture {
                 .map_err(|e| format!("capture temp dir create failed: {e}"))?;
         }
         let pid = std::process::id();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         for _ in 0..8 {
             let seq = CAP_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!("cap-{pid}-{seq}-{nanos}.bmp"));
-            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
                 Ok(_) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("capture temp file create failed: {e}")),
@@ -440,7 +537,10 @@ pub fn grab(t: CaptureTarget, screen_mode: bool) -> Result<Frame, String> {
                     .find(|w| w.info.id == id)
                     .ok_or("window not found for capture")?;
                 let r = w.info.rect;
-                cmd.args(["-R", &format!("{},{},{},{}", r.left, r.top, r.w().max(1), r.h().max(1))]);
+                cmd.args([
+                    "-R",
+                    &format!("{},{},{},{}", r.left, r.top, r.w().max(1), r.h().max(1)),
+                ]);
             } else {
                 cmd.args(["-l", &id.to_string()]);
             }
@@ -487,7 +587,12 @@ fn parse_bmp(data: &[u8]) -> Result<Frame, String> {
             }
         }
     }
-    Ok(Frame { w, h, bgra, at: Instant::now() })
+    Ok(Frame {
+        w,
+        h,
+        bgra,
+        at: Instant::now(),
+    })
 }
 
 #[cfg(test)]
@@ -559,7 +664,11 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&p2).unwrap().mode() & 0o777, 0o600);
 
         // O_EXCL rejects recreating an existing path
-        assert!(OpenOptions::new().write(true).create_new(true).open(&p1).is_err());
+        assert!(OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p1)
+            .is_err());
 
         drop(t1);
         assert!(!p1.exists());

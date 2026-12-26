@@ -298,7 +298,10 @@ fn handle_report_cmd(args: &[String]) -> i32 {
         }
     }
     if want_json {
-        println!("{}", serde_json::to_string_pretty(&metrics::summary_json(&summary)).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&metrics::summary_json(&summary)).unwrap()
+        );
     } else if !want_html || args.iter().all(|a| a != "--out") {
         print!("{}", metrics::render_text_report(&summary));
     }
@@ -340,8 +343,17 @@ fn handle_trace_cmd(srv: &server::Server, args: &[String]) -> i32 {
         }
         i += 1;
     }
-    let dest = out_path.unwrap_or_else(|| browser::data_dir().join("traces").join(format!("{task_id}.html")));
-    match trace::export_trace_to_file(srv.store().as_ref(), task_id, srv.redactor().as_ref(), &dest) {
+    let dest = out_path.unwrap_or_else(|| {
+        browser::data_dir()
+            .join("traces")
+            .join(format!("{task_id}.html"))
+    });
+    match trace::export_trace_to_file(
+        srv.store().as_ref(),
+        task_id,
+        srv.redactor().as_ref(),
+        &dest,
+    ) {
         Ok(sha) => {
             println!("Trace written to {} (sha256={sha})", dest.display());
             if open_after {
@@ -388,9 +400,17 @@ fn handle_task_cmd(srv: &mut server::Server, args: &[String]) -> i32 {
                 return 2;
             }
         };
-        return match srv.store().record_approval_outcome(approval_id, outcome, "cli", fsutil::now_ms()) {
+        return match srv.store().record_approval_outcome(
+            approval_id,
+            outcome,
+            "cli",
+            fsutil::now_ms(),
+        ) {
             Ok(()) => {
-                println!("{}", json!({"approval_id": approval_id, "outcome": outcome, "decided_by": "cli"}));
+                println!(
+                    "{}",
+                    json!({"approval_id": approval_id, "outcome": outcome, "decided_by": "cli"})
+                );
                 0
             }
             Err(e) => {
@@ -487,7 +507,11 @@ fn handle_task_cmd(srv: &mut server::Server, args: &[String]) -> i32 {
             }
         }
     }
-    if res.get("isError").and_then(Value::as_bool).unwrap_or(false) { 1 } else { 0 }
+    if res.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+        1
+    } else {
+        0
+    }
 }
 
 fn try_fast_path_control(
@@ -519,36 +543,43 @@ fn try_fast_path_control(
                         })
                     })
                     .collect();
-                Some(ok_text(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())))
+                Some(ok_text(
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
+                ))
             }
             "poll" => {
                 let Some(op_id) = args.get("operation_id").and_then(Value::as_str) else {
                     return Some(err_text("terminal poll requires `operation_id`".into()));
                 };
                 let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
-                Some(match terminal.poll(op_id, wait_ms, Some(redactor.as_ref())) {
-                    Ok(r) => ok_text(
-                        serde_json::to_string_pretty(&json!({
-                            "session_id": r.session_id,
-                            "operation_id": r.operation_id,
-                            "status": r.status.as_str(),
-                            "exit_code": r.exit_code,
-                            "stdout": r.stdout,
-                            "stderr": r.stderr,
-                            "elapsed_ms": r.elapsed_ms,
-                            "sandbox_active": r.sandbox_active,
-                        }))
-                        .unwrap_or_default(),
-                    ),
-                    Err(e) => err_text(redactor.redact_str(&e)),
-                })
+                Some(
+                    match terminal.poll(op_id, wait_ms, Some(redactor.as_ref())) {
+                        Ok(r) => ok_text(
+                            serde_json::to_string_pretty(&json!({
+                                "session_id": r.session_id,
+                                "operation_id": r.operation_id,
+                                "status": r.status.as_str(),
+                                "exit_code": r.exit_code,
+                                "stdout": r.stdout,
+                                "stderr": r.stderr,
+                                "elapsed_ms": r.elapsed_ms,
+                                "sandbox_active": r.sandbox_active,
+                            }))
+                            .unwrap_or_default(),
+                        ),
+                        Err(e) => err_text(redactor.redact_str(&e)),
+                    },
+                )
             }
             "cancel" => {
                 let Some(op_id) = args.get("operation_id").and_then(Value::as_str) else {
                     return Some(err_text("terminal cancel requires `operation_id`".into()));
                 };
                 Some(match terminal.cancel(op_id, "cancelled via fast-path") {
-                    Ok(r) => ok_text(json!({"operation_id": r.operation_id, "status": r.status.as_str()}).to_string()),
+                    Ok(r) => ok_text(
+                        json!({"operation_id": r.operation_id, "status": r.status.as_str()})
+                            .to_string(),
+                    ),
                     Err(e) => err_text(redactor.redact_str(&e)),
                 })
             }
@@ -702,7 +733,10 @@ fn main() {
         println!("fastuse {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if matches!(argv.get(1).map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+    if matches!(
+        argv.get(1).map(|s| s.as_str()),
+        Some("--help" | "-h" | "help")
+    ) {
         print_help();
         return;
     }
@@ -845,7 +879,15 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
         } else {
             println!("{res}");
         }
-        return if res.get("isError").and_then(|b| b.as_bool()).unwrap_or(false) { 1 } else { 0 };
+        return if res
+            .get("isError")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
     }
 
     if sub == Some("coordinate") {
@@ -859,7 +901,15 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                 }
             }
         }
-        return if res.get("isError").and_then(|b| b.as_bool()).unwrap_or(false) { 1 } else { 0 };
+        return if res
+            .get("isError")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
     }
 
     #[cfg(feature = "runner")]
@@ -936,7 +986,9 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(req): Result<Value, _> = serde_json::from_str(&line) else { continue };
+            let Ok(req): Result<Value, _> = serde_json::from_str(&line) else {
+                continue;
+            };
             let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
             if req.get("id").is_none() {
                 if method == "notifications/cancelled" {
@@ -955,7 +1007,11 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             }
             let id = req.get("id").cloned().unwrap_or(Value::Null);
             let params = req.get("params").cloned().unwrap_or(Value::Null);
-            let call_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let call_name = params
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
             let call_args = params.get("arguments").cloned().unwrap_or(json!({}));
 
             // Fast-path non-UI control ops directly on the reader thread (never blocked behind UI/browser work).
@@ -979,13 +1035,22 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             let token = CancelToken::new();
             let req_slot: browser::ActiveRequestSlot = Arc::new(Mutex::new(None));
             let slot_for_hook = req_slot.clone();
-            let session_id = call_args.get("session_id").and_then(|s| s.as_str()).map(String::from);
-            let op_id = call_args.get("operation_id").and_then(|s| s.as_str()).map(String::from);
-            let task_id = call_args.get("task_id").and_then(|s| s.as_str()).map(String::from);
+            let session_id = call_args
+                .get("session_id")
+                .and_then(|s| s.as_str())
+                .map(String::from);
+            let op_id = call_args
+                .get("operation_id")
+                .and_then(|s| s.as_str())
+                .map(String::from);
+            let task_id = call_args
+                .get("task_id")
+                .and_then(|s| s.as_str())
+                .map(String::from);
             let term_c = term_reader.clone();
             let tasks_c = tasks_reader.clone();
 
-            let cancel_hook: Option<Box<dyn Fn(&str) + Send>> = match call_name.as_str() {
+            let cancel_hook: Option<crate::control::CancelHook> = match call_name.as_str() {
                 "browser_act" | "coordinate" | "task" | "act" | "terminal" => {
                     let cname = call_name.clone();
                     Some(Box::new(move |reason| {
@@ -1071,7 +1136,13 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                 // Mirror active browser slot to signal teardown watcher as well.
                 let mirror_slot = req_slot.clone();
                 srv.set_active_browser_req(Some(req_slot));
-                let res = srv.call_with_opts(name, &args, Some(&token), progress_sink.as_ref(), Some(arrival_ms));
+                let res = srv.call_with_opts(
+                    name,
+                    &args,
+                    Some(&token),
+                    progress_sink.as_ref(),
+                    Some(arrival_ms),
+                );
                 srv.set_active_browser_req(None);
                 if let Ok(mut g) = shared_browser_slot.lock() {
                     if let Ok(mg) = mirror_slot.lock() {

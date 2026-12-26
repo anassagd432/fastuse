@@ -14,16 +14,21 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowTextLengthW, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+};
 
 use crate::platform::{center_in, resolve_in, tree_row, ElementMeta, Rect, TreeRead};
 
-#[implement(IUIAutomationStructureChangedEventHandler, IUIAutomationPropertyChangedEventHandler)]
+#[implement(
+    IUIAutomationStructureChangedEventHandler,
+    IUIAutomationPropertyChangedEventHandler
+)]
 struct UiaEventTracker {
     structure_dirty: Arc<AtomicBool>,
     props_dirty: Arc<AtomicBool>,
@@ -34,8 +39,12 @@ unsafe fn read_safearray_i32(psa: *const SAFEARRAY) -> Vec<i32> {
     if psa.is_null() {
         return Vec::new();
     }
-    let Ok(lb) = SafeArrayGetLBound(psa, 1) else { return Vec::new() };
-    let Ok(ub) = SafeArrayGetUBound(psa, 1) else { return Vec::new() };
+    let Ok(lb) = SafeArrayGetLBound(psa, 1) else {
+        return Vec::new();
+    };
+    let Ok(ub) = SafeArrayGetUBound(psa, 1) else {
+        return Vec::new();
+    };
     if ub < lb {
         return Vec::new();
     }
@@ -185,7 +194,18 @@ fn type_name(id: i32) -> &'static str {
 fn interactive(id: i32) -> bool {
     matches!(
         id,
-        50000 | 50002 | 50003 | 50004 | 50005 | 50007 | 50011 | 50013 | 50015 | 50019 | 50024 | 50030
+        50000
+            | 50002
+            | 50003
+            | 50004
+            | 50005
+            | 50007
+            | 50011
+            | 50013
+            | 50015
+            | 50019
+            | 50024
+            | 50030
     )
 }
 
@@ -309,7 +329,12 @@ impl Uia {
         }
     }
 
-    fn try_incremental(&mut self, hwnd: isize, max_elements: usize, max_depth: usize) -> Option<TreeRead> {
+    fn try_incremental(
+        &mut self,
+        hwnd: isize,
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Option<TreeRead> {
         if incremental_disabled() {
             return None;
         }
@@ -338,22 +363,33 @@ impl Uia {
             let elem_cache = &self.elem_cache;
             for row in &mut cached.rows {
                 let is_dirty = !row.rid.is_empty() && dirty_rids.iter().any(|r| r == &row.rid);
-                let is_dynamic = mutated && matches!(row.ct, 50004 | 50020 | 50002 | 50003 | 50013 | 50030);
+                let is_dynamic =
+                    mutated && matches!(row.ct, 50004 | 50020 | 50002 | 50003 | 50013 | 50030);
                 if is_dirty || is_dynamic {
                     unsafe {
                         let Ok(updated) = row.el.BuildUpdatedCache(elem_cache) else {
                             refreshed_any_ok = false;
                             break;
                         };
-                        row.name = updated.CachedName().map(|b| b.to_string()).unwrap_or_default();
-                        row.offscreen = updated.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
-                        row.rect = updated
-                            .CachedBoundingRectangle()
-                            .ok()
-                            .map(|r| Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+                        row.name = updated
+                            .CachedName()
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        row.offscreen = updated
+                            .CachedIsOffscreen()
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false);
+                        row.rect = updated.CachedBoundingRectangle().ok().map(|r| Rect {
+                            left: r.left,
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                        });
                         let mut val = String::new();
                         if row.ct == 50004 || row.ct == 50030 {
-                            if let Ok(p) = updated.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                            if let Ok(p) = updated
+                                .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                            {
                                 if let Ok(v) = p.CachedValue() {
                                     val = v.to_string();
                                 }
@@ -413,7 +449,12 @@ impl Uia {
         })
     }
 
-    pub fn read(&mut self, hwnd: isize, max_elements: usize, max_depth: usize) -> Result<TreeRead, String> {
+    pub fn read(
+        &mut self,
+        hwnd: isize,
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Result<TreeRead, String> {
         if let Some(inc) = self.try_incremental(hwnd, max_elements, max_depth) {
             return Ok(inc);
         }
@@ -432,7 +473,16 @@ impl Uia {
             let mut count = 0usize;
             let mut truncated = false;
             let mut rows = Vec::with_capacity(max_elements.min(256));
-            self.walk(&root, 0, max_depth, max_elements, &mut count, &mut truncated, &mut out, &mut rows);
+            self.walk(
+                &root,
+                0,
+                max_depth,
+                max_elements,
+                &mut count,
+                &mut truncated,
+                &mut out,
+                &mut rows,
+            );
             out.push('\n');
             let walk_us = t1.elapsed().as_micros();
 
@@ -492,7 +542,9 @@ impl Uia {
                     );
                 } else {
                     if s_ok {
-                        let _ = self.auto.RemoveStructureChangedEventHandler(&root, &struct_h);
+                        let _ = self
+                            .auto
+                            .RemoveStructureChangedEventHandler(&root, &struct_h);
                     }
                     if p_ok {
                         if let Some(ref ph) = prop_h {
@@ -532,12 +584,17 @@ impl Uia {
         }
         let ct = el.CachedControlType().map(|c| c.0).unwrap_or(0);
         let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
-        let aid = el.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        let aid = el
+            .CachedAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
         let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
-        let rect = el
-            .CachedBoundingRectangle()
-            .ok()
-            .map(|r| Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+        let rect = el.CachedBoundingRectangle().ok().map(|r| Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        });
         let rid = el
             .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
             .ok()
@@ -565,8 +622,16 @@ impl Uia {
         if offscreen && n_kids == 0 && depth > 0 {
             return;
         }
-        let is_wrapper = matches!(ct, 50025 | 50026 | 50031 | 50033 | 0) || type_name(ct) == "Element" || type_name(ct) == "Custom";
-        if depth > 0 && !is_int && is_wrapper && name.is_empty() && value.is_empty() && aid.is_empty() {
+        let is_wrapper = matches!(ct, 50025 | 50026 | 50031 | 50033 | 0)
+            || type_name(ct) == "Element"
+            || type_name(ct) == "Custom";
+        if depth > 0
+            && !is_int
+            && is_wrapper
+            && name.is_empty()
+            && value.is_empty()
+            && aid.is_empty()
+        {
             if let Some(kids) = kids {
                 for i in 0..n_kids {
                     if let Ok(k) = kids.GetElement(i) {
@@ -583,7 +648,12 @@ impl Uia {
             let i = self.elements.len();
             self.elements.push(el.clone());
             let b = rect.unwrap_or_default();
-            self.meta.push(ElementMeta { name: name.clone(), id: aid.clone(), role: type_name(ct), rect: [b.left, b.top, b.right, b.bottom] });
+            self.meta.push(ElementMeta {
+                name: name.clone(),
+                id: aid.clone(),
+                role: type_name(ct),
+                rect: [b.left, b.top, b.right, b.bottom],
+            });
             idx = Some(i);
         }
         rows.push(CachedRow {
@@ -599,7 +669,16 @@ impl Uia {
             rect,
             interactive_idx: idx,
         });
-        tree_row(out, depth, idx, type_name(ct), &name, &value, &aid, if idx.is_some() { rect } else { None });
+        tree_row(
+            out,
+            depth,
+            idx,
+            type_name(ct),
+            &name,
+            &value,
+            &aid,
+            if idx.is_some() { rect } else { None },
+        );
         if depth + 1 >= max_depth {
             return;
         }

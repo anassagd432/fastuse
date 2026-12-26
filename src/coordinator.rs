@@ -23,6 +23,7 @@ pub struct CoordinateCtx<'a> {
     pub arrival_ms: Option<f64>,
 }
 
+#[allow(dead_code)]
 pub fn execute(
     srv: &mut Server,
     args: &Value,
@@ -71,18 +72,25 @@ pub fn execute_with_ctx(
     for (idx, stage) in stages.iter().enumerate() {
         if let Some(c) = cancel {
             if let Err(reason) = c.check() {
-                record_cross_app_metric("cancelled", total, arrival_ms, t0.elapsed().as_secs_f64() * 1000.0);
-                return Err(redactor.redact_str(&format!("coordinate cancelled at stage {}: {reason}", idx + 1)));
+                record_cross_app_metric(
+                    "cancelled",
+                    total,
+                    arrival_ms,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
+                return Err(redactor.redact_str(&format!(
+                    "coordinate cancelled at stage {}: {reason}",
+                    idx + 1
+                )));
             }
         }
-        let kind = stage
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("stage {} missing `kind` (expected 'browser', 'desktop', or 'terminal')", idx + 1))?;
-        let name = stage
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(kind);
+        let kind = stage.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
+            format!(
+                "stage {} missing `kind` (expected 'browser', 'desktop', or 'terminal')",
+                idx + 1
+            )
+        })?;
+        let name = stage.get("name").and_then(|v| v.as_str()).unwrap_or(kind);
 
         emit_progress(
             progress,
@@ -107,16 +115,29 @@ pub fn execute_with_ctx(
             "browser" => run_browser_stage(srv, stage, &state_val, &mut state, cancel, progress),
             "desktop" => run_desktop_stage(srv, stage, &state_val, &mut state, cancel, progress),
             "terminal" => run_terminal_stage(stage, &state_val, &mut state, cancel, ctx, redactor),
-            other => Err(format!("unknown stage kind '{other}' (expected 'browser', 'desktop', or 'terminal')")),
+            other => Err(format!(
+                "unknown stage kind '{other}' (expected 'browser', 'desktop', or 'terminal')"
+            )),
         };
 
         match stage_res {
             Ok(summary) => {
-                log.push(format!("[stage {}/{} {} ({kind})] ok: {}", idx + 1, total, name, redactor.redact_str(&summary)));
+                log.push(format!(
+                    "[stage {}/{} {} ({kind})] ok: {}",
+                    idx + 1,
+                    total,
+                    name,
+                    redactor.redact_str(&summary)
+                ));
             }
             Err(e) => {
                 let re = redactor.redact_str(&e);
-                log.push(format!("[stage {}/{} {} ({kind})] FAILED: {re}", idx + 1, total, name));
+                log.push(format!(
+                    "[stage {}/{} {} ({kind})] FAILED: {re}",
+                    idx + 1,
+                    total,
+                    name
+                ));
                 let outcome = if re.contains("cancelled") {
                     "cancelled"
                 } else if re.contains("AMBIGUOUS") || re.contains("ambiguous") {
@@ -124,7 +145,12 @@ pub fn execute_with_ctx(
                 } else {
                     "failed"
                 };
-                record_cross_app_metric(outcome, idx + 1, arrival_ms, t0.elapsed().as_secs_f64() * 1000.0);
+                record_cross_app_metric(
+                    outcome,
+                    idx + 1,
+                    arrival_ms,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
                 let red_state = redact_state_json(&state, redactor);
                 return Err(format!(
                     "coordinate stopped at stage {}/{} ({name}): {re}\ntrace:\n{}\nstate={red_state}",
@@ -181,7 +207,7 @@ fn run_terminal_stage(
     let Some(pool) = ctx.terminal else {
         return Err("terminal stage requires TerminalPool context".into());
     };
-    let expanded_vec = expand_steps(&[stage.clone()], state_val, 0);
+    let expanded_vec = expand_steps(std::slice::from_ref(stage), state_val, 0);
     let expanded = expanded_vec.first().unwrap_or(stage);
     let command = expanded
         .get("command")
@@ -197,7 +223,10 @@ fn run_terminal_stage(
             Decision::Deny(r) => return Err(format!("terminal policy denied: {r}")),
             Decision::RequireApproval(risk) => {
                 let Some(broker) = ctx.broker else {
-                    return Err(format!("terminal stage requires approval ({}) but no broker attached", risk.as_str()));
+                    return Err(format!(
+                        "terminal stage requires approval ({}) but no broker attached",
+                        risk.as_str()
+                    ));
                 };
                 let req = policy.build_approval_request(
                     "coordinate",
@@ -277,7 +306,9 @@ fn run_terminal_stage(
         }
         if let Some(t) = verify.get("expect_text_not").and_then(Value::as_str) {
             if res.stdout.contains(t) {
-                return Err(format!("terminal verify failed: stdout contains forbidden '{t}'"));
+                return Err(format!(
+                    "terminal verify failed: stdout contains forbidden '{t}'"
+                ));
             }
         }
         verify_state_keys(verify, state)?;
@@ -361,15 +392,23 @@ fn run_browser_stage(
     Ok(summary_parts.join(", "))
 }
 
-fn verify_browser_output(text: &str, verify: &Value, state: &HashMap<String, String>) -> Result<(), String> {
+fn verify_browser_output(
+    text: &str,
+    verify: &Value,
+    state: &HashMap<String, String>,
+) -> Result<(), String> {
     if let Some(u) = verify.get("expect_url_contains").and_then(|v| v.as_str()) {
         if !text.to_lowercase().contains(&u.to_lowercase()) {
-            return Err(format!("transition verify failed: browser output does not contain URL '{u}'"));
+            return Err(format!(
+                "transition verify failed: browser output does not contain URL '{u}'"
+            ));
         }
     }
     if let Some(t) = verify.get("expect_text").and_then(|v| v.as_str()) {
         if !text.contains(t) {
-            return Err(format!("transition verify failed: browser page missing '{t}'"));
+            return Err(format!(
+                "transition verify failed: browser page missing '{t}'"
+            ));
         }
     }
     verify_state_keys(verify, state)?;
@@ -416,7 +455,8 @@ fn run_desktop_stage(
     if !expanded.is_empty() {
         let mut act_args = base_args.clone();
         act_args["steps"] = Value::Array(expanded.clone());
-        act_args["observe"] = json!(stage.get("verify").is_some() || stage.get("extract").is_some());
+        act_args["observe"] =
+            json!(stage.get("verify").is_some() || stage.get("extract").is_some());
         srv.desktop_act_stage(&act_args, cancel, progress)?;
         count = expanded.len();
     }
@@ -451,11 +491,16 @@ fn run_desktop_stage(
 }
 
 fn verify_state_keys(verify: &Value, state: &HashMap<String, String>) -> Result<(), String> {
-    if let Some(keys) = verify.get("expect_state_nonempty").and_then(|v| v.as_array()) {
+    if let Some(keys) = verify
+        .get("expect_state_nonempty")
+        .and_then(|v| v.as_array())
+    {
         for k in keys {
             if let Some(ks) = k.as_str() {
-                if state.get(ks).map_or(true, |v| v.trim().is_empty()) {
-                    return Err(format!("transition verify failed: extracted state '{ks}' is empty"));
+                if state.get(ks).is_none_or(|v| v.trim().is_empty()) {
+                    return Err(format!(
+                        "transition verify failed: extracted state '{ks}' is empty"
+                    ));
                 }
             }
         }

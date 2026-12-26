@@ -11,7 +11,9 @@ use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef};
-use core_foundation_sys::number::{kCFNumberFloat64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef};
+use core_foundation_sys::number::{
+    kCFNumberFloat64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+};
 use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
 
 use crate::platform::{tree_row, ElementMeta, Rect};
@@ -38,7 +40,12 @@ extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> AxRef;
     fn AXUIElementCopyAttributeValue(el: AxRef, attr: CFStringRef, value: *mut CFTypeRef) -> i32;
-    fn AXUIElementCopyMultipleAttributeValues(el: AxRef, attrs: CFArrayRef, options: u32, values: *mut CFArrayRef) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        el: AxRef,
+        attrs: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> i32;
     fn AXUIElementPerformAction(el: AxRef, action: CFStringRef) -> i32;
     fn AXUIElementSetAttributeValue(el: AxRef, attr: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementSetMessagingTimeout(el: AxRef, seconds: f32) -> i32;
@@ -149,7 +156,11 @@ fn to_f64(v: &Owned) -> Option<f64> {
             return None;
         }
         let mut out = 0f64;
-        if CFNumberGetValue(v.0 as CFNumberRef, kCFNumberFloat64Type, &mut out as *mut f64 as *mut c_void) {
+        if CFNumberGetValue(
+            v.0 as CFNumberRef,
+            kCFNumberFloat64Type,
+            &mut out as *mut f64 as *mut c_void,
+        ) {
             Some(out)
         } else {
             None
@@ -188,14 +199,15 @@ pub fn find_window(pid: i32, rect: Rect) -> Result<Owned, String> {
                 + (f[1] - rect.top as f64).abs()
                 + (f[2] - rect.w() as f64).abs()
                 + (f[3] - rect.h() as f64).abs();
-            if best.as_ref().map_or(true, |(bd, _)| d < *bd) {
+            if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                 if let Some(o) = Owned::retain(w) {
                     best = Some((d, o));
                 }
             }
         }
     }
-    best.map(|(_, o)| o).ok_or_else(|| "no accessibility window matches that window".into())
+    best.map(|(_, o)| o)
+        .ok_or_else(|| "no accessibility window matches that window".into())
 }
 
 const ATTRS: [&str; 9] = [
@@ -249,19 +261,34 @@ pub struct Walk {
 pub fn walk_window(win: &Owned, max_elements: usize, max_depth: usize) -> Walk {
     let names: Vec<CFString> = ATTRS.iter().map(|a| CFString::new(a)).collect();
     let attrs = CFArray::from_CFTypes(&names);
-    let mut w = Walk { elements: Vec::new(), meta: Vec::new(), text: String::with_capacity(4096), count: 0, truncated: false };
+    let mut w = Walk {
+        elements: Vec::new(),
+        meta: Vec::new(),
+        text: String::with_capacity(4096),
+        count: 0,
+        truncated: false,
+    };
     walk(win.0, &attrs, 0, max_depth, max_elements, &mut w);
     w.text.push('\n');
     w
 }
 
-fn walk(el: AxRef, attrs: &CFArray<CFString>, depth: usize, max_depth: usize, max: usize, w: &mut Walk) {
+fn walk(
+    el: AxRef,
+    attrs: &CFArray<CFString>,
+    depth: usize,
+    max_depth: usize,
+    max: usize,
+    w: &mut Walk,
+) {
     if w.count >= max {
         w.truncated = true;
         return;
     }
     let mut vals: CFArrayRef = ptr::null();
-    let e = unsafe { AXUIElementCopyMultipleAttributeValues(el, attrs.as_concrete_TypeRef(), 0, &mut vals) };
+    let e = unsafe {
+        AXUIElementCopyMultipleAttributeValues(el, attrs.as_concrete_TypeRef(), 0, &mut vals)
+    };
     if e != 0 || vals.is_null() {
         return;
     }
@@ -301,20 +328,42 @@ fn walk(el: AxRef, attrs: &CFArray<CFString>, depth: usize, max_depth: usize, ma
         String::new()
     };
     let rect = match (pos, size) {
-        (Some(p), Some(s)) => Some(Rect { left: p.0 as i32, top: p.1 as i32, right: (p.0 + s.0) as i32, bottom: (p.1 + s.1) as i32 }),
+        (Some(p), Some(s)) => Some(Rect {
+            left: p.0 as i32,
+            top: p.1 as i32,
+            right: (p.0 + s.0) as i32,
+            bottom: (p.1 + s.1) as i32,
+        }),
         _ => None,
     };
-    let show_value = if role == "Edit" || role == "Document" { value } else { String::new() };
+    let show_value = if role == "Edit" || role == "Document" {
+        value
+    } else {
+        String::new()
+    };
 
     // Collapse unnamed structural wrappers so deep Cocoa/Electron/WebKit trees do not exhaust max_elements
     let is_wrapper = matches!(role, "Group" | "Pane" | "Element");
-    if depth > 0 && !interactive && is_wrapper && name.is_empty() && show_value.is_empty() && ident.is_empty() {
+    if depth > 0
+        && !interactive
+        && is_wrapper
+        && name.is_empty()
+        && show_value.is_empty()
+        && ident.is_empty()
+    {
         if let Some(kids) = item(7) {
             unsafe {
                 let ka = kids.0 as CFArrayRef;
                 if CFGetTypeID(kids.0) == core_foundation_sys::array::CFArrayGetTypeID() {
                     for i in 0..CFArrayGetCount(ka) {
-                        walk(CFArrayGetValueAtIndex(ka, i), attrs, depth, max_depth, max, w);
+                        walk(
+                            CFArrayGetValueAtIndex(ka, i),
+                            attrs,
+                            depth,
+                            max_depth,
+                            max,
+                            w,
+                        );
                     }
                 }
             }
@@ -324,17 +373,31 @@ fn walk(el: AxRef, attrs: &CFArray<CFString>, depth: usize, max_depth: usize, ma
 
     w.count += 1;
     let mut idx = None;
-    let has_bounds = rect.map_or(true, |r| r.w() > 0 && r.h() > 0);
+    let has_bounds = rect.is_none_or(|r| r.w() > 0 && r.h() > 0);
     if interactive && has_bounds {
         let i = w.elements.len();
         if let Some(o) = Owned::retain(el) {
             w.elements.push(o);
             let r = rect.unwrap_or_default();
-            w.meta.push(ElementMeta { name: name.clone(), id: ident.clone(), role, rect: [r.left, r.top, r.right, r.bottom] });
+            w.meta.push(ElementMeta {
+                name: name.clone(),
+                id: ident.clone(),
+                role,
+                rect: [r.left, r.top, r.right, r.bottom],
+            });
             idx = Some(i);
         }
     }
-    tree_row(&mut w.text, depth, idx, role, &name, &show_value, &ident, if idx.is_some() { rect } else { None });
+    tree_row(
+        &mut w.text,
+        depth,
+        idx,
+        role,
+        &name,
+        &show_value,
+        &ident,
+        if idx.is_some() { rect } else { None },
+    );
     if depth + 1 >= max_depth {
         return;
     }
@@ -343,7 +406,14 @@ fn walk(el: AxRef, attrs: &CFArray<CFString>, depth: usize, max_depth: usize, ma
             let ka = kids.0 as CFArrayRef;
             if CFGetTypeID(kids.0) == core_foundation_sys::array::CFArrayGetTypeID() {
                 for i in 0..CFArrayGetCount(ka) {
-                    walk(CFArrayGetValueAtIndex(ka, i), attrs, depth + 1, max_depth, max, w);
+                    walk(
+                        CFArrayGetValueAtIndex(ka, i),
+                        attrs,
+                        depth + 1,
+                        max_depth,
+                        max,
+                        w,
+                    );
                 }
             }
         }
@@ -389,9 +459,13 @@ pub fn focus(el: &Owned) {
 
 /// Bring the app owning `pid` to the foreground via AXFrontmost.
 pub fn raise_app(pid: i32) -> bool {
-    let Some(app) = app_element(pid) else { return false };
+    let Some(app) = app_element(pid) else {
+        return false;
+    };
     let a = CFString::new("AXFrontmost");
-    let ok = unsafe { AXUIElementSetAttributeValue(app.0, a.as_concrete_TypeRef(), kCFBooleanTrue) == 0 };
+    let ok = unsafe {
+        AXUIElementSetAttributeValue(app.0, a.as_concrete_TypeRef(), kCFBooleanTrue) == 0
+    };
     std::thread::sleep(std::time::Duration::from_millis(30));
     ok
 }
@@ -408,7 +482,8 @@ pub fn set_value(el: &Owned, value: &str) -> Result<(), String> {
     focus(el);
     let a = CFString::new("AXValue");
     let v = CFString::new(value);
-    let e = unsafe { AXUIElementSetAttributeValue(el.0, a.as_concrete_TypeRef(), v.as_CFTypeRef()) };
+    let e =
+        unsafe { AXUIElementSetAttributeValue(el.0, a.as_concrete_TypeRef(), v.as_CFTypeRef()) };
     if e == 0 {
         Ok(())
     } else {

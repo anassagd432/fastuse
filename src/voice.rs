@@ -19,7 +19,11 @@ pub enum SttProvider {
 }
 
 impl SttProvider {
-    pub fn parse(name: &str, cmd_arg: Option<&str>, mock_text: Option<&str>) -> Result<Self, String> {
+    pub fn parse(
+        name: &str,
+        cmd_arg: Option<&str>,
+        mock_text: Option<&str>,
+    ) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
             "openai" | "whisper" => Ok(Self::OpenAi),
             "whisper-cpp" | "whisper.cpp" | "whisper_cpp" => Ok(Self::WhisperCpp),
@@ -97,7 +101,10 @@ pub fn run_ptt_session(
     ui: &mut dyn VoicePromptUi,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<VoiceOutcome, String> {
-    ui.on_phase(ListeningPhase::Listening, "Listening (push-to-talk active)...");
+    ui.on_phase(
+        ListeningPhase::Listening,
+        "Listening (push-to-talk active)...",
+    );
     let audio = capturer.capture_push_to_talk(cancel_flag)?;
     let wav = match audio {
         CapturedAudio::Cancelled => {
@@ -117,23 +124,38 @@ pub fn run_ptt_session(
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         ui.on_phase(ListeningPhase::Cancelled, "Empty transcript; cancelled.");
-        return Ok(VoiceOutcome::CancelledAtConfirmation { transcript: String::new() });
+        return Ok(VoiceOutcome::CancelledAtConfirmation {
+            transcript: String::new(),
+        });
     }
 
-    ui.on_phase(ListeningPhase::Review, &format!("Transcript: \"{trimmed}\""));
+    ui.on_phase(
+        ListeningPhase::Review,
+        &format!("Transcript: \"{trimmed}\""),
+    );
     match ui.review_transcript(&trimmed)? {
         ReviewDecision::Cancel => {
-            ui.on_phase(ListeningPhase::Cancelled, "Action cancelled before execution.");
-            Ok(VoiceOutcome::CancelledAtConfirmation { transcript: trimmed })
+            ui.on_phase(
+                ListeningPhase::Cancelled,
+                "Action cancelled before execution.",
+            );
+            Ok(VoiceOutcome::CancelledAtConfirmation {
+                transcript: trimmed,
+            })
         }
         ReviewDecision::Confirm(final_text) => {
             let final_trimmed = final_text.trim().to_string();
             if final_trimmed.is_empty() {
                 ui.on_phase(ListeningPhase::Cancelled, "Empty transcript; cancelled.");
-                return Ok(VoiceOutcome::CancelledAtConfirmation { transcript: trimmed });
+                return Ok(VoiceOutcome::CancelledAtConfirmation {
+                    transcript: trimmed,
+                });
             }
             let corrected = final_trimmed != trimmed;
-            ui.on_phase(ListeningPhase::Confirmed, &format!("Confirmed task: \"{final_trimmed}\""));
+            ui.on_phase(
+                ListeningPhase::Confirmed,
+                &format!("Confirmed task: \"{final_trimmed}\""),
+            );
             Ok(VoiceOutcome::Confirmed {
                 transcript: final_trimmed,
                 corrected,
@@ -143,6 +165,7 @@ pub fn run_ptt_session(
 }
 
 /// Encode 16 kHz, 16-bit mono PCM bytes into a standard RIFF WAV container.
+#[allow(dead_code)]
 pub fn encode_wav(pcm: &[u8], sample_rate: u32, channels: u16, bits_per_sample: u16) -> Vec<u8> {
     let data_len = pcm.len() as u32;
     let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
@@ -315,7 +338,12 @@ impl Transcriber for ProviderTranscriber {
                 let out = Command::new(&argv[0])
                     .args(&exec_args)
                     .output()
-                    .map_err(|e| format!("STT command failed: {}", redactor.redact_str(&e.to_string())))?;
+                    .map_err(|e| {
+                        format!(
+                            "STT command failed: {}",
+                            redactor.redact_str(&e.to_string())
+                        )
+                    })?;
                 drop(guard);
 
                 if !out.status.success() {
@@ -350,7 +378,9 @@ impl Transcriber for ProviderTranscriber {
                 use base64::Engine;
                 let key = std::env::var("GEMINI_API_KEY")
                     .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                    .map_err(|_| "set GEMINI_API_KEY or GOOGLE_API_KEY for Gemini STT".to_string())?;
+                    .map_err(|_| {
+                        "set GEMINI_API_KEY or GOOGLE_API_KEY for Gemini STT".to_string()
+                    })?;
                 let model = self.model.as_deref().unwrap_or("gemini-2.5-flash");
                 let url = format!(
                     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -365,17 +395,26 @@ impl Transcriber for ProviderTranscriber {
                         ]
                     }]
                 });
-                let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(45)).build();
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(45))
+                    .build();
                 let resp = agent
                     .post(&url)
                     .set("x-goog-api-key", &key)
                     .set("content-type", "application/json")
                     .send_json(&body)
                     .map_err(|e| format!("Gemini STT failed: {e}"))?;
-                let v: Value = resp.into_json().map_err(|e| format!("bad JSON from Gemini STT: {e}"))?;
+                let v: Value = resp
+                    .into_json()
+                    .map_err(|e| format!("bad JSON from Gemini STT: {e}"))?;
                 let txt = v["candidates"][0]["content"]["parts"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""))
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
                     .unwrap_or_default();
                 Ok(txt.trim().to_string())
             }
@@ -391,22 +430,34 @@ fn transcribe_openai_multipart(
 ) -> Result<String, String> {
     let boundary = format!("----fastuseBoundary{}", std::process::id());
     let mut body = Vec::new();
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        )
+        .as_bytes(),
+    );
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     body.extend_from_slice(wav_bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(45)).build();
-    let mut req = agent
-        .post(url)
-        .set("content-type", &format!("multipart/form-data; boundary={boundary}"));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(45))
+        .build();
+    let mut req = agent.post(url).set(
+        "content-type",
+        &format!("multipart/form-data; boundary={boundary}"),
+    );
     if let Some(k) = api_key {
         if !k.is_empty() {
             req = req.set("authorization", &format!("Bearer {k}"));
         }
     }
-    let resp = req.send_bytes(&body).map_err(|e| format!("STT request failed ({url}): {e}"))?;
-    let v: Value = resp.into_json().map_err(|e| format!("invalid JSON from STT: {e}"))?;
+    let resp = req
+        .send_bytes(&body)
+        .map_err(|e| format!("STT request failed ({url}): {e}"))?;
+    let v: Value = resp
+        .into_json()
+        .map_err(|e| format!("invalid JSON from STT: {e}"))?;
     Ok(v["text"].as_str().unwrap_or("").trim().to_string())
 }
 
@@ -466,7 +517,10 @@ mod win_mic {
     }
 
     impl AudioCapturer for WinMicCapturer {
-        fn capture_push_to_talk(&mut self, cancel: &Arc<AtomicBool>) -> Result<CapturedAudio, String> {
+        fn capture_push_to_talk(
+            &mut self,
+            cancel: &Arc<AtomicBool>,
+        ) -> Result<CapturedAudio, String> {
             unsafe {
                 let fmt = WaveFormatEx {
                     w_format_tag: 1,
@@ -480,7 +534,9 @@ mod win_mic {
                 let mut hwi: *mut c_void = std::ptr::null_mut();
                 let rc = waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, 0);
                 if rc != 0 || hwi.is_null() {
-                    return Err(format!("could not open Windows microphone (winmm error {rc})"));
+                    return Err(format!(
+                        "could not open Windows microphone (winmm error {rc})"
+                    ));
                 }
                 let max_bytes = (self.max_seconds.clamp(1, 30) as usize) * 32000;
                 let mut pcm = vec![0u8; max_bytes];
@@ -567,8 +623,12 @@ mod mac_mic {
     }
 
     impl AudioCapturer for MacAudioQueueCapturer {
-        fn capture_push_to_talk(&mut self, cancel: &Arc<AtomicBool>) -> Result<CapturedAudio, String> {
-            let pcm = crate::realtime::audio::mac_audio::capture_macos_ptt(self.max_seconds, cancel)?;
+        fn capture_push_to_talk(
+            &mut self,
+            cancel: &Arc<AtomicBool>,
+        ) -> Result<CapturedAudio, String> {
+            let pcm =
+                crate::realtime::audio::mac_audio::capture_macos_ptt(self.max_seconds, cancel)?;
             if cancel.load(Ordering::SeqCst) {
                 return Ok(CapturedAudio::Cancelled);
             }
@@ -664,15 +724,42 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--stt-provider" => { i += 1; stt_provider = args.get(i).cloned(); }
-            "--stt-model" => { i += 1; stt_model = args.get(i).cloned(); }
-            "--stt-endpoint" => { i += 1; stt_endpoint = args.get(i).cloned(); }
-            "--stt-cmd" => { i += 1; stt_cmd = args.get(i).cloned(); }
-            "--audio-file" => { i += 1; audio_file = args.get(i).cloned(); }
-            "--provider" => { i += 1; llm_provider = args.get(i).cloned(); }
-            "--model" => { i += 1; llm_model = args.get(i).cloned(); }
-            "--mode" => { i += 1; mode = args.get(i).cloned(); }
-            "--max-seconds" => { i += 1; max_secs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(max_secs); }
+            "--stt-provider" => {
+                i += 1;
+                stt_provider = args.get(i).cloned();
+            }
+            "--stt-model" => {
+                i += 1;
+                stt_model = args.get(i).cloned();
+            }
+            "--stt-endpoint" => {
+                i += 1;
+                stt_endpoint = args.get(i).cloned();
+            }
+            "--stt-cmd" => {
+                i += 1;
+                stt_cmd = args.get(i).cloned();
+            }
+            "--audio-file" => {
+                i += 1;
+                audio_file = args.get(i).cloned();
+            }
+            "--provider" => {
+                i += 1;
+                llm_provider = args.get(i).cloned();
+            }
+            "--model" => {
+                i += 1;
+                llm_model = args.get(i).cloned();
+            }
+            "--mode" => {
+                i += 1;
+                mode = args.get(i).cloned();
+            }
+            "--max-seconds" => {
+                i += 1;
+                max_secs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(max_secs);
+            }
             "--auto-confirm" => auto_confirm = true,
             other => {
                 eprintln!("fastuse voice: unknown option '{other}'");
@@ -682,7 +769,11 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
         i += 1;
     }
 
-    let prov = match SttProvider::parse(stt_provider.as_deref().unwrap_or(""), stt_cmd.as_deref(), None) {
+    let prov = match SttProvider::parse(
+        stt_provider.as_deref().unwrap_or(""),
+        stt_cmd.as_deref(),
+        None,
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("fastuse voice: {e}");
@@ -698,7 +789,9 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
 
     println!("Push-to-talk ready (STT provider: {}). Press Enter to start listening, or type 'c' to cancel.", transcriber.provider.label());
     let mut gate = String::new();
-    if std::io::stdin().lock().read_line(&mut gate).is_err() || gate.trim().eq_ignore_ascii_case("c") {
+    if std::io::stdin().lock().read_line(&mut gate).is_err()
+        || gate.trim().eq_ignore_ascii_case("c")
+    {
         println!("Cancelled before listening.");
         return 0;
     }
@@ -707,19 +800,27 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     let mut ui = TerminalVoiceUi::new(auto_confirm, true);
 
     let outcome = if let Some(file) = audio_file {
-        let mut cap = FileAudioCapturer { path: std::path::PathBuf::from(file) };
+        let mut cap = FileAudioCapturer {
+            path: std::path::PathBuf::from(file),
+        };
         run_ptt_session(&mut cap, &transcriber, &mut ui, &cancel)
     } else {
         #[cfg(windows)]
         {
-            println!("Listening... Press Enter when done speaking, or Esc / 'c' + Enter to cancel.");
-            let mut cap = win_mic::WinMicCapturer { max_seconds: max_secs };
+            println!(
+                "Listening... Press Enter when done speaking, or Esc / 'c' + Enter to cancel."
+            );
+            let mut cap = win_mic::WinMicCapturer {
+                max_seconds: max_secs,
+            };
             run_ptt_session(&mut cap, &transcriber, &mut ui, &cancel)
         }
         #[cfg(all(target_os = "macos", feature = "realtime"))]
         {
             println!("Listening (macOS AudioQueue)... Press Enter when done speaking, or 'c' + Enter to cancel.");
-            let mut cap = mac_mic::MacAudioQueueCapturer { max_seconds: max_secs };
+            let mut cap = mac_mic::MacAudioQueueCapturer {
+                max_seconds: max_secs,
+            };
             run_ptt_session(&mut cap, &transcriber, &mut ui, &cancel)
         }
         #[cfg(not(any(windows, all(target_os = "macos", feature = "realtime"))))]
@@ -731,7 +832,9 @@ pub fn run_cli(srv: &mut crate::server::Server, args: &[String]) -> i32 {
     drop(ui);
 
     match outcome {
-        Ok(VoiceOutcome::CancelledDuringCapture | VoiceOutcome::CancelledAtConfirmation { .. }) => 0,
+        Ok(VoiceOutcome::CancelledDuringCapture | VoiceOutcome::CancelledAtConfirmation { .. }) => {
+            0
+        }
         Ok(VoiceOutcome::Confirmed { transcript, .. }) => {
             let opts = crate::runner::RunOpts {
                 task: transcript,
@@ -772,7 +875,10 @@ mod tests {
         calls: usize,
     }
     impl AudioCapturer for FakeCap {
-        fn capture_push_to_talk(&mut self, cancel: &Arc<AtomicBool>) -> Result<CapturedAudio, String> {
+        fn capture_push_to_talk(
+            &mut self,
+            cancel: &Arc<AtomicBool>,
+        ) -> Result<CapturedAudio, String> {
             self.calls += 1;
             if self.cancel_immediately || cancel.load(Ordering::SeqCst) {
                 return Ok(CapturedAudio::Cancelled);
@@ -808,39 +914,81 @@ mod tests {
     #[test]
     fn requires_explicit_stt_provider() {
         assert!(SttProvider::parse("", None, None).is_err());
-        assert_eq!(SttProvider::parse("openai", None, None).unwrap(), SttProvider::OpenAi);
+        assert_eq!(
+            SttProvider::parse("openai", None, None).unwrap(),
+            SttProvider::OpenAi
+        );
     }
 
     #[test]
     fn mic_cancellation_never_transcribes_or_executes() {
-        let mut cap = FakeCap { cancel_immediately: true, calls: 0 };
+        let mut cap = FakeCap {
+            cancel_immediately: true,
+            calls: 0,
+        };
         let stt_called = Arc::new(AtomicBool::new(false));
-        let stt = FakeStt { text: "list open windows", called: stt_called.clone() };
-        let mut ui = FakeUi { phases: vec![], decision: |_| ReviewDecision::Confirm("x".into()) };
-        let res = run_ptt_session(&mut cap, &stt, &mut ui, &Arc::new(AtomicBool::new(false))).unwrap();
+        let stt = FakeStt {
+            text: "list open windows",
+            called: stt_called.clone(),
+        };
+        let mut ui = FakeUi {
+            phases: vec![],
+            decision: |_| ReviewDecision::Confirm("x".into()),
+        };
+        let res =
+            run_ptt_session(&mut cap, &stt, &mut ui, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res, VoiceOutcome::CancelledDuringCapture);
         assert!(!stt_called.load(Ordering::SeqCst));
-        assert_eq!(ui.phases, vec![ListeningPhase::Listening, ListeningPhase::Cancelled]);
+        assert_eq!(
+            ui.phases,
+            vec![ListeningPhase::Listening, ListeningPhase::Cancelled]
+        );
     }
 
     #[test]
     fn transcript_correction_and_confirmation_flow() {
-        let mut cap = FakeCap { cancel_immediately: false, calls: 0 };
+        let mut cap = FakeCap {
+            cancel_immediately: false,
+            calls: 0,
+        };
         let stt_called = Arc::new(AtomicBool::new(false));
-        let stt = FakeStt { text: "open calcultor", called: stt_called.clone() };
+        let stt = FakeStt {
+            text: "open calcultor",
+            called: stt_called.clone(),
+        };
 
         // Cancel at confirmation
-        let mut ui_cancel = FakeUi { phases: vec![], decision: |_| ReviewDecision::Cancel };
-        let r1 = run_ptt_session(&mut cap, &stt, &mut ui_cancel, &Arc::new(AtomicBool::new(false))).unwrap();
+        let mut ui_cancel = FakeUi {
+            phases: vec![],
+            decision: |_| ReviewDecision::Cancel,
+        };
+        let r1 = run_ptt_session(
+            &mut cap,
+            &stt,
+            &mut ui_cancel,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         assert!(stt_called.load(Ordering::SeqCst));
-        assert_eq!(r1, VoiceOutcome::CancelledAtConfirmation { transcript: "open calcultor".into() });
+        assert_eq!(
+            r1,
+            VoiceOutcome::CancelledAtConfirmation {
+                transcript: "open calcultor".into()
+            }
+        );
 
         // Correct transcript and confirm
         let mut ui_fix = FakeUi {
             phases: vec![],
             decision: |_| ReviewDecision::Confirm("list windows".into()),
         };
-        let r2 = run_ptt_session(&mut cap, &stt, &mut ui_fix, &Arc::new(AtomicBool::new(false))).unwrap();
+        let r2 = run_ptt_session(
+            &mut cap,
+            &stt,
+            &mut ui_fix,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         assert_eq!(
             r2,
             VoiceOutcome::Confirmed {
@@ -852,7 +1000,8 @@ mod tests {
 
     #[test]
     fn command_stt_splits_fixed_argv_and_blocks_shell_injection() {
-        let argv = split_command_argv("/usr/bin/whisper -m \"my model.bin\" --file '{file}'").unwrap();
+        let argv =
+            split_command_argv("/usr/bin/whisper -m \"my model.bin\" --file '{file}'").unwrap();
         assert_eq!(
             argv,
             vec!["/usr/bin/whisper", "-m", "my model.bin", "--file", "{file}"]
@@ -863,7 +1012,11 @@ mod tests {
         #[cfg(unix)]
         {
             let dir = crate::fsutil::private_temp_dir().unwrap();
-            let marker = dir.join(format!("stt-inj-{}-{}", std::process::id(), crate::fsutil::now_ms()));
+            let marker = dir.join(format!(
+                "stt-inj-{}-{}",
+                std::process::id(),
+                crate::fsutil::now_ms()
+            ));
             let injected = format!("/bin/echo ok; touch {}", marker.display());
             let tr = ProviderTranscriber {
                 provider: SttProvider::Command(injected),

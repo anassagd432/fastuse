@@ -132,10 +132,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}\n\
         events.len()
     ));
     if let Some(err) = &task.error {
-        html.push_str(&format!(
-            "<pre>{}</pre>\n",
-            safe_text(redactor, err)
-        ));
+        html.push_str(&format!("<pre>{}</pre>\n", safe_text(redactor, err)));
     }
     html.push_str("</header>\n");
 
@@ -296,7 +293,8 @@ mod tests {
                 risk: Some("overwrite".into()),
                 is_overwrite: true,
                 tainted_hint: true,
-                redacted_args_json: serde_json::json!({"cmd": xss, "token": "supersecret99"}).to_string(),
+                redacted_args_json: serde_json::json!({"cmd": xss, "token": "supersecret99"})
+                    .to_string(),
                 redacted_output_json: Some(serde_json::json!({"out": xss}).to_string()),
                 evidence_json: Some(serde_json::json!({"verdict": "PASS"}).to_string()),
                 error: Some(xss.into()),
@@ -323,7 +321,13 @@ mod tests {
             })
             .unwrap();
         store
-            .append_event("t-xss", Some("s1"), "note", &serde_json::json!({"msg": xss}).to_string(), 3)
+            .append_event(
+                "t-xss",
+                Some("s1"),
+                "note",
+                &serde_json::json!({"msg": xss}).to_string(),
+                3,
+            )
             .unwrap();
 
         let html = export_task_trace_html(&store, "t-xss", &Redactor::new()).unwrap();

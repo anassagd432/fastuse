@@ -17,9 +17,7 @@ use crate::fsutil;
 use crate::policy::{ApprovalBroker, Decision, PolicyEngine, RiskClass, UntrustedContent};
 use crate::redact::Redactor;
 use crate::state_guard::{begin_idempotent, finish_idempotent, request_sha256, IdempotencyCheck};
-use crate::store::{
-    ApprovalRecord, IdempotencyState, TaskRecord, TaskStepRecord, TaskStore,
-};
+use crate::store::{ApprovalRecord, IdempotencyState, TaskRecord, TaskStepRecord, TaskStore};
 
 pub use crate::store::TaskState;
 
@@ -31,8 +29,13 @@ use skills::SkillRegistry;
 pub fn can_transition(from: TaskState, to: TaskState) -> bool {
     use TaskState::*;
     match (from, to) {
-        (Planning, Running | Pausing | Paused | AwaitingInput | Interrupted | Failed | Stopped) => true,
-        (Running, Pausing | Paused | AwaitingInput | Interrupted | Succeeded | Failed | Stopped) => true,
+        (Planning, Running | Pausing | Paused | AwaitingInput | Interrupted | Failed | Stopped) => {
+            true
+        }
+        (
+            Running,
+            Pausing | Paused | AwaitingInput | Interrupted | Succeeded | Failed | Stopped,
+        ) => true,
         (Pausing, Paused | Running | Interrupted | Failed | Stopped) => true,
         (Paused, Running | AwaitingInput | Interrupted | Failed | Stopped) => true,
         (AwaitingInput, Running | Paused | Interrupted | Failed | Stopped) => true,
@@ -43,7 +46,10 @@ pub fn can_transition(from: TaskState, to: TaskState) -> bool {
 }
 
 pub fn is_terminal(state: TaskState) -> bool {
-    matches!(state, TaskState::Succeeded | TaskState::Failed | TaskState::Stopped)
+    matches!(
+        state,
+        TaskState::Succeeded | TaskState::Failed | TaskState::Stopped
+    )
 }
 
 pub fn transition_state(
@@ -107,13 +113,38 @@ impl Budget {
     pub fn from_json(v: &Value) -> Self {
         let d = Self::default();
         Self {
-            max_turns: v.get("max_turns").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(d.max_turns),
-            max_steps: v.get("max_steps").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(d.max_steps),
-            max_wall_ms: v.get("max_wall_ms").and_then(Value::as_u64).unwrap_or(d.max_wall_ms),
-            max_input_tokens: v.get("max_input_tokens").and_then(Value::as_u64).unwrap_or(d.max_input_tokens),
-            max_output_tokens: v.get("max_output_tokens").and_then(Value::as_u64).unwrap_or(d.max_output_tokens),
-            max_retries_per_step: v.get("max_retries_per_step").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(d.max_retries_per_step),
-            max_replans: v.get("max_replans").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(d.max_replans),
+            max_turns: v
+                .get("max_turns")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(d.max_turns),
+            max_steps: v
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(d.max_steps),
+            max_wall_ms: v
+                .get("max_wall_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(d.max_wall_ms),
+            max_input_tokens: v
+                .get("max_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(d.max_input_tokens),
+            max_output_tokens: v
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(d.max_output_tokens),
+            max_retries_per_step: v
+                .get("max_retries_per_step")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(d.max_retries_per_step),
+            max_replans: v
+                .get("max_replans")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(d.max_replans),
         }
     }
 
@@ -126,10 +157,16 @@ impl Budget {
         elapsed_ms: u64,
     ) -> Result<(), String> {
         if turns > self.max_turns {
-            return Err(format!("budget exceeded: turns {turns} > {}", self.max_turns));
+            return Err(format!(
+                "budget exceeded: turns {turns} > {}",
+                self.max_turns
+            ));
         }
         if steps > self.max_steps {
-            return Err(format!("budget exceeded: steps {steps} > {}", self.max_steps));
+            return Err(format!(
+                "budget exceeded: steps {steps} > {}",
+                self.max_steps
+            ));
         }
         if input_tokens > self.max_input_tokens {
             return Err(format!(
@@ -156,6 +193,7 @@ impl Budget {
 /// Host execution transport seam (remote daemon intentionally deferred).
 pub trait HostTransport: Send + Sync {
     fn id(&self) -> &str;
+    #[allow(dead_code)]
     fn is_local(&self) -> bool {
         true
     }
@@ -170,6 +208,7 @@ impl HostTransport for LocalTransport {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutorProfile {
     ComputerUse,
@@ -279,6 +318,7 @@ impl ExecutorBundle {
 }
 
 /// Objective evidence checks evaluated by `Assessor` (never trusting LLM `"done"` text alone).
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvidenceAssertion {
     TextContains(String),
@@ -295,15 +335,23 @@ impl EvidenceAssertion {
     pub fn to_json(&self) -> Value {
         match self {
             EvidenceAssertion::TextContains(s) => json!({"kind": "text_contains", "value": s}),
-            EvidenceAssertion::TextNotContains(s) => json!({"kind": "text_not_contains", "value": s}),
+            EvidenceAssertion::TextNotContains(s) => {
+                json!({"kind": "text_not_contains", "value": s})
+            }
             EvidenceAssertion::UrlMatches(s) => json!({"kind": "url_matches", "value": s}),
-            EvidenceAssertion::WindowTitleMatches(s) => json!({"kind": "window_title_matches", "value": s}),
+            EvidenceAssertion::WindowTitleMatches(s) => {
+                json!({"kind": "window_title_matches", "value": s})
+            }
             EvidenceAssertion::ExitCodeEquals(c) => json!({"kind": "exit_code_equals", "value": c}),
-            EvidenceAssertion::FileExists(p) => json!({"kind": "file_exists", "path": p.display().to_string()}),
+            EvidenceAssertion::FileExists(p) => {
+                json!({"kind": "file_exists", "path": p.display().to_string()})
+            }
             EvidenceAssertion::FileSha256Matches { path, sha256 } => {
                 json!({"kind": "file_sha256_matches", "path": path.display().to_string(), "sha256": sha256})
             }
-            EvidenceAssertion::StateKeyNonEmpty(k) => json!({"kind": "state_key_non_empty", "key": k}),
+            EvidenceAssertion::StateKeyNonEmpty(k) => {
+                json!({"kind": "state_key_non_empty", "key": k})
+            }
         }
     }
 }
@@ -337,7 +385,10 @@ impl Assessor {
         }
         if output.is_error {
             if output.dispatched {
-                return AssessmentVerdict::Failed(format!("dispatched step failed: {}", output.text));
+                return AssessmentVerdict::Failed(format!(
+                    "dispatched step failed: {}",
+                    output.text
+                ));
             }
             return AssessmentVerdict::Failed(output.text.clone());
         }
@@ -384,14 +435,17 @@ fn check_assertion(output: &ExecutorOutput, assertion: &EvidenceAssertion) -> Re
             if !output.text.contains(needle.as_str()) {
                 Ok(())
             } else {
-                Err(format!("TextNotContains failed: found forbidden '{needle}'"))
+                Err(format!(
+                    "TextNotContains failed: found forbidden '{needle}'"
+                ))
             }
         }
         EvidenceAssertion::UrlMatches(pat) => {
             let Some(ref u) = output.url else {
                 return Err(format!("UrlMatches failed: no URL observed for '{pat}'"));
             };
-            if wildcard_match_ci(pat, u) || u.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+            if wildcard_match_ci(pat, u)
+                || u.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
             {
                 Ok(())
             } else {
@@ -404,7 +458,8 @@ fn check_assertion(output: &ExecutorOutput, assertion: &EvidenceAssertion) -> Re
                     "WindowTitleMatches failed: no window title observed for '{pat}'"
                 ));
             };
-            if wildcard_match_ci(pat, t) || t.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+            if wildcard_match_ci(pat, t)
+                || t.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
             {
                 Ok(())
             } else {
@@ -438,11 +493,7 @@ fn check_assertion(output: &ExecutorOutput, assertion: &EvidenceAssertion) -> Re
             }
         }
         EvidenceAssertion::StateKeyNonEmpty(key) => {
-            if output
-                .state
-                .get(key)
-                .map_or(false, |v| !v.trim().is_empty())
-            {
+            if output.state.get(key).is_some_and(|v| !v.trim().is_empty()) {
                 Ok(())
             } else {
                 Err(format!("StateKeyNonEmpty failed: state['{key}'] is empty"))
@@ -534,7 +585,9 @@ pub struct TaskOutcome {
     pub summary: String,
     pub steps_executed: usize,
     pub turns: usize,
+    #[allow(dead_code)]
     pub input_tokens: u64,
+    #[allow(dead_code)]
     pub output_tokens: u64,
     pub elapsed_ms: u64,
     pub deterministic_skill: Option<String>,
@@ -556,7 +609,10 @@ pub struct OrchestratorDeps {
 pub struct Planner;
 
 impl Planner {
-    pub fn build_initial_plan(spec: &TaskSpec, skills: &SkillRegistry) -> (Vec<PlanStep>, Option<String>) {
+    pub fn build_initial_plan(
+        spec: &TaskSpec,
+        skills: &SkillRegistry,
+    ) -> (Vec<PlanStep>, Option<String>) {
         if !spec.plan_steps.is_empty() {
             return (spec.plan_steps.clone(), None);
         }
@@ -605,17 +661,22 @@ impl Orchestrator {
         spec: &TaskSpec,
         provider: Option<&dyn ModelProvider>,
     ) -> Result<TaskOutcome, String> {
-        let task_id = spec
-            .task_id
-            .clone()
-            .unwrap_or_else(|| format!("task-{}", fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string())));
+        let task_id = spec.task_id.clone().unwrap_or_else(|| {
+            format!(
+                "task-{}",
+                fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string())
+            )
+        });
         let now = fsutil::now_ms();
         let rec = TaskRecord {
             task_id: task_id.clone(),
             title: self.deps.redactor.redact_str(&spec.goal),
             state: TaskState::Planning,
             pid: Some(std::process::id()),
-            workspace_root: spec.workspace_root.as_ref().map(|p| p.display().to_string()),
+            workspace_root: spec
+                .workspace_root
+                .as_ref()
+                .map(|p| p.display().to_string()),
             budget_json: Some(
                 spec.budget
                     .to_json(spec.parent_task_id.as_deref(), spec.replan_depth)
@@ -762,7 +823,13 @@ impl Orchestrator {
             .map(|s| s.step_id.as_str())
             .collect();
 
-        transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Running, None)?;
+        transition_state(
+            self.deps.store.as_ref(),
+            task_id,
+            cur_state,
+            TaskState::Running,
+            None,
+        )?;
         cur_state = TaskState::Running;
         let _ = self.deps.store.append_event(
             task_id,
@@ -793,9 +860,16 @@ impl Orchestrator {
                 if skip_ids.contains(step.step_id.as_str()) {
                     continue;
                 }
-                if let Err(reason) = self.check_control_and_cancel(&cancel, task_id, &mut cur_state) {
+                if let Err(reason) = self.check_control_and_cancel(&cancel, task_id, &mut cur_state)
+                {
                     let next = TaskState::Stopped;
-                    let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, next, Some(&reason));
+                    let _ = transition_state(
+                        self.deps.store.as_ref(),
+                        task_id,
+                        cur_state,
+                        next,
+                        Some(&reason),
+                    );
                     return Ok(TaskOutcome {
                         task_id: task_id.to_string(),
                         parent_task_id: spec.parent_task_id.clone(),
@@ -819,7 +893,13 @@ impl Orchestrator {
                     output_tokens,
                     started.elapsed().as_millis() as u64,
                 ) {
-                    let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Failed, Some(&b_err));
+                    let _ = transition_state(
+                        self.deps.store.as_ref(),
+                        task_id,
+                        cur_state,
+                        TaskState::Failed,
+                        Some(&b_err),
+                    );
                     return Ok(TaskOutcome {
                         task_id: task_id.to_string(),
                         parent_task_id: spec.parent_task_id.clone(),
@@ -948,7 +1028,13 @@ impl Orchestrator {
                     (TaskState::Interrupted, rm.clone(), Some(rm))
                 }
             };
-            transition_state(self.deps.store.as_ref(), task_id, cur_state, final_state, err.as_deref())?;
+            transition_state(
+                self.deps.store.as_ref(),
+                task_id,
+                cur_state,
+                final_state,
+                err.as_deref(),
+            )?;
             return Ok(TaskOutcome {
                 task_id: task_id.to_string(),
                 parent_task_id: spec.parent_task_id.clone(),
@@ -968,7 +1054,13 @@ impl Orchestrator {
         // 2. LLM-driven planning/execution loop when no deterministic skill/plan matched.
         let Some(model) = provider else {
             let msg = "no deterministic plan matched and no ModelProvider supplied".to_string();
-            let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Failed, Some(&msg));
+            let _ = transition_state(
+                self.deps.store.as_ref(),
+                task_id,
+                cur_state,
+                TaskState::Failed,
+                Some(&msg),
+            );
             return Ok(TaskOutcome {
                 task_id: task_id.to_string(),
                 parent_task_id: spec.parent_task_id.clone(),
@@ -994,7 +1086,13 @@ impl Orchestrator {
         let final_text;
         loop {
             if let Err(reason) = self.check_control_and_cancel(&cancel, task_id, &mut cur_state) {
-                let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Stopped, Some(&reason));
+                let _ = transition_state(
+                    self.deps.store.as_ref(),
+                    task_id,
+                    cur_state,
+                    TaskState::Stopped,
+                    Some(&reason),
+                );
                 return Ok(TaskOutcome {
                     task_id: task_id.to_string(),
                     parent_task_id: spec.parent_task_id.clone(),
@@ -1036,7 +1134,13 @@ impl Orchestrator {
                 output_tokens,
                 started.elapsed().as_millis() as u64,
             ) {
-                let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Failed, Some(&b_err));
+                let _ = transition_state(
+                    self.deps.store.as_ref(),
+                    task_id,
+                    cur_state,
+                    TaskState::Failed,
+                    Some(&b_err),
+                );
                 return Ok(TaskOutcome {
                     task_id: task_id.to_string(),
                     parent_task_id: spec.parent_task_id.clone(),
@@ -1099,7 +1203,13 @@ impl Orchestrator {
                 output_tokens,
                 started.elapsed().as_millis() as u64,
             ) {
-                let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Failed, Some(&b_err));
+                let _ = transition_state(
+                    self.deps.store.as_ref(),
+                    task_id,
+                    cur_state,
+                    TaskState::Failed,
+                    Some(&b_err),
+                );
                 return Ok(TaskOutcome {
                     task_id: task_id.to_string(),
                     parent_task_id: spec.parent_task_id.clone(),
@@ -1136,7 +1246,13 @@ impl Orchestrator {
                     output_tokens,
                     started.elapsed().as_millis() as u64,
                 ) {
-                    let _ = transition_state(self.deps.store.as_ref(), task_id, cur_state, TaskState::Failed, Some(&b_err));
+                    let _ = transition_state(
+                        self.deps.store.as_ref(),
+                        task_id,
+                        cur_state,
+                        TaskState::Failed,
+                        Some(&b_err),
+                    );
                     return Ok(TaskOutcome {
                         task_id: task_id.to_string(),
                         parent_task_id: spec.parent_task_id.clone(),
@@ -1222,7 +1338,13 @@ impl Orchestrator {
                 (TaskState::Interrupted, rm.clone(), Some(rm))
             }
         };
-        transition_state(self.deps.store.as_ref(), task_id, cur_state, final_state, err.as_deref())?;
+        transition_state(
+            self.deps.store.as_ref(),
+            task_id,
+            cur_state,
+            final_state,
+            err.as_deref(),
+        )?;
         Ok(TaskOutcome {
             task_id: task_id.to_string(),
             parent_task_id: spec.parent_task_id.clone(),
@@ -1249,7 +1371,8 @@ impl Orchestrator {
         if let Some(ref ctrl) = self.deps.task_ctrl {
             if matches!(
                 ctrl.state(),
-                crate::control::TaskControlState::Pausing | crate::control::TaskControlState::Paused
+                crate::control::TaskControlState::Pausing
+                    | crate::control::TaskControlState::Paused
             ) {
                 let _ = transition_state(
                     self.deps.store.as_ref(),
@@ -1308,7 +1431,10 @@ impl Orchestrator {
         let _ = self.deps.store.upsert_step(&srec);
 
         // 2. Policy gate + approval broker.
-        let decision = self.deps.policy.evaluate(&step.tool, &step.args, tainted_ctx);
+        let decision = self
+            .deps
+            .policy
+            .evaluate(&step.tool, &step.args, tainted_ctx);
         match decision {
             Decision::Allow => {}
             Decision::Deny(reason) => {
@@ -1400,7 +1526,8 @@ impl Orchestrator {
                 Ok(IdempotencyCheck::Replay { response_json }) => {
                     let text = response_json.unwrap_or_default();
                     srec.state = "verified".into();
-                    srec.redacted_output_json = Some(json!({"replayed": true, "text": red.redact_str(&text)}).to_string());
+                    srec.redacted_output_json =
+                        Some(json!({"replayed": true, "text": red.redact_str(&text)}).to_string());
                     srec.finished_at_ms = Some(fsutil::now_ms());
                     let _ = self.deps.store.upsert_step(&srec);
                     return (
@@ -1512,9 +1639,11 @@ impl Orchestrator {
         let red_out_text = red.redact_str(&out.text);
         let (step_state, idem_state, err_opt) = match &verdict {
             AssessmentVerdict::Verified => ("verified", IdempotencyState::Succeeded, None),
-            AssessmentVerdict::Ambiguous(m) => {
-                ("ambiguous", IdempotencyState::Ambiguous, Some(red.redact_str(m)))
-            }
+            AssessmentVerdict::Ambiguous(m) => (
+                "ambiguous",
+                IdempotencyState::Ambiguous,
+                Some(red.redact_str(m)),
+            ),
             AssessmentVerdict::Failed(m) => {
                 ("failed", IdempotencyState::Failed, Some(red.redact_str(m)))
             }
@@ -1576,7 +1705,12 @@ mod tests {
     }
 
     impl TerminalUseExecutor for CountingExecutor {
-        fn execute(&self, _tool: &str, _args: &Value, _cancel: Option<&CancelToken>) -> ExecutorOutput {
+        fn execute(
+            &self,
+            _tool: &str,
+            _args: &Value,
+            _cancel: Option<&CancelToken>,
+        ) -> ExecutorOutput {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.output.clone()
         }
@@ -1593,7 +1727,11 @@ mod tests {
         fn model(&self) -> &str {
             "stub-1"
         }
-        fn chat(&self, _req: &ChatRequest, _cancel: Option<&CancelToken>) -> Result<provider::ChatResponse, String> {
+        fn chat(
+            &self,
+            _req: &ChatRequest,
+            _cancel: Option<&CancelToken>,
+        ) -> Result<provider::ChatResponse, String> {
             let mut g = self.responses.lock().unwrap();
             if g.is_empty() {
                 Ok(provider::ChatResponse {
@@ -1676,8 +1814,13 @@ mod tests {
         let parent = orch.run_task(&spec, None).unwrap();
         assert_eq!(parent.state, TaskState::Succeeded);
 
-        let child = orch.replan_task(&parent.task_id, "second goal", spec, None).unwrap();
-        assert_eq!(child.parent_task_id.as_deref(), Some(parent.task_id.as_str()));
+        let child = orch
+            .replan_task(&parent.task_id, "second goal", spec, None)
+            .unwrap();
+        assert_eq!(
+            child.parent_task_id.as_deref(),
+            Some(parent.task_id.as_str())
+        );
         assert_eq!(child.state, TaskState::Succeeded);
         let events = store.list_events(&child.task_id).unwrap();
         assert!(events.iter().any(|e| e.kind == "replan_from"));
@@ -1743,7 +1886,11 @@ mod tests {
         let out = orch.resume_task("t-crash", &spec, None).unwrap();
         assert_eq!(out.state, TaskState::Interrupted);
         assert_eq!(out.ambiguous_step_id.as_deref(), Some("s-side-effect"));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "dispatched step must NEVER be replayed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "dispatched step must NEVER be replayed"
+        );
     }
 
     #[test]
@@ -1774,7 +1921,11 @@ mod tests {
         let out = orch.run_task(&spec, None).unwrap();
         assert_eq!(out.state, TaskState::Interrupted);
         assert_eq!(out.ambiguous_step_id.as_deref(), Some("s-ambig"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "AMBIGUOUS must halt with 0 retries");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "AMBIGUOUS must halt with 0 retries"
+        );
     }
 
     #[test]
@@ -1838,7 +1989,10 @@ mod tests {
             },
             EvidenceAssertion::StateKeyNonEmpty("token".into()),
         ];
-        assert_eq!(Assessor::verify(&ev_out, &assertions), AssessmentVerdict::Verified);
+        assert_eq!(
+            Assessor::verify(&ev_out, &assertions),
+            AssessmentVerdict::Verified
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 }

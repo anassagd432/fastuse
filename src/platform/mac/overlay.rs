@@ -21,13 +21,17 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezelStyle, NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType, NSColor,
-    NSDeviceRGBColorSpace, NSFont, NSImage, NSImageView, NSPanel, NSScreen, NSTextAlignment, NSTextField,
-    NSTitlePosition, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSBackingStoreType, NSBezelStyle, NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSColor, NSDeviceRGBColorSpace, NSFont, NSImage, NSImageView, NSPanel, NSScreen,
+    NSTextAlignment, NSTextField, NSTitlePosition, NSWindow, NSWindowCollectionBehavior,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, NSThread};
 
-use crate::overlay::{self, ConfirmCardDecision, ConfirmCardReply, ConfirmCardSpec, GuideCue, Surface, CANVAS, RIPPLE_FRAMES, TIP};
+use crate::overlay::{
+    self, ConfirmCardDecision, ConfirmCardReply, ConfirmCardSpec, GuideCue, Surface, CANVAS,
+    RIPPLE_FRAMES, TIP,
+};
 
 const CARD_W: f64 = 360.0;
 const CARD_H: f64 = 140.0;
@@ -36,7 +40,11 @@ const CARD_H: f64 = 140.0;
 
 extern "C" {
     static _dispatch_main_q: c_void;
-    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
 }
 
 extern "C" fn trampoline<F: FnOnce()>(ctx: *mut c_void) {
@@ -53,7 +61,10 @@ fn on_main<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Run `f` on the main thread and wait up to `timeout` (runs inline if already on main thread).
-fn on_main_sync_timeout<R: Send + 'static, F: FnOnce() -> R + Send + 'static>(f: F, timeout: Duration) -> Option<R> {
+fn on_main_sync_timeout<R: Send + 'static, F: FnOnce() -> R + Send + 'static>(
+    f: F,
+    timeout: Duration,
+) -> Option<R> {
     if NSThread::isMainThread_class() {
         return Some(f());
     }
@@ -98,7 +109,12 @@ define_class!(
 );
 
 impl CardActionTarget {
-    fn new(mtm: MainThreadMarker, card_id: String, panel: Retained<NSPanel>, reply: Arc<Mutex<Option<ConfirmCardReply>>>) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        card_id: String,
+        panel: Retained<NSPanel>,
+        reply: Arc<Mutex<Option<ConfirmCardReply>>>,
+    ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(CardTargetIvars {
             card_id: RefCell::new(card_id),
             panel: RefCell::new(Some(panel)),
@@ -108,7 +124,12 @@ impl CardActionTarget {
     }
 
     fn finish(&self, decision: ConfirmCardDecision) {
-        let id = self.ivars().card_id.borrow_mut().drain(..).collect::<String>();
+        let id = self
+            .ivars()
+            .card_id
+            .borrow_mut()
+            .drain(..)
+            .collect::<String>();
         if id.is_empty() {
             return;
         }
@@ -178,7 +199,12 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 
 fn ns_color(c: (f32, f32, f32), k: f32, a: f64) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha((c.0 * k / 255.0) as f64, (c.1 * k / 255.0) as f64, (c.2 * k / 255.0) as f64, a)
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        (c.0 * k / 255.0) as f64,
+        (c.1 * k / 255.0) as f64,
+        (c.2 * k / 255.0) as f64,
+        a,
+    )
 }
 
 /// A bitmap of premultiplied 0xAARRGGBB pixels shown at `lw`x`lh` points.
@@ -219,16 +245,31 @@ impl Ui {
         let primary = screens.firstObject()?;
         let backing = primary.backingScaleFactor();
         let primary_h = primary.frame().size.height;
-        let recordable = std::env::var("FASTUSE_RECORDABLE").map(|v| v == "1").unwrap_or(false);
+        let recordable = std::env::var("FASTUSE_RECORDABLE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
-        let cursor = overlay_window(mtm, rect(0.0, 0.0, CANVAS as f64, CANVAS as f64), 1002, recordable, true);
-        let cursor_view = NSImageView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, CANVAS as f64, CANVAS as f64));
+        let cursor = overlay_window(
+            mtm,
+            rect(0.0, 0.0, CANVAS as f64, CANVAS as f64),
+            1002,
+            recordable,
+            true,
+        );
+        let cursor_view =
+            NSImageView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, CANVAS as f64, CANVAS as f64));
         cursor.setContentView(Some(&cursor_view));
         let size = (CANVAS as f64 * backing).ceil() as i32;
         let s = backing as f32;
         let mut sprites = Vec::new();
         let mut add = |ring: Option<(f32, f32)>| {
-            if let Some(i) = make_image(size, size, CANVAS as f64, CANVAS as f64, &overlay::render_cursor(size, s, ring)) {
+            if let Some(i) = make_image(
+                size,
+                size,
+                CANVAS as f64,
+                CANVAS as f64,
+                &overlay::render_cursor(size, s, ring),
+            ) {
                 sprites.push(i);
             }
         };
@@ -286,7 +327,9 @@ impl Ui {
         let (bw, bh) = overlay::banner_size(text, 1.0);
         let (bw, bh) = (bw as f64, bh as f64);
         let frame = rect(p.x + (p.w - bw) / 2.0, p.top - bh - 10.0, bw, bh);
-        if let (Some(win), Some(pill), Some(label)) = (&self.banner, &self.banner_box, &self.banner_label) {
+        if let (Some(win), Some(pill), Some(label)) =
+            (&self.banner, &self.banner_box, &self.banner_label)
+        {
             win.setFrame_display(frame, true);
             pill.setFrame(rect(0.0, 0.0, bw, bh));
             pill.setCornerRadius(bh / 2.0);
@@ -331,14 +374,25 @@ impl Ui {
         self.primary_h = screens.first().map(|s| s.h).unwrap_or(self.primary_h);
         for (s, px) in screens.iter().zip(glow) {
             let (wpx, hpx) = ((s.w * s.backing) as i32, (s.h * s.backing) as i32);
-            let Some(img) = make_image(wpx, hpx, s.w, s.h, &px) else { continue };
-            let win = overlay_window(self.mtm, rect(s.x, s.y, s.w, s.h), 1000, self.recordable, false);
+            let Some(img) = make_image(wpx, hpx, s.w, s.h, &px) else {
+                continue;
+            };
+            let win = overlay_window(
+                self.mtm,
+                rect(s.x, s.y, s.w, s.h),
+                1000,
+                self.recordable,
+                false,
+            );
             let view = NSImageView::imageViewWithImage(&img, self.mtm);
             view.setFrame(rect(0.0, 0.0, s.w, s.h));
             win.setContentView(Some(&view));
             self.glow.push(win);
         }
-        if let (Some(text), Some(p)) = (self.banner_override.clone().or_else(overlay::banner_text), screens.first().copied()) {
+        if let (Some(text), Some(p)) = (
+            self.banner_override.clone().or_else(overlay::banner_text),
+            screens.first().copied(),
+        ) {
             self.ensure_banner(&text, p);
         }
     }
@@ -346,7 +400,9 @@ impl Ui {
     fn set_banner_override(&mut self, text: Option<String>) {
         self.banner_override = text;
         let eff = self.banner_override.clone().or_else(overlay::banner_text);
-        let Some(p) = self.primary_screen() else { return };
+        let Some(p) = self.primary_screen() else {
+            return;
+        };
         self.primary_h = p.h;
         match eff {
             Some(t) => {
@@ -368,26 +424,52 @@ impl Ui {
         }
     }
 
-    fn show_annotation(&mut self, target: Option<([i32; 4], Option<String>, Vec<u32>, i32, i32, f64, f64)>) {
+    #[allow(clippy::type_complexity)]
+    fn show_annotation(
+        &mut self,
+        target: Option<([i32; 4], Option<String>, Vec<u32>, i32, i32, f64, f64)>,
+    ) {
         if let Some(old) = self.annotation.take() {
             old.orderOut(None);
         }
-        let Some(([l, t, r, b], label, px, wpx, hpx, bw, bh)) = target else { return };
-        let Some(p) = self.primary_screen() else { return };
+        let Some(([l, t, r, b], label, px, wpx, hpx, bw, bh)) = target else {
+            return;
+        };
+        let Some(p) = self.primary_screen() else {
+            return;
+        };
         self.primary_h = p.h;
-        let label_h = if label.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) { 24.0 } else { 0.0 };
+        let label_h = if label
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            24.0
+        } else {
+            0.0
+        };
         let above = t as f64 >= label_h + 6.0;
         let total_h = bh + label_h;
         let label_w = label
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(|s| ((s.chars().count() as f64 * 7.2 + 18.0).max(40.0)).min(360.0))
+            .map(|s| (s.chars().count() as f64 * 7.2 + 18.0).clamp(40.0, 360.0))
             .unwrap_or(0.0);
         let win_w = bw.max(label_w);
         let win_x = (l as f64 - 4.0).clamp(p.x, (p.x + p.w - win_w).max(p.x));
-        let top_y = if above { t as f64 - 4.0 - label_h } else { t as f64 - 4.0 };
+        let top_y = if above {
+            t as f64 - 4.0 - label_h
+        } else {
+            t as f64 - 4.0
+        };
         let cocoa_y = p.h - (top_y + total_h);
-        let win = overlay_window(self.mtm, rect(win_x, cocoa_y, win_w, total_h), 1001, self.recordable, false);
+        let win = overlay_window(
+            self.mtm,
+            rect(win_x, cocoa_y, win_w, total_h),
+            1001,
+            self.recordable,
+            false,
+        );
 
         let container = NSBox::initWithFrame(self.mtm.alloc(), rect(0.0, 0.0, win_w, total_h));
         container.setBoxType(NSBoxType::Custom);
@@ -440,7 +522,13 @@ impl Ui {
         }
         let Some(bmp) = bmp else { return };
         self.primary_h = primary_h;
-        let Some(img) = make_image(bmp.w, bmp.h, bmp.logical_w as f64, bmp.logical_h as f64, &bmp.pixels) else {
+        let Some(img) = make_image(
+            bmp.w,
+            bmp.h,
+            bmp.logical_w as f64,
+            bmp.logical_h as f64,
+            &bmp.pixels,
+        ) else {
             return;
         };
         let cocoa_x = bmp.origin[0] as f64;
@@ -454,7 +542,11 @@ impl Ui {
         self.guide = Some(win);
     }
 
-    fn show_confirm_card(&mut self, card: Option<ConfirmCardSpec>, reply: Arc<Mutex<Option<ConfirmCardReply>>>) {
+    fn show_confirm_card(
+        &mut self,
+        card: Option<ConfirmCardSpec>,
+        reply: Arc<Mutex<Option<ConfirmCardReply>>>,
+    ) {
         if let Some(t) = self.card_target.take() {
             t.disarm();
         }
@@ -462,7 +554,9 @@ impl Ui {
             old.orderOut(None);
         }
         let Some(card) = card else { return };
-        let Some(p) = self.primary_screen() else { return };
+        let Some(p) = self.primary_screen() else {
+            return;
+        };
         self.primary_h = p.h;
         let px = p.x + p.w - CARD_W - 14.0;
         let py = p.top - CARD_H - 12.0;
@@ -515,14 +609,20 @@ impl Ui {
 
         if let Some(content) = bg.contentView() {
             if card.tainted_hint {
-                let warn = NSBox::initWithFrame(self.mtm.alloc(), rect(10.0, CARD_H - 26.0, CARD_W - 20.0, 18.0));
+                let warn = NSBox::initWithFrame(
+                    self.mtm.alloc(),
+                    rect(10.0, CARD_H - 26.0, CARD_W - 20.0, 18.0),
+                );
                 warn.setBoxType(NSBoxType::Custom);
                 warn.setTitlePosition(NSTitlePosition::NoTitle);
                 warn.setBorderWidth(0.0);
                 warn.setCornerRadius(4.0);
                 warn.setContentViewMargins(NSSize::new(0.0, 0.0));
                 warn.setFillColor(&ns_color((217.0, 119.0, 6.0), 1.0, 0.95));
-                let wt = NSTextField::labelWithString(&NSString::from_str("TAINTED — untrusted page/UI content detected"), self.mtm);
+                let wt = NSTextField::labelWithString(
+                    &NSString::from_str("TAINTED — untrusted page/UI content detected"),
+                    self.mtm,
+                );
                 wt.setFont(Some(&NSFont::boldSystemFontOfSize(10.5)));
                 wt.setTextColor(Some(&NSColor::whiteColor()));
                 wt.setAlignment(NSTextAlignment::Center);
@@ -533,9 +633,14 @@ impl Ui {
                 content.addSubview(&warn);
             }
 
-            let title_y = if card.tainted_hint { CARD_H - 50.0 } else { CARD_H - 30.0 };
+            let title_y = if card.tainted_hint {
+                CARD_H - 50.0
+            } else {
+                CARD_H - 30.0
+            };
             let badge_w = if card.is_overwrite { 84.0 } else { 72.0 };
-            let title_lbl = NSTextField::labelWithString(&NSString::from_str(&card.title), self.mtm);
+            let title_lbl =
+                NSTextField::labelWithString(&NSString::from_str(&card.title), self.mtm);
             title_lbl.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
             title_lbl.setTextColor(Some(&NSColor::whiteColor()));
             title_lbl.setFrame(rect(12.0, title_y, CARD_W - badge_w - 30.0, 18.0));
@@ -546,7 +651,10 @@ impl Ui {
             } else {
                 card.risk.to_ascii_uppercase()
             };
-            let badge = NSBox::initWithFrame(self.mtm.alloc(), rect(CARD_W - badge_w - 12.0, title_y - 1.0, badge_w, 19.0));
+            let badge = NSBox::initWithFrame(
+                self.mtm.alloc(),
+                rect(CARD_W - badge_w - 12.0, title_y - 1.0, badge_w, 19.0),
+            );
             badge.setBoxType(NSBoxType::Custom);
             badge.setTitlePosition(NSTitlePosition::NoTitle);
             badge.setBorderWidth(0.0);
@@ -570,7 +678,10 @@ impl Ui {
 
             let summary_y = 42.0;
             let summary_h = (title_y - summary_y - 4.0).max(28.0);
-            let summary = NSTextField::wrappingLabelWithString(&NSString::from_str(&card.action_summary), self.mtm);
+            let summary = NSTextField::wrappingLabelWithString(
+                &NSString::from_str(&card.action_summary),
+                self.mtm,
+            );
             summary.setEditable(false);
             summary.setUsesSingleLineMode(false);
             summary.setMaximumNumberOfLines(3);
@@ -581,7 +692,8 @@ impl Ui {
 
             let target = CardActionTarget::new(self.mtm, card.id.clone(), panel.clone(), reply);
 
-            let deny_btn = NSButton::initWithFrame(self.mtm.alloc(), rect(CARD_W - 196.0, 10.0, 86.0, 26.0));
+            let deny_btn =
+                NSButton::initWithFrame(self.mtm.alloc(), rect(CARD_W - 196.0, 10.0, 86.0, 26.0));
             deny_btn.setTitle(&NSString::from_str("Deny"));
             deny_btn.setButtonType(NSButtonType::MomentaryLight);
             deny_btn.setBezelStyle(NSBezelStyle::Push);
@@ -591,8 +703,13 @@ impl Ui {
             }
             content.addSubview(&deny_btn);
 
-            let approve_btn = NSButton::initWithFrame(self.mtm.alloc(), rect(CARD_W - 102.0, 10.0, 90.0, 26.0));
-            approve_btn.setTitle(&NSString::from_str(if card.is_overwrite { "Overwrite" } else { "Approve" }));
+            let approve_btn =
+                NSButton::initWithFrame(self.mtm.alloc(), rect(CARD_W - 102.0, 10.0, 90.0, 26.0));
+            approve_btn.setTitle(&NSString::from_str(if card.is_overwrite {
+                "Overwrite"
+            } else {
+                "Approve"
+            }));
             approve_btn.setButtonType(NSButtonType::MomentaryLight);
             approve_btn.setBezelStyle(NSBezelStyle::Push);
             let approve_col = if card.is_overwrite {
@@ -617,7 +734,13 @@ impl Ui {
 }
 
 /// A transparent, click-through window above everything, on every Space, that never takes focus.
-fn overlay_window(mtm: MainThreadMarker, frame: NSRect, level: isize, recordable: bool, keep_in_capture: bool) -> Retained<NSWindow> {
+fn overlay_window(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    level: isize,
+    recordable: bool,
+    keep_in_capture: bool,
+) -> Retained<NSWindow> {
     // SAFETY: standard NSWindow construction on the main thread; the window is kept alive by `Retained`.
     unsafe {
         let w = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -686,7 +809,10 @@ impl Surface for MacSurface {
         // Accessibility/CoreGraphics points have their origin top-left; Cocoa's is bottom-left.
         on_main(move || {
             with_ui(|ui| {
-                ui.cursor.setFrameOrigin(NSPoint::new(x as f64 - TIP as f64, ui.primary_h - y as f64 - (CANVAS - TIP) as f64));
+                ui.cursor.setFrameOrigin(NSPoint::new(
+                    x as f64 - TIP as f64,
+                    ui.primary_h - y as f64 - (CANVAS - TIP) as f64,
+                ));
             });
         });
     }
@@ -724,7 +850,9 @@ impl Surface for MacSurface {
             );
             return;
         }
-        let Some(screens) = on_main_sync(|| with_ui(|ui| ui.screens())).flatten() else { return };
+        let Some(screens) = on_main_sync(|| with_ui(|ui| ui.screens())).flatten() else {
+            return;
+        };
         if screens == self.shown {
             on_main(|| {
                 with_ui(|ui| {
@@ -740,7 +868,13 @@ impl Surface for MacSurface {
         // new or changed screens: render the glow here (off the main thread), then build the windows
         let px: Vec<Vec<u32>> = screens
             .iter()
-            .map(|s| overlay::render_glow((s.w * s.backing) as i32, (s.h * s.backing) as i32, s.backing as f32))
+            .map(|s| {
+                overlay::render_glow(
+                    (s.w * s.backing) as i32,
+                    (s.h * s.backing) as i32,
+                    s.backing as f32,
+                )
+            })
             .collect();
         let layout = screens.clone();
         on_main(move || {
@@ -764,7 +898,11 @@ impl Surface for MacSurface {
                     w.setAlphaValue(glow.clamp(0.0, 1.0) as f64);
                 }
                 if let Some(b) = &ui.banner {
-                    let alpha = if ui.banner_override.is_some() { 1.0 } else { banner.clamp(0.0, 1.0) as f64 };
+                    let alpha = if ui.banner_override.is_some() {
+                        1.0
+                    } else {
+                        banner.clamp(0.0, 1.0) as f64
+                    };
                     b.setAlphaValue(alpha);
                 }
             });
@@ -782,7 +920,11 @@ impl Surface for MacSurface {
             .shown
             .first()
             .map(|s| s.backing)
-            .or_else(|| on_main_sync(|| with_ui(|ui| ui.primary_screen().map(|s| s.backing))).flatten().flatten())
+            .or_else(|| {
+                on_main_sync(|| with_ui(|ui| ui.primary_screen().map(|s| s.backing)))
+                    .flatten()
+                    .flatten()
+            })
             .unwrap_or(2.0);
         let pad = 4.0;
         let bw = ((r[2] - r[0]).max(8) as f64 + pad * 2.0).clamp(12.0, 2400.0);
@@ -812,12 +954,20 @@ impl Surface for MacSurface {
         }
         let primary = if let Some(p) = self.shown.first().copied() {
             p
-        } else if let Some(p) = on_main_sync(|| with_ui(|ui| ui.primary_screen())).flatten().flatten() {
+        } else if let Some(p) = on_main_sync(|| with_ui(|ui| ui.primary_screen()))
+            .flatten()
+            .flatten()
+        {
             p
         } else {
             return;
         };
-        let bmp = overlay::render_guide_scene(primary.w as i32, primary.h as i32, primary.backing as f32, cues);
+        let bmp = overlay::render_guide_scene(
+            primary.w as i32,
+            primary.h as i32,
+            primary.backing as f32,
+            cues,
+        );
         let primary_h = primary.h;
         on_main(move || {
             with_ui(|ui| ui.show_guide_bitmap(bmp, primary_h));

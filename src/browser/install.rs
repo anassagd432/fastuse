@@ -21,8 +21,14 @@ pub const EXTENSION_ID: &str = "andnpcpahlilpjlipaogpekbnljedfcb";
 const EXTENSION_IDS: &[&str] = &[EXTENSION_ID];
 
 const EXTENSION_FILES: &[(&str, &str)] = &[
-    ("manifest.json", include_str!("../../extension/manifest.json")),
-    ("background.js", include_str!("../../extension/background.js")),
+    (
+        "manifest.json",
+        include_str!("../../extension/manifest.json"),
+    ),
+    (
+        "background.js",
+        include_str!("../../extension/background.js"),
+    ),
     ("actions.js", include_str!("../../extension/actions.js")),
     ("reader.js", include_str!("../../extension/reader.js")),
     ("popup.html", include_str!("../../extension/popup.html")),
@@ -33,7 +39,8 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dest
         .parent()
         .ok_or_else(|| format!("cannot determine parent directory for {}", dest.display()))?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
@@ -66,11 +73,19 @@ fn unpack_extension_to(dir: &Path) -> Result<PathBuf, String> {
         atomic_write_bytes(&dir.join(name), content.as_bytes())?;
         keep.insert(*name);
     }
-    atomic_write_bytes(&dir.join(EXT_VERSION_FILE), env!("CARGO_PKG_VERSION").as_bytes())?;
+    atomic_write_bytes(
+        &dir.join(EXT_VERSION_FILE),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+    )?;
     keep.insert(EXT_VERSION_FILE);
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?.flatten() {
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .flatten()
+    {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         if !keep.contains(name) && !path.is_dir() {
             let _ = std::fs::remove_file(&path);
         }
@@ -100,7 +115,10 @@ fn manifest_path() -> PathBuf {
 }
 
 fn origins() -> Vec<String> {
-    let mut v: Vec<String> = EXTENSION_IDS.iter().map(|i| format!("chrome-extension://{i}/")).collect();
+    let mut v: Vec<String> = EXTENSION_IDS
+        .iter()
+        .map(|i| format!("chrome-extension://{i}/"))
+        .collect();
     if let Ok(extra) = std::env::var("FASTUSE_EXTENSION_ID") {
         let id = extra.trim();
         if id.len() == 32 && id.chars().all(|c| c.is_ascii_lowercase()) {
@@ -123,22 +141,40 @@ fn fingerprint(bytes: &[u8]) -> String {
 #[cfg(windows)]
 const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Chrome", r"Software\Google\Chrome\NativeMessagingHosts"),
-    ("Brave", r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+    (
+        "Brave",
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+    ),
     ("Edge", r"Software\Microsoft\Edge\NativeMessagingHosts"),
 ];
 
 #[cfg(target_os = "macos")]
 const BROWSER_DIRS: &[(&str, &str)] = &[
-    ("Chrome", "Library/Application Support/Google/Chrome/NativeMessagingHosts"),
-    ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-    ("Edge", "Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
-    ("Chromium", "Library/Application Support/Chromium/NativeMessagingHosts"),
+    (
+        "Chrome",
+        "Library/Application Support/Google/Chrome/NativeMessagingHosts",
+    ),
+    (
+        "Brave",
+        "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+    ),
+    (
+        "Edge",
+        "Library/Application Support/Microsoft Edge/NativeMessagingHosts",
+    ),
+    (
+        "Chromium",
+        "Library/Application Support/Chromium/NativeMessagingHosts",
+    ),
 ];
 
 #[cfg(all(unix, not(target_os = "macos")))]
 const BROWSER_DIRS: &[(&str, &str)] = &[
     ("Chrome", ".config/google-chrome/NativeMessagingHosts"),
-    ("Brave", ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+    (
+        "Brave",
+        ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+    ),
     ("Edge", ".config/microsoft-edge/NativeMessagingHosts"),
     ("Chromium", ".config/chromium/NativeMessagingHosts"),
 ];
@@ -178,16 +214,37 @@ pub fn install() -> Result<String, String> {
     atomic_write_bytes(&mp, manifest_json.as_bytes())?;
 
     let ext_dir = unpack_extension()?;
-    let mut report = format!("host program: {}\nmanifest:     {}\nextension:    {}\n", dest.display(), mp.display(), ext_dir.display());
+    let mut report = format!(
+        "host program: {}\nmanifest:     {}\nextension:    {}\n",
+        dest.display(),
+        mp.display(),
+        ext_dir.display()
+    );
     #[cfg(windows)]
     for (name, key) in BROWSER_KEYS {
         let full = format!(r"HKCU\{key}\{HOST_NAME}");
         let ok = std::process::Command::new("reg")
-            .args(["add", &full, "/ve", "/t", "REG_SZ", "/d", &mp.display().to_string(), "/f"])
+            .args([
+                "add",
+                &full,
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &mp.display().to_string(),
+                "/f",
+            ])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        report += &format!("{name} host: {}\n", if ok { "registered" } else { "FAILED to register" });
+        report += &format!(
+            "{name} host: {}\n",
+            if ok {
+                "registered"
+            } else {
+                "FAILED to register"
+            }
+        );
     }
     #[cfg(unix)]
     {
@@ -200,8 +257,16 @@ pub fn install() -> Result<String, String> {
                 report += &format!("{name}: not installed, skipped\n");
                 continue;
             }
-            let ok = std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(&mp, dir.join(format!("{HOST_NAME}.json"))).is_ok();
-            report += &format!("{name} host: {}\n", if ok { "registered" } else { "FAILED to register" });
+            let ok = std::fs::create_dir_all(&dir).is_ok()
+                && std::fs::copy(&mp, dir.join(format!("{HOST_NAME}.json"))).is_ok();
+            report += &format!(
+                "{name} host: {}\n",
+                if ok {
+                    "registered"
+                } else {
+                    "FAILED to register"
+                }
+            );
         }
     }
     let reload_note = if super::live_hosts().is_empty() {
@@ -231,17 +296,49 @@ fn find_browser() -> Result<BrowserBin, String> {
     {
         let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let candidates = [
-            ("Brave", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".to_string(), "brave.exe"),
-            ("Brave", format!(r"{local_app}\BraveSoftware\Brave-Browser\Application\brave.exe"), "brave.exe"),
-            ("Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(), "chrome.exe"),
-            ("Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(), "chrome.exe"),
-            ("Chrome", format!(r"{local_app}\Google\Chrome\Application\chrome.exe"), "chrome.exe"),
-            ("Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(), "msedge.exe"),
-            ("Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(), "msedge.exe"),
+            (
+                "Brave",
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".to_string(),
+                "brave.exe",
+            ),
+            (
+                "Brave",
+                format!(r"{local_app}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                "brave.exe",
+            ),
+            (
+                "Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+                "chrome.exe",
+            ),
+            (
+                "Chrome",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
+                "chrome.exe",
+            ),
+            (
+                "Chrome",
+                format!(r"{local_app}\Google\Chrome\Application\chrome.exe"),
+                "chrome.exe",
+            ),
+            (
+                "Edge",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+                "msedge.exe",
+            ),
+            (
+                "Edge",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
+                "msedge.exe",
+            ),
         ];
         for (name, path, proc_name) in candidates {
             if std::path::Path::new(&path).exists() {
-                return Ok(BrowserBin { name, path, proc_name });
+                return Ok(BrowserBin {
+                    name,
+                    path,
+                    proc_name,
+                });
             }
         }
         Err("No Chromium browser (Brave, Chrome, Edge) found in standard locations".into())
@@ -250,10 +347,26 @@ fn find_browser() -> Result<BrowserBin, String> {
     #[cfg(target_os = "macos")]
     {
         let apps = [
-            ("Brave", "Brave Browser.app/Contents/MacOS/Brave Browser", "Brave Browser"),
-            ("Chrome", "Google Chrome.app/Contents/MacOS/Google Chrome", "Google Chrome"),
-            ("Chromium", "Chromium.app/Contents/MacOS/Chromium", "Chromium"),
-            ("Edge", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Microsoft Edge"),
+            (
+                "Brave",
+                "Brave Browser.app/Contents/MacOS/Brave Browser",
+                "Brave Browser",
+            ),
+            (
+                "Chrome",
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Google Chrome",
+            ),
+            (
+                "Chromium",
+                "Chromium.app/Contents/MacOS/Chromium",
+                "Chromium",
+            ),
+            (
+                "Edge",
+                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "Microsoft Edge",
+            ),
         ];
         let mut roots = vec![PathBuf::from("/Applications")];
         if let Ok(home) = std::env::var("HOME") {
@@ -288,7 +401,11 @@ fn find_browser() -> Result<BrowserBin, String> {
                 .map(|o| o.status.success())
                 .unwrap_or(false)
             {
-                return Ok(BrowserBin { name, path: bin.into(), proc_name: bin });
+                return Ok(BrowserBin {
+                    name,
+                    path: bin.into(),
+                    proc_name: bin,
+                });
             }
         }
         Err("No Chromium browser command found on PATH".into())
@@ -320,14 +437,18 @@ fn browser_running(proc_name: &str) -> bool {
 fn stop_browser(proc_name: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill").args(["/IM", proc_name, "/T"]).output();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", proc_name, "/T"])
+            .output();
         for _ in 0..10 {
             if !browser_running(proc_name) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        let _ = std::process::Command::new("taskkill").args(["/F", "/IM", proc_name, "/T"]).output();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", proc_name, "/T"])
+            .output();
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     #[cfg(target_os = "macos")]
@@ -341,12 +462,16 @@ fn stop_browser(proc_name: &str) {
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        let _ = std::process::Command::new("pkill").args(["-x", proc_name]).output();
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", proc_name])
+            .output();
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("pkill").args(["-x", proc_name]).output();
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", proc_name])
+            .output();
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
@@ -364,10 +489,14 @@ pub fn open_browser(url: Option<&str>, relaunch: bool, isolated: bool) -> Result
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn().map_err(|e| format!("failed to open tab in {}: {e}", bin.name))?;
+            cmd.spawn()
+                .map_err(|e| format!("failed to open tab in {}: {e}", bin.name))?;
             return Ok(format!("{} is already connected; opened {u}.", bin.name));
         }
-        return Ok(format!("{} is already running and connected to fastuse.", bin.name));
+        return Ok(format!(
+            "{} is already running and connected to fastuse.",
+            bin.name
+        ));
     }
 
     let running = browser_running(bin.proc_name);
@@ -405,7 +534,8 @@ pub fn open_browser(url: Option<&str>, relaunch: bool, isolated: bool) -> Result
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn().map_err(|e| format!("failed to launch {}: {e}", bin.name))?;
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch {}: {e}", bin.name))?;
 
     if use_isolated && running && !isolated {
         Ok(format!(
@@ -413,9 +543,17 @@ pub fn open_browser(url: Option<&str>, relaunch: bool, isolated: bool) -> Result
             bin.name, bin.name
         ))
     } else if use_isolated {
-        Ok(format!("Launched {} (isolated profile) with fastuse extension from {}", bin.name, ext_dir.display()))
+        Ok(format!(
+            "Launched {} (isolated profile) with fastuse extension from {}",
+            bin.name,
+            ext_dir.display()
+        ))
     } else {
-        Ok(format!("Launched {} with fastuse extension from {}", bin.name, ext_dir.display()))
+        Ok(format!(
+            "Launched {} with fastuse extension from {}",
+            bin.name,
+            ext_dir.display()
+        ))
     }
 }
 
@@ -424,14 +562,34 @@ pub fn uninstall() -> Result<String, String> {
     #[cfg(windows)]
     for (name, key) in BROWSER_KEYS {
         let full = format!(r"HKCU\{key}\{HOST_NAME}");
-        let ok = std::process::Command::new("reg").args(["delete", &full, "/f"]).output().map(|o| o.status.success()).unwrap_or(false);
-        report += &format!("{name}: {}\n", if ok { "unregistered" } else { "was not registered" });
+        let ok = std::process::Command::new("reg")
+            .args(["delete", &full, "/f"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        report += &format!(
+            "{name}: {}\n",
+            if ok {
+                "unregistered"
+            } else {
+                "was not registered"
+            }
+        );
     }
     #[cfg(unix)]
     if let Ok(home) = std::env::var("HOME") {
         for (name, rel) in BROWSER_DIRS {
-            let f = PathBuf::from(&home).join(rel).join(format!("{HOST_NAME}.json"));
-            report += &format!("{name}: {}\n", if std::fs::remove_file(f).is_ok() { "unregistered" } else { "was not registered" });
+            let f = PathBuf::from(&home)
+                .join(rel)
+                .join(format!("{HOST_NAME}.json"));
+            report += &format!(
+                "{name}: {}\n",
+                if std::fs::remove_file(f).is_ok() {
+                    "unregistered"
+                } else {
+                    "was not registered"
+                }
+            );
         }
     }
     let _ = std::fs::remove_file(manifest_path());
@@ -473,7 +631,9 @@ mod tests {
 
     #[test]
     fn origins_have_the_trailing_slash_chrome_requires() {
-        assert!(origins().iter().all(|o| o.starts_with("chrome-extension://") && o.ends_with('/')));
+        assert!(origins()
+            .iter()
+            .all(|o| o.starts_with("chrome-extension://") && o.ends_with('/')));
     }
 
     #[test]
@@ -493,7 +653,8 @@ mod tests {
             let is_runtime = [".js", ".html", ".json", ".css"]
                 .iter()
                 .any(|ext| name.ends_with(ext));
-            let is_test = name.contains(".test.") || name.contains("_test.") || name.starts_with("test_");
+            let is_test =
+                name.contains(".test.") || name.contains("_test.") || name.starts_with("test_");
             if is_runtime && !is_test && !registered.contains(name) {
                 missing.push(name.to_string());
             }

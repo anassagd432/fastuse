@@ -98,7 +98,9 @@ impl WorkflowLedger {
         }
         match self.states.get(idx) {
             Some(StepExecState::Pending | StepExecState::LookupFailed) => true,
-            Some(StepExecState::Dispatched | StepExecState::Verified | StepExecState::Ambiguous) => !side_effect,
+            Some(
+                StepExecState::Dispatched | StepExecState::Verified | StepExecState::Ambiguous,
+            ) => !side_effect,
             _ => false,
         }
     }
@@ -132,7 +134,13 @@ fn sanitize_macro_name(name: &str) -> Result<String, String> {
     let clean: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if clean.is_empty() {
         return Err("macro name cannot be empty".into());
@@ -142,9 +150,11 @@ fn sanitize_macro_name(name: &str) -> Result<String, String> {
 
 fn is_ephemeral_target(t: &str) -> bool {
     let t = t.trim();
-    (t.starts_with('[') && t.ends_with(']') && t[1..t.len() - 1].chars().all(|c| c.is_ascii_digit()))
+    (t.starts_with('[')
+        && t.ends_with(']')
+        && t[1..t.len() - 1].chars().all(|c| c.is_ascii_digit()))
         || (t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_digit()))
-        || t.split_once(':').map_or(false, |(sid, idx)| {
+        || t.split_once(':').is_some_and(|(sid, idx)| {
             sid.starts_with('s')
                 && sid.len() > 1
                 && sid[1..].chars().all(|c| c.is_ascii_digit())
@@ -174,7 +184,7 @@ pub fn sanitize_step_for_recording(step: &Value, stable_selectors: &[Value]) -> 
                 }
             }
             obj.insert("selectors".into(), Value::Array(combined.clone()));
-            if existing_target.as_deref().map_or(true, is_ephemeral_target) {
+            if existing_target.as_deref().is_none_or(is_ephemeral_target) {
                 if let Some(best) = combined.first() {
                     let ty = best["type"].as_str().unwrap_or("");
                     let val = best["value"].as_str().unwrap_or("");
@@ -185,7 +195,10 @@ pub fn sanitize_step_for_recording(step: &Value, stable_selectors: &[Value]) -> 
                                 obj.remove("target");
                             }
                             "testid" => {
-                                obj.insert("selector".into(), json!(format!("[data-testid=\"{val}\"]")));
+                                obj.insert(
+                                    "selector".into(),
+                                    json!(format!("[data-testid=\"{val}\"]")),
+                                );
                                 obj.remove("target");
                             }
                             "css" => {
@@ -200,7 +213,7 @@ pub fn sanitize_step_for_recording(step: &Value, stable_selectors: &[Value]) -> 
                     }
                 }
             }
-        } else if existing_target.as_deref().map_or(false, is_ephemeral_target) {
+        } else if existing_target.as_deref().is_some_and(is_ephemeral_target) {
             obj.remove("target");
         }
     }
@@ -224,6 +237,7 @@ impl StepExecState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "pending" => Ok(StepExecState::Pending),
@@ -258,6 +272,7 @@ pub fn save_ledger(
     )
 }
 
+#[allow(dead_code)]
 pub fn load_ledger(
     store: &dyn crate::store::TaskStore,
     ledger_id: &str,
@@ -265,14 +280,17 @@ pub fn load_ledger(
     let Some(raw) = store.get_workflow_ledger(ledger_id)? else {
         return Ok(None);
     };
-    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("corrupt workflow ledger: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt workflow ledger: {e}"))?;
     let arr = v
         .get("states")
         .and_then(Value::as_array)
         .ok_or("workflow ledger missing `states`")?;
     let mut states = Vec::with_capacity(arr.len());
     for item in arr {
-        let s = item.as_str().ok_or("workflow ledger state must be string")?;
+        let s = item
+            .as_str()
+            .ok_or("workflow ledger state must be string")?;
         states.push(StepExecState::parse(s)?);
     }
     let ambiguous_step = v
@@ -285,7 +303,12 @@ pub fn load_ledger(
     }))
 }
 
-pub fn save_verified_workflow(name: &str, surface: &str, steps: &[Value], verified: bool) -> Result<PathBuf, String> {
+pub fn save_verified_workflow(
+    name: &str,
+    surface: &str,
+    steps: &[Value],
+    verified: bool,
+) -> Result<PathBuf, String> {
     let clean = sanitize_macro_name(name)?;
     let dir = macros_dir();
     crate::fsutil::private_dir(&dir)?;
@@ -331,7 +354,8 @@ pub fn load_workflow_meta(name: &str) -> Result<WorkflowMeta, String> {
             format!("no saved macro named '{clean}' (available: {})", avail.join(", "))
         }
     })?;
-    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("corrupt macro '{clean}': {e}"))?;
+    let v: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt macro '{clean}': {e}"))?;
     let steps = v
         .get("steps")
         .and_then(|s| s.as_array())
@@ -339,7 +363,11 @@ pub fn load_workflow_meta(name: &str) -> Result<WorkflowMeta, String> {
         .ok_or_else(|| format!("macro '{clean}' has no steps array"))?;
     Ok(WorkflowMeta {
         name: clean,
-        surface: v.get("surface").and_then(|s| s.as_str()).unwrap_or("auto").to_string(),
+        surface: v
+            .get("surface")
+            .and_then(|s| s.as_str())
+            .unwrap_or("auto")
+            .to_string(),
         verified: v.get("verified").and_then(|b| b.as_bool()).unwrap_or(false),
         version: v.get("version").and_then(|n| n.as_u64()).unwrap_or(1) as u32,
         steps,
@@ -377,7 +405,13 @@ pub struct WorkflowRecorder {
 }
 
 impl WorkflowRecorder {
-    pub fn start(&mut self, name: &str, surface: &str, session_id: Option<String>, window: Option<String>) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        name: &str,
+        surface: &str,
+        session_id: Option<String>,
+        window: Option<String>,
+    ) -> Result<(), String> {
         let clean = sanitize_macro_name(name)?;
         self.active = true;
         self.name = clean;
@@ -396,7 +430,10 @@ impl WorkflowRecorder {
         self.steps.push(s);
     }
 
-    pub fn stop_and_save(&mut self, override_name: Option<&str>) -> Result<(String, PathBuf, usize), String> {
+    pub fn stop_and_save(
+        &mut self,
+        override_name: Option<&str>,
+    ) -> Result<(String, PathBuf, usize), String> {
         if !self.active && override_name.is_none() {
             return Err("no active workflow recording session".into());
         }
@@ -409,7 +446,11 @@ impl WorkflowRecorder {
             self.active = false;
             return Err("recording stopped with 0 verified steps; nothing saved".into());
         }
-        let surface = if self.surface.is_empty() { "auto" } else { &self.surface };
+        let surface = if self.surface.is_empty() {
+            "auto"
+        } else {
+            &self.surface
+        };
         let path = save_verified_workflow(&name, surface, &self.steps, true)?;
         let count = self.steps.len();
         self.active = false;
@@ -481,7 +522,9 @@ fn expand_str(template: &str, item: &Value, index: usize) -> String {
 fn expand_value(v: &Value, item: &Value, index: usize) -> Value {
     match v {
         Value::String(s) => Value::String(expand_str(s, item, index)),
-        Value::Array(arr) => Value::Array(arr.iter().map(|x| expand_value(x, item, index)).collect()),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|x| expand_value(x, item, index)).collect())
+        }
         Value::Object(map) => {
             let mut next = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
@@ -528,11 +571,12 @@ pub fn resolve_playbook(a: &Value) -> Result<Playbook, String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let surface_hint = if a.get("window").is_some() || a.get("window_id").is_some() || a.get("pid").is_some() {
-        "desktop"
-    } else {
-        "browser"
-    };
+    let surface_hint =
+        if a.get("window").is_some() || a.get("window_id").is_some() || a.get("pid").is_some() {
+            "desktop"
+        } else {
+            "browser"
+        };
 
     let mut macro_note = None;
     let base_steps: Vec<Value> = match a.get("steps").and_then(|s| s.as_array()) {
@@ -549,17 +593,22 @@ pub fn resolve_playbook(a: &Value) -> Result<Playbook, String> {
                 macro_note = Some(format!("loaded macro '{name}' ({} steps)", loaded.len()));
                 loaded
             } else {
-                return Err("steps is required (or pass macro_name to replay a saved macro)".into());
+                return Err(
+                    "steps is required (or pass macro_name to replay a saved macro)".into(),
+                );
             }
         }
     };
 
-    let items = a.get("items").and_then(|x| x.as_array()).filter(|arr| !arr.is_empty());
+    let items = a
+        .get("items")
+        .and_then(|x| x.as_array())
+        .filter(|arr| !arr.is_empty());
     let explicit_on_err = a.get("on_error").and_then(|v| v.as_str());
     let continue_on_error = match explicit_on_err {
         Some("continue") => true,
         Some("stop") => false,
-        _ => items.map_or(false, |arr| arr.len() > 1),
+        _ => items.is_some_and(|arr| arr.len() > 1),
     };
 
     if let Some(arr) = items {
@@ -642,7 +691,11 @@ mod tests {
             ]
         });
         let pb_save = resolve_playbook(&save_args).unwrap();
-        assert!(pb_save.macro_note.as_deref().unwrap_or("").contains("saved macro 'cold_dm_flow'"));
+        assert!(pb_save
+            .macro_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("saved macro 'cold_dm_flow'"));
 
         let replay_args = json!({
             "macro_name": "cold_dm_flow",
@@ -662,7 +715,8 @@ mod tests {
 
     #[test]
     fn sanitize_recording_replaces_ephemeral_token_and_ledger_blocks_ambiguous_replay() {
-        let step = json!({"tool": "click", "element_token": "s00000001:4", "target": "s00000001:4"});
+        let step =
+            json!({"tool": "click", "element_token": "s00000001:4", "target": "s00000001:4"});
         let sels = vec![
             json!({"type": "testid", "value": "submit-btn"}),
             json!({"type": "role_name", "value": "Button:Submit"}),
@@ -689,9 +743,15 @@ mod tests {
     fn expand_str_is_single_pass_no_double_expansion() {
         let item = json!({"a": "{{b}}", "b": "INJECTED", "c": "ok"});
         assert_eq!(expand_str("{{a}}", &item, 0), "{{b}}");
-        assert_eq!(expand_str("{{a}}-{{b}}-{{c}}", &item, 0), "{{b}}-INJECTED-ok");
+        assert_eq!(
+            expand_str("{{a}}-{{b}}-{{c}}", &item, 0),
+            "{{b}}-INJECTED-ok"
+        );
         assert_eq!(expand_str("{{item.a}}", &item, 0), "{{b}}");
-        assert_eq!(expand_str("{{missing}} {{unclosed", &item, 0), "{{missing}} {{unclosed");
+        assert_eq!(
+            expand_str("{{missing}} {{unclosed", &item, 0),
+            "{{missing}} {{unclosed"
+        );
         assert_eq!(expand_str("#{{index}}:{{a}}", &item, 4), "#5:{{b}}");
     }
 

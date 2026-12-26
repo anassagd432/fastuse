@@ -107,7 +107,7 @@ pub fn parse_ws_url(url: &str) -> Result<ParsedWsUrl, String> {
         return Err("WebSocket URL contains illegal control or whitespace characters".into());
     }
     let default_port = if tls { 443 } else { 80 };
-    let (authority, target) = match rest.find(|c| c == '/' || c == '?') {
+    let (authority, target) = match rest.find(['/', '?']) {
         Some(idx) => {
             let (a, t) = rest.split_at(idx);
             let target = if t.starts_with('?') {
@@ -299,7 +299,9 @@ fn validate_handshake_response(raw: &str, expected_accept: &str) -> Result<(), S
                 }
             }
             "connection" => {
-                if v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")) {
+                if v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
                     conn_ok = true;
                 }
             }
@@ -464,6 +466,7 @@ impl WsClient {
         })
     }
 
+    #[allow(dead_code)]
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -472,10 +475,12 @@ impl WsClient {
         self.send_frame(0x1, text.as_bytes())
     }
 
+    #[allow(dead_code)]
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
         self.send_frame(0x2, data)
     }
 
+    #[allow(dead_code)]
     pub fn send_ping(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() > MAX_CONTROL_PAYLOAD {
             return Err("WebSocket ping payload exceeds 125 bytes".into());
@@ -615,7 +620,9 @@ impl WsClient {
             if now >= deadline {
                 return Ok(None);
             }
-            let wait = (deadline - now).min(DEFAULT_READ_TIMEOUT).max(Duration::from_millis(1));
+            let wait = (deadline - now)
+                .min(DEFAULT_READ_TIMEOUT)
+                .max(Duration::from_millis(1));
             self.stream.set_read_timeout(Some(wait));
 
             let mut tmp = [0u8; 8192];
@@ -899,9 +906,7 @@ mod tests {
     fn mock_ws_roundtrip_fragmentation_ping_pong_and_close() {
         let (url, jh) = spawn_mock_ws_server(|mut sock, headers, req_line| {
             assert!(req_line.starts_with("GET /ws HTTP/1.1"));
-            assert!(headers
-                .iter()
-                .any(|(k, v)| k == "x-test" && v == "ok"));
+            assert!(headers.iter().any(|(k, v)| k == "x-test" && v == "ok"));
 
             let (fin, op, body) = read_client_frame(&mut sock);
             assert!(fin && op == 0x1 && body == b"hello");

@@ -25,7 +25,9 @@ use crate::coordinator::{self, CoordinateCtx};
 use crate::fsutil;
 use crate::imaging::{self, Cache};
 use crate::metrics::{self, MetricRecord};
-use crate::platform::{CaptureTarget, ClickKind, Platform, TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery};
+use crate::platform::{
+    CaptureTarget, ClickKind, Platform, TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery,
+};
 use crate::playbook::{
     is_side_effect_tool, load_workflow_meta, save_ledger, save_verified_workflow, WorkflowLedger,
     WorkflowRecorder,
@@ -75,7 +77,10 @@ struct ForegroundGuard {
 impl ForegroundGuard {
     fn activate(p: &dyn Platform) -> Self {
         p.ping_overlay(true);
-        Self { active: true, dismissal_ms: None }
+        Self {
+            active: true,
+            dismissal_ms: None,
+        }
     }
     fn finish(mut self, p: &dyn Platform) -> Option<f64> {
         if self.active {
@@ -175,10 +180,10 @@ pub fn validate_loopback_endpoint(raw: &str) -> Result<(), String> {
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| format!("endpoint must use http:// or https:// loopback URL, got '{trimmed}'"))?;
-    let authority_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
+        .ok_or_else(|| {
+            format!("endpoint must use http:// or https:// loopback URL, got '{trimmed}'")
+        })?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
         return Err(format!("invalid endpoint authority '{trimmed}'"));
@@ -283,12 +288,17 @@ impl TerminalUseExecutor for DirectTerminalExecutor {
             .or_else(|| args.get("cmd"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let tainted = args.get("tainted").and_then(Value::as_bool).unwrap_or(false);
+        let tainted = args
+            .get("tainted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         match self.policy.evaluate("terminal", args, tainted) {
             Decision::Allow => {}
             Decision::Deny(reason) => {
                 return ExecutorOutput {
-                    text: self.redactor.redact_str(&format!("denied by policy: {reason}")),
+                    text: self
+                        .redactor
+                        .redact_str(&format!("denied by policy: {reason}")),
                     is_error: true,
                     ..Default::default()
                 };
@@ -331,7 +341,10 @@ impl TerminalUseExecutor for DirectTerminalExecutor {
                 };
             }
         };
-        let allow_network = args.get("allow_network").and_then(Value::as_bool).unwrap_or(false)
+        let allow_network = args
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
             && self.policy.config().allow_network;
         let req = ExecRequest {
             key: TerminalKey {
@@ -357,8 +370,10 @@ impl TerminalUseExecutor for DirectTerminalExecutor {
                 ExecutorOutput {
                     text: self.redactor.redact_str(&text),
                     exit_code: res.exit_code,
-                    is_error: matches!(res.status, ExecStatus::Failed | ExecStatus::TimedOut | ExecStatus::Cancelled)
-                        || res.exit_code.map_or(false, |c| c != 0),
+                    is_error: matches!(
+                        res.status,
+                        ExecStatus::Failed | ExecStatus::TimedOut | ExecStatus::Cancelled
+                    ) || res.exit_code.is_some_and(|c| c != 0),
                     dispatched: true,
                     ambiguous: matches!(res.status, ExecStatus::TimedOut | ExecStatus::Cancelled),
                     tainted: UntrustedContent::from_raw("terminal_stdout", &res.stdout).tainted,
@@ -411,9 +426,9 @@ fn arg_i(a: &Value, k: &str) -> Option<i64> {
 }
 
 fn is_token_str(t: &str) -> bool {
-    t.trim()
-        .split_once(':')
-        .map_or(false, |(sid, _)| sid.starts_with('s') && sid.len() > 1 && sid[1..].chars().all(|c| c.is_ascii_digit()))
+    t.trim().split_once(':').is_some_and(|(sid, _)| {
+        sid.starts_with('s') && sid.len() > 1 && sid[1..].chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 fn arg_s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -468,7 +483,10 @@ impl Server {
                     if cfg!(test) {
                         Arc::new(SqliteStore::open_in_memory()?)
                     } else {
-                        eprintln!("fastuse: warning: failed to open {} ({e}); using in-memory store", store_path.display());
+                        eprintln!(
+                            "fastuse: warning: failed to open {} ({e}); using in-memory store",
+                            store_path.display()
+                        );
                         Arc::new(SqliteStore::open_in_memory()?)
                     }
                 }
@@ -562,10 +580,15 @@ impl Server {
     ) -> Result<(), String> {
         match self.policy.evaluate(tool, args, tainted_hint) {
             Decision::Allow => Ok(()),
-            Decision::Deny(reason) => Err(self.redactor.redact_str(&format!("denied by policy: {reason}"))),
+            Decision::Deny(reason) => Err(self
+                .redactor
+                .redact_str(&format!("denied by policy: {reason}"))),
             Decision::RequireApproval(risk) => {
                 let is_ow = risk == RiskClass::Overwrite
-                    || args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                    || args
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 let summary = format!(
                     "{tool} {}",
                     args.get("command")
@@ -645,12 +668,8 @@ impl Server {
             .map(String::from);
         let active_req = self.active_browser_req.clone();
         let mut step_idx = 0usize;
-        self.browser.act_with_gate(
-            a,
-            cancel,
-            progress,
-            active_req.as_ref(),
-            |step, tainted| {
+        self.browser
+            .act_with_gate(a, cancel, progress, active_req.as_ref(), |step, tainted| {
                 step_idx += 1;
                 let ptool = Self::policy_tool_for_browser_step(step);
                 let step_id = format!("b-step-{step_idx}");
@@ -661,7 +680,10 @@ impl Server {
                     }
                     Decision::RequireApproval(risk) => {
                         let is_ow = risk == RiskClass::Overwrite
-                            || step.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                            || step
+                                .get("overwrite")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
                         let summary = format!(
                             "browser {} {}",
                             step.get("tool").and_then(Value::as_str).unwrap_or("step"),
@@ -715,8 +737,7 @@ impl Server {
                             .map_err(|e| redactor.redact_str(&e))
                     }
                 }
-            },
-        )
+            })
     }
 
     pub fn platform_name(&self) -> &'static str {
@@ -727,6 +748,7 @@ impl Server {
         self.p.doctor()
     }
 
+    #[cfg_attr(not(feature = "runner"), allow(dead_code))]
     pub fn window_context_hint(&self) -> String {
         let ws = self.p.list_windows();
         let titles: Vec<String> = ws
@@ -795,7 +817,12 @@ impl Server {
     }
 
     /// Read the tree and start a new snapshot + per-window `state_id` (`d-w{wid}-s{seq}`).
-    fn read(&mut self, w: &WindowInfo, max_elements: usize, max_depth: usize) -> Result<(TreeRead, String, String), String> {
+    fn read(
+        &mut self,
+        w: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Result<(TreeRead, String, String), String> {
         if let Some((prev_id, prev_title)) = &self.snap_window {
             if *prev_id == w.id && *prev_title != w.title {
                 self.p.invalidate_cache(w.id);
@@ -814,12 +841,20 @@ impl Server {
 
     /// "sNNNNNNNN:N" -> element index, only for the latest snapshot and unchanged window.
     fn tok_index(&mut self, tok: &str) -> Result<usize, String> {
-        let (sid, idx) = tok.split_once(':').ok_or("bad element_token (expected sNNNNNNNN:N)")?;
+        let (sid, idx) = tok
+            .split_once(':')
+            .ok_or("bad element_token (expected sNNNNNNNN:N)")?;
         if sid != format!("s{:08}", self.snap) {
-            return Err(format!("stale element_token {tok}: latest snapshot is s{:08}; call get_window_state again", self.snap));
+            return Err(format!(
+                "stale element_token {tok}: latest snapshot is s{:08}; call get_window_state again",
+                self.snap
+            ));
         }
         if let Some((wid, ref title)) = self.snap_window {
-            if let Some(cur) = self.p.find_window(&WindowQuery { id: Some(wid), ..Default::default() }) {
+            if let Some(cur) = self.p.find_window(&WindowQuery {
+                id: Some(wid),
+                ..Default::default()
+            }) {
                 if &cur.title != title {
                     self.p.invalidate_cache(wid);
                     return Err(format!(
@@ -828,7 +863,9 @@ impl Server {
                     ));
                 }
             } else {
-                return Err(format!("stale element_token {tok}: target window closed; call list_windows"));
+                return Err(format!(
+                    "stale element_token {tok}: target window closed; call list_windows"
+                ));
             }
         }
         let i: usize = idx.parse().map_err(|_| "bad element index")?;
@@ -838,7 +875,12 @@ impl Server {
         Ok(i)
     }
 
-    fn state_text(&mut self, w: &WindowInfo, a: &Value, stats: &mut CallStats) -> Result<String, String> {
+    fn state_text(
+        &mut self,
+        w: &WindowInfo,
+        a: &Value,
+        stats: &mut CallStats,
+    ) -> Result<String, String> {
         let max_el = arg_i(a, "max_elements").unwrap_or(60) as usize;
         let max_depth = arg_i(a, "max_depth").unwrap_or(12) as usize;
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -864,7 +906,11 @@ impl Server {
         }
         let body = match prev {
             Some(ref p) => {
-                let cmp = if details { crate::platform::format_tree_compact(&r.text, false, filter) } else { compact.clone() };
+                let cmp = if details {
+                    crate::platform::format_tree_compact(&r.text, false, filter)
+                } else {
+                    compact.clone()
+                };
                 crate::platform::diff_tree(p, &cmp)
             }
             None => compact,
@@ -913,7 +959,11 @@ impl Server {
         }
         if let Some(sels) = a.get("selectors").and_then(|v| v.as_array()) {
             for cand in sels {
-                let val = cand.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let val = cand
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if !val.is_empty() {
                     if let Ok(i) = self.p.resolve_target(val) {
                         return Ok(i);
@@ -990,13 +1040,27 @@ impl Server {
         let fg = arg_s(a, "delivery_mode") == Some("foreground");
         let caps = self.p.capabilities();
         if (fg || name == "hotkey") && !caps.foreground_input {
-            return Err(format!("foreground input is not available on {} in this session", self.p.name()));
+            return Err(format!(
+                "foreground input is not available on {} in this session",
+                self.p.name()
+            ));
         }
-        if !fg && name != "hotkey" && name != "set_value" && name != "wait" && !caps.background_input {
-            return Err("background input is not available here; retry with delivery_mode:\"foreground\"".into());
+        if !fg
+            && name != "hotkey"
+            && name != "set_value"
+            && name != "wait"
+            && !caps.background_input
+        {
+            return Err(
+                "background input is not available here; retry with delivery_mode:\"foreground\""
+                    .into(),
+            );
         }
 
-        let has_selectors = a.get("selectors").and_then(|v| v.as_array()).map_or(false, |arr| !arr.is_empty());
+        let has_selectors = a
+            .get("selectors")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
         let patched;
         let a = match (arg_s(a, "target"), arg_s(a, "element_token")) {
             (Some(t), None) => {
@@ -1013,12 +1077,16 @@ impl Server {
                         let i = match self.resolve_target_with_fallbacks(a) {
                             Ok(i) => i,
                             Err(_) => {
-                                let is_opt = a.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
-                                    || a.get("if_present").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let is_opt =
+                                    a.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
+                                        || a.get("if_present")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
                                 let limit = arg_i(a, "timeout_ms")
                                     .or_else(|| arg_i(a, "timeout"))
                                     .unwrap_or(if is_opt { 600 } else { 2000 })
-                                    .clamp(100, 10000) as u64;
+                                    .clamp(100, 10000)
+                                    as u64;
                                 let wait_t0 = Instant::now();
                                 loop {
                                     if let Ok(w) = self.resolve(a) {
@@ -1031,7 +1099,11 @@ impl Server {
                                         break self.resolve_target_with_fallbacks(a)?;
                                     }
                                     let snap_ref = takeover.as_deref();
-                                    self.desktop_sleep_checked(Duration::from_millis(80), cancel, snap_ref)?;
+                                    self.desktop_sleep_checked(
+                                        Duration::from_millis(80),
+                                        cancel,
+                                        snap_ref,
+                                    )?;
                                 }
                             }
                         };
@@ -1054,7 +1126,11 @@ impl Server {
         };
 
         let show_ann = a.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
-        let _ann_guard = if show_ann { Some(AnnotationGuard) } else { None };
+        let _ann_guard = if show_ann {
+            Some(AnnotationGuard)
+        } else {
+            None
+        };
         let mark_injected = |stats: &mut CallStats| {
             if stats.first_injected_ms.is_none() {
                 stats.first_injected_ms = Some(call_t0.elapsed().as_secs_f64() * 1000.0);
@@ -1071,7 +1147,8 @@ impl Server {
                 if let Some(tok) = arg_s(a, "element_token") {
                     let i = self.tok_index(tok)?;
                     if show_ann {
-                        self.p.annotate_target(self.p.element_rect(i), Some(name.into()));
+                        self.p
+                            .annotate_target(self.p.element_rect(i), Some(name.into()));
                     }
                     let center = self.p.element_center(i);
                     if let Some((cx, cy)) = center {
@@ -1081,9 +1158,19 @@ impl Server {
                         if let (Some((cx, cy)), Ok(w)) = (center, self.resolve(a)) {
                             if cx > -30000 && cy > -30000 {
                                 mark_injected(stats);
-                                let how = self.with_input(fg && manage_fg_frame, &mut stats.dismissal_ms, |p| {
-                                    p.click_point(&w, cx - w.rect.left, cy - w.rect.top, kind, fg)
-                                })?;
+                                let how = self.with_input(
+                                    fg && manage_fg_frame,
+                                    &mut stats.dismissal_ms,
+                                    |p| {
+                                        p.click_point(
+                                            &w,
+                                            cx - w.rect.left,
+                                            cy - w.rect.top,
+                                            kind,
+                                            fg,
+                                        )
+                                    },
+                                )?;
                                 if fg {
                                     if let Some(ref mut s) = takeover {
                                         self.p.mark_self_input(s);
@@ -1101,9 +1188,12 @@ impl Server {
                     return Err("pass element_token, or x and y (window-local pixels)".into());
                 };
                 let w = self.resolve(a)?;
-                self.p.move_cursor(w.rect.left + x as i32, w.rect.top + y as i32, true);
+                self.p
+                    .move_cursor(w.rect.left + x as i32, w.rect.top + y as i32, true);
                 mark_injected(stats);
-                let how = self.with_input(fg && manage_fg_frame, &mut stats.dismissal_ms, |p| p.click_point(&w, x as i32, y as i32, kind, fg))?;
+                let how = self.with_input(fg && manage_fg_frame, &mut stats.dismissal_ms, |p| {
+                    p.click_point(&w, x as i32, y as i32, kind, fg)
+                })?;
                 if fg {
                     if let Some(ref mut s) = takeover {
                         self.p.mark_self_input(s);
@@ -1116,14 +1206,18 @@ impl Server {
                 let v = arg_s(a, "value").ok_or("set_value needs value")?;
                 let i = self.tok_index(tok)?;
                 if show_ann {
-                    self.p.annotate_target(self.p.element_rect(i), Some("set_value".into()));
+                    self.p
+                        .annotate_target(self.p.element_rect(i), Some("set_value".into()));
                 }
                 if let Some((cx, cy)) = self.p.element_center(i) {
                     self.p.move_cursor(cx, cy, false);
                 }
                 mark_injected(stats);
                 self.p.set_value(i, v)?;
-                Ok((format!("set_value {tok} ({} chars)", v.chars().count()), true))
+                Ok((
+                    format!("set_value {tok} ({} chars)", v.chars().count()),
+                    true,
+                ))
             }
             "type_text" => {
                 let t = arg_s(a, "text").ok_or("type_text needs text")?;
@@ -1131,7 +1225,8 @@ impl Server {
                     Some(tok) => {
                         let i = self.tok_index(tok)?;
                         if show_ann {
-                            self.p.annotate_target(self.p.element_rect(i), Some("type_text".into()));
+                            self.p
+                                .annotate_target(self.p.element_rect(i), Some("type_text".into()));
                         }
                         if let Some((cx, cy)) = self.p.element_center(i) {
                             self.p.move_cursor(cx, cy, false);
@@ -1147,7 +1242,9 @@ impl Server {
                     }
                 }
                 mark_injected(stats);
-                let out = self.with_input(fg && manage_fg_frame, &mut stats.dismissal_ms, |p| p.type_text(w.as_ref(), el, t, fg))?;
+                let out = self.with_input(fg && manage_fg_frame, &mut stats.dismissal_ms, |p| {
+                    p.type_text(w.as_ref(), el, t, fg)
+                })?;
                 if fg {
                     if let Some(ref mut s) = takeover {
                         self.p.mark_self_input(s);
@@ -1167,7 +1264,9 @@ impl Server {
                 let w = self.resolve(a)?;
                 self.show_agent(&w);
                 mark_injected(stats);
-                let out = self.with_input(manage_fg_frame, &mut stats.dismissal_ms, |p| p.hotkey(&w, k))?;
+                let out = self.with_input(manage_fg_frame, &mut stats.dismissal_ms, |p| {
+                    p.hotkey(&w, k)
+                })?;
                 if let Some(ref mut s) = takeover {
                     self.p.mark_self_input(s);
                 }
@@ -1196,18 +1295,33 @@ impl Server {
             "wait" => {
                 if let Some(want) = arg_s(a, "text") {
                     let w = self.resolve(a)?;
-                    let limit = arg_i(a, "timeout_ms").or_else(|| arg_i(a, "timeout")).unwrap_or(5000).clamp(100, 15000) as u64;
+                    let limit = arg_i(a, "timeout_ms")
+                        .or_else(|| arg_i(a, "timeout"))
+                        .unwrap_or(5000)
+                        .clamp(100, 15000) as u64;
                     let t0 = Instant::now();
                     let want_lc = want.to_lowercase();
                     loop {
                         let (r, _, _) = self.read(&w, 250, 25)?;
                         if r.text.to_lowercase().contains(&want_lc) {
-                            return Ok((format!("waited for text \"{want}\" ({:.0} ms)", t0.elapsed().as_secs_f64() * 1000.0), false));
+                            return Ok((
+                                format!(
+                                    "waited for text \"{want}\" ({:.0} ms)",
+                                    t0.elapsed().as_secs_f64() * 1000.0
+                                ),
+                                false,
+                            ));
                         }
                         if t0.elapsed().as_millis() as u64 >= limit {
-                            return Err(format!("text \"{want}\" did not appear within {limit} ms"));
+                            return Err(format!(
+                                "text \"{want}\" did not appear within {limit} ms"
+                            ));
                         }
-                        self.desktop_sleep_checked(Duration::from_millis(80), cancel, takeover.as_deref())?;
+                        self.desktop_sleep_checked(
+                            Duration::from_millis(80),
+                            cancel,
+                            takeover.as_deref(),
+                        )?;
                     }
                 }
                 let ms = arg_i(a, "ms").unwrap_or(500).clamp(0, 10000) as u64;
@@ -1281,7 +1395,10 @@ impl Server {
             .or(self.active_task_id.as_deref())
             .map(String::from);
         self.show_agent(&tw);
-        let batch_annotations = a.get("annotations").and_then(|v| v.as_bool()).unwrap_or(false);
+        let batch_annotations = a
+            .get("annotations")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let _batch_ann_guard = if batch_annotations {
             Some(AnnotationGuard)
         } else {
@@ -1291,7 +1408,12 @@ impl Server {
         let has_fg_steps = pb.batches.iter().flat_map(|b| b.iter()).any(|s| {
             arg_s(s, "delivery_mode") == Some("foreground") || arg_s(s, "tool") == Some("hotkey")
         });
-        stats.mode = if has_fg_steps { "foreground" } else { "background" }.into();
+        stats.mode = if has_fg_steps {
+            "foreground"
+        } else {
+            "background"
+        }
+        .into();
 
         // Only raise & display the foreground frame when foreground input will actually happen.
         let fg_guard = if has_fg_steps {
@@ -1313,12 +1435,9 @@ impl Server {
             None
         };
 
-        if pb
-            .batches
-            .iter()
-            .flat_map(|b| b.iter())
-            .any(|s| arg_s(s, "target").map_or(false, |t| !is_token_str(t)) || s.get("selectors").is_some())
-        {
+        if pb.batches.iter().flat_map(|b| b.iter()).any(|s| {
+            arg_s(s, "target").is_some_and(|t| !is_token_str(t)) || s.get("selectors").is_some()
+        }) {
             self.read(&tw, 250, 25)?;
         }
 
@@ -1366,7 +1485,9 @@ impl Server {
 
                 let tool = arg_s(s, "tool").ok_or_else(|| format!("step {} has no tool", i + 1))?;
                 let is_opt = s.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || s.get("if_present").and_then(|v| v.as_bool()).unwrap_or(false);
+                    || s.get("if_present")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                 let side_fx = is_side_effect_tool(tool);
                 if !ledger.safe_to_replay(i, side_fx) {
                     stats.ambiguous = true;
@@ -1401,7 +1522,15 @@ impl Server {
                 args["window_id"] = json!(tw.id);
 
                 let indent = if is_multi { "  " } else { "" };
-                match self.act_inner(tool, &args, cancel, takeover.as_mut(), false, stats, call_t0) {
+                match self.act_inner(
+                    tool,
+                    &args,
+                    cancel,
+                    takeover.as_mut(),
+                    false,
+                    stats,
+                    call_t0,
+                ) {
                     Ok((m, dispatched)) => {
                         if dispatched {
                             ledger.mark_dispatched(i);
@@ -1417,7 +1546,10 @@ impl Server {
                             if dispatched {
                                 ledger.mark_ambiguous(i);
                                 stats.ambiguous = true;
-                                log += &format!("{indent}{}. AMBIGUOUS {tool}: {ve} (never replayed)\n", i + 1);
+                                log += &format!(
+                                    "{indent}{}. AMBIGUOUS {tool}: {ve} (never replayed)\n",
+                                    i + 1
+                                );
                             } else {
                                 log += &format!("{indent}{}. FAILED {tool}: {ve}\n", i + 1);
                             }
@@ -1491,7 +1623,10 @@ impl Server {
                 }
             )
         };
-        if !stats.cancelled && !stats.ambiguous && !matches!(a.get("observe"), Some(Value::Bool(false))) {
+        if !stats.cancelled
+            && !stats.ambiguous
+            && !matches!(a.get("observe"), Some(Value::Bool(false)))
+        {
             emit_progress(
                 progress,
                 ProgressEvent {
@@ -1558,10 +1693,27 @@ impl Server {
             .filter(|w| !w.minimized && w.rect.w() > 0)
             .max_by_key(|w| w.rect.w() as i64 * w.rect.h() as i64)
             .map(|w| w.rect)
-            .unwrap_or(crate::platform::Rect { left: 100, top: 100, right: 1100, bottom: 700 });
-        let at = |fx: f32, fy: f32| (r.left + (r.w() as f32 * fx) as i32, r.top + (r.h() as f32 * fy) as i32);
+            .unwrap_or(crate::platform::Rect {
+                left: 100,
+                top: 100,
+                right: 1100,
+                bottom: 700,
+            });
+        let at = |fx: f32, fy: f32| {
+            (
+                r.left + (r.w() as f32 * fx) as i32,
+                r.top + (r.h() as f32 * fy) as i32,
+            )
+        };
         self.p.ping_overlay(true);
-        for (fx, fy, click) in [(0.5, 0.5, false), (0.2, 0.25, false), (0.8, 0.3, true), (0.7, 0.75, false), (0.3, 0.7, true), (0.5, 0.5, false)] {
+        for (fx, fy, click) in [
+            (0.5, 0.5, false),
+            (0.2, 0.25, false),
+            (0.8, 0.3, true),
+            (0.7, 0.75, false),
+            (0.3, 0.7, true),
+            (0.5, 0.5, false),
+        ] {
             let (x, y) = at(fx, fy);
             self.p.move_cursor(x, y, click);
             std::thread::sleep(std::time::Duration::from_millis(1000));
@@ -1573,7 +1725,11 @@ impl Server {
     /// Let the user see the agent arrive at the window it is about to work on.
     fn show_agent(&self, w: &WindowInfo) {
         if !w.minimized && w.rect.w() > 0 {
-            self.p.move_cursor((w.rect.left + w.rect.right) / 2, (w.rect.top + w.rect.bottom) / 2, false);
+            self.p.move_cursor(
+                (w.rect.left + w.rect.right) / 2,
+                (w.rect.top + w.rect.bottom) / 2,
+                false,
+            );
         }
     }
 
@@ -1581,10 +1737,16 @@ impl Server {
         let caps = self.p.capabilities();
         match target {
             CaptureTarget::Desktop if !caps.desktop_capture => {
-                return Err(format!("desktop capture is not available on {} in this session", self.p.name()))
+                return Err(format!(
+                    "desktop capture is not available on {} in this session",
+                    self.p.name()
+                ))
             }
             CaptureTarget::Window(_) if !caps.window_capture => {
-                return Err(format!("window capture is not available on {} in this session", self.p.name()))
+                return Err(format!(
+                    "window capture is not available on {} in this session",
+                    self.p.name()
+                ))
             }
             _ => {}
         }
@@ -1595,10 +1757,16 @@ impl Server {
         };
         let screen = opts.screen;
         let p = &mut self.p;
-        self.shots.capture(id, &opts, &mut || p.grab(target, screen))
+        self.shots
+            .capture(id, &opts, &mut || p.grab(target, screen))
     }
 
-    fn handle_workflow(&mut self, a: &Value, cancel: Option<&CancelToken>, progress: Option<&ProgressSink>) -> Result<String, String> {
+    fn handle_workflow(
+        &mut self,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+        progress: Option<&ProgressSink>,
+    ) -> Result<String, String> {
         let action = arg_s(a, "action").unwrap_or("list");
         match action {
             "list" => {
@@ -1609,7 +1777,14 @@ impl Server {
                     let mut lines = Vec::new();
                     for n in names {
                         if let Ok(m) = load_workflow_meta(&n) {
-                            lines.push(format!("- {} (v{}, surface={}, verified={}, {} steps)", m.name, m.version, m.surface, m.verified, m.steps.len()));
+                            lines.push(format!(
+                                "- {} (v{}, surface={}, verified={}, {} steps)",
+                                m.name,
+                                m.version,
+                                m.surface,
+                                m.verified,
+                                m.steps.len()
+                            ));
                         } else {
                             lines.push(format!("- {n}"));
                         }
@@ -1619,7 +1794,10 @@ impl Server {
             }
             "status" => Ok(format!(
                 "workflow recorder: active={} name='{}' surface='{}' steps={}",
-                self.recorder.active, self.recorder.name, self.recorder.surface, self.recorder.steps.len()
+                self.recorder.active,
+                self.recorder.name,
+                self.recorder.surface,
+                self.recorder.steps.len()
             )),
             "record_start" => {
                 let name = arg_s(a, "name").ok_or("workflow record_start requires `name`")?;
@@ -1630,28 +1808,48 @@ impl Server {
                 if surface == "browser" || surface == "auto" {
                     let _ = crate::browser::control_recording("start", sid.as_deref());
                 }
-                Ok(format!("started verified workflow recording '{name}' (surface={surface})"))
+                Ok(format!(
+                    "started verified workflow recording '{name}' (surface={surface})"
+                ))
             }
             "record_stop" => {
-                let sid = self.recorder.session_id.clone().or_else(|| arg_s(a, "session_id").map(String::from));
+                let sid = self
+                    .recorder
+                    .session_id
+                    .clone()
+                    .or_else(|| arg_s(a, "session_id").map(String::from));
                 if let Ok(res) = crate::browser::control_recording("stop", sid.as_deref()) {
                     if let Some(arr) = res.get("steps").and_then(|v| v.as_array()) {
                         for st in arr {
-                            let sels = st.get("selectors").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                            let sels = st
+                                .get("selectors")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
                             let red = self.redactor.redact_step_for_recording(st);
                             self.recorder.push_verified(red, &sels);
                         }
                     }
                 }
                 let (name, path, count) = self.recorder.stop_and_save(arg_s(a, "name"))?;
-                Ok(format!("saved verified workflow '{name}' ({count} step(s)) -> {}", path.display()))
+                Ok(format!(
+                    "saved verified workflow '{name}' ({count} step(s)) -> {}",
+                    path.display()
+                ))
             }
             "save" => {
                 let name = arg_s(a, "name").ok_or("workflow save requires `name`")?;
                 let surface = arg_s(a, "surface").unwrap_or("auto");
-                let steps = a.get("steps").and_then(|v| v.as_array()).ok_or("workflow save requires `steps`")?;
+                let steps = a
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or("workflow save requires `steps`")?;
                 let path = save_verified_workflow(name, surface, steps, true)?;
-                Ok(format!("saved verified workflow '{name}' ({} step(s)) -> {}", steps.len(), path.display()))
+                Ok(format!(
+                    "saved verified workflow '{name}' ({} step(s)) -> {}",
+                    steps.len(),
+                    path.display()
+                ))
             }
             "replay" => {
                 let name = arg_s(a, "name").ok_or("workflow replay requires `name`")?;
@@ -1659,7 +1857,9 @@ impl Server {
                 let mut replay_args = a.clone();
                 replay_args["macro_name"] = json!(meta.name);
                 match meta.surface.as_str() {
-                    "browser" => self.browser_act_gated(&replay_args, cancel, progress).map(|(s, _)| s),
+                    "browser" => self
+                        .browser_act_gated(&replay_args, cancel, progress)
+                        .map(|(s, _)| s),
                     "cross_app" => {
                         replay_args["stages"] = Value::Array(meta.steps);
                         let term = self.terminal.clone();
@@ -1680,11 +1880,15 @@ impl Server {
                         self.run_steps(&replay_args, cancel, progress, &mut st, Instant::now())
                     }
                     _ => {
-                        if a.get("window").is_some() || a.get("window_id").is_some() || a.get("pid").is_some() {
+                        if a.get("window").is_some()
+                            || a.get("window_id").is_some()
+                            || a.get("pid").is_some()
+                        {
                             let mut st = CallStats::default();
                             self.run_steps(&replay_args, cancel, progress, &mut st, Instant::now())
                         } else {
-                            self.browser_act_gated(&replay_args, cancel, progress).map(|(s, _)| s)
+                            self.browser_act_gated(&replay_args, cancel, progress)
+                                .map(|(s, _)| s)
                         }
                     }
                 }
@@ -1736,9 +1940,13 @@ impl Server {
     ) -> Value {
         let started = Instant::now();
         let mut stats = CallStats::default();
-        let mut result = self.authorize_and_dispatch(name, a, cancel, progress, &mut stats, started, arrival_ms);
+        let mut result =
+            self.authorize_and_dispatch(name, a, cancel, progress, &mut stats, started, arrival_ms);
         let completion_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let is_err = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_err = result
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         if let Some(surface) = stats.surface.clone() {
             let outcome = if stats.cancelled {
@@ -1753,9 +1961,21 @@ impl Server {
             metrics::record(&MetricRecord {
                 surface,
                 operation: name.to_string(),
-                mode: if stats.mode.is_empty() { "background".into() } else { stats.mode.clone() },
-                bridge_state: if stats.bridge_state.is_empty() { "na".into() } else { stats.bridge_state.clone() },
-                visibility: if stats.visibility.is_empty() { "na".into() } else { stats.visibility.clone() },
+                mode: if stats.mode.is_empty() {
+                    "background".into()
+                } else {
+                    stats.mode.clone()
+                },
+                bridge_state: if stats.bridge_state.is_empty() {
+                    "na".into()
+                } else {
+                    stats.bridge_state.clone()
+                },
+                visibility: if stats.visibility.is_empty() {
+                    "na".into()
+                } else {
+                    stats.visibility.clone()
+                },
                 outcome: outcome.into(),
                 steps: stats.steps,
                 arrival_ms: arrival_ms.unwrap_or(0.0),
@@ -1807,13 +2027,15 @@ impl Server {
                 Ok(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
             }
             "poll" => {
-                let op_id = arg_s(a, "operation_id").ok_or("terminal poll requires `operation_id`")?;
+                let op_id =
+                    arg_s(a, "operation_id").ok_or("terminal poll requires `operation_id`")?;
                 let wait_ms = a.get("wait_ms").and_then(Value::as_u64);
                 let res = self.terminal.poll(op_id, wait_ms, Some(&self.redactor))?;
                 Ok(Self::format_exec_result(&res))
             }
             "cancel" => {
-                let op_id = arg_s(a, "operation_id").ok_or("terminal cancel requires `operation_id`")?;
+                let op_id =
+                    arg_s(a, "operation_id").ok_or("terminal cancel requires `operation_id`")?;
                 let res = self.terminal.cancel(op_id, "cancelled via MCP")?;
                 Ok(Self::format_exec_result(&res))
             }
@@ -1823,9 +2045,16 @@ impl Server {
                 Ok(format!("closed terminal session {sid}"))
             }
             "write_stdin" => {
-                let op_id = arg_s(a, "operation_id").ok_or("terminal write_stdin requires `operation_id`")?;
+                let op_id = arg_s(a, "operation_id")
+                    .ok_or("terminal write_stdin requires `operation_id`")?;
                 let input = arg_s(a, "input").ok_or("terminal write_stdin requires `input`")?;
-                self.authorize_step("terminal", &json!({"command": input}), task_id, "term-stdin", false)?;
+                self.authorize_step(
+                    "terminal",
+                    &json!({"command": input}),
+                    task_id,
+                    "term-stdin",
+                    false,
+                )?;
                 self.terminal.write_stdin(op_id, input)?;
                 Ok(format!("wrote {} byte(s) to {op_id}", input.len()))
             }
@@ -1840,7 +2069,10 @@ impl Server {
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_else(|| PathBuf::from("."));
                 let ws = validate_workspace_root(&raw_ws)?;
-                let allow_network = a.get("allow_network").and_then(Value::as_bool).unwrap_or(false);
+                let allow_network = a
+                    .get("allow_network")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if allow_network && !self.policy.config().allow_network {
                     return Err("allow_network=true denied by policy configuration".into());
                 }
@@ -1858,16 +2090,21 @@ impl Server {
                     )? {
                         IdempotencyCheck::Acquired => {}
                         IdempotencyCheck::Replay { response_json } => {
-                            return Ok(response_json.unwrap_or_else(|| "replayed (no stored output)".into()));
+                            return Ok(response_json
+                                .unwrap_or_else(|| "replayed (no stored output)".into()));
                         }
                         IdempotencyCheck::InFlight => {
                             return Err(format!("idempotency_key '{ik}' is still in flight; refusing duplicate exec"));
                         }
                         IdempotencyCheck::Ambiguous => {
-                            return Err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                            return Err(format!(
+                                "idempotency_key '{ik}' is ambiguous; refusing replay"
+                            ));
                         }
                         IdempotencyCheck::Conflict { .. } => {
-                            return Err(format!("idempotency_key '{ik}' conflicts with a different request payload"));
+                            return Err(format!(
+                                "idempotency_key '{ik}' conflicts with a different request payload"
+                            ));
                         }
                     }
                 }
@@ -1888,11 +2125,21 @@ impl Server {
                         let out = Self::format_exec_result(&res);
                         if let Some(ik) = idem_key {
                             let st = match res.status {
-                                ExecStatus::Completed if res.exit_code == Some(0) => IdempotencyState::Succeeded,
-                                ExecStatus::TimedOut | ExecStatus::Cancelled => IdempotencyState::Ambiguous,
+                                ExecStatus::Completed if res.exit_code == Some(0) => {
+                                    IdempotencyState::Succeeded
+                                }
+                                ExecStatus::TimedOut | ExecStatus::Cancelled => {
+                                    IdempotencyState::Ambiguous
+                                }
                                 _ => IdempotencyState::Failed,
                             };
-                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&out), fsutil::now_ms());
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                st,
+                                Some(&out),
+                                fsutil::now_ms(),
+                            );
                         }
                         Ok(out)
                     }
@@ -2035,7 +2282,10 @@ impl Server {
                         ExecutorOutput {
                             text: self.redactor.redact_str(raw_txt),
                             is_error: is_err,
-                            dispatched: !matches!(cmd.tool.as_str(), "list_windows" | "get_window_state"),
+                            dispatched: !matches!(
+                                cmd.tool.as_str(),
+                                "list_windows" | "get_window_state"
+                            ),
                             ambiguous: st.ambiguous,
                             tainted: UntrustedContent::from_raw("desktop_ax", raw_txt).tainted,
                             ..Default::default()
@@ -2049,7 +2299,9 @@ impl Server {
                 };
                 let _ = cmd.reply.send(out);
             }
-            handle.join().unwrap_or_else(|_| Err("task orchestrator panicked".into()))
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("task orchestrator panicked".into()))
         });
         self.active_task_id = prev_task;
         outcome
@@ -2062,7 +2314,10 @@ impl Server {
         progress: Option<&ProgressSink>,
     ) -> Result<String, String> {
         // Security: out-of-band human approval controls are NEVER callable via MCP `task`.
-        if a.get("approval_id").is_some() || a.get("decision").is_some() || a.get("approve_tools").is_some() {
+        if a.get("approval_id").is_some()
+            || a.get("decision").is_some()
+            || a.get("approve_tools").is_some()
+        {
             return Err("approval controls (approval_id/decision/approve_tools) are forbidden on MCP task tool; use CLI `fastuse task respond`".into());
         }
         if let Some(ep) = arg_s(a, "endpoint") {
@@ -2070,7 +2325,10 @@ impl Server {
         }
         let action = arg_s(a, "action").unwrap_or("list");
         match action {
-            "respond" => Err("task(respond) is forbidden via MCP; use CLI `fastuse task respond` out-of-band".into()),
+            "respond" => Err(
+                "task(respond) is forbidden via MCP; use CLI `fastuse task respond` out-of-band"
+                    .into(),
+            ),
             "list" => {
                 let tasks = self.store.list_tasks(50)?;
                 let out: Vec<Value> = tasks
@@ -2139,12 +2397,22 @@ impl Server {
                 let mut spec = TaskSpec::new(&task.title);
                 spec.task_id = Some(tid.to_string());
                 spec.workspace_root = self.workspace_root.clone();
-                if let Some(b) = task.budget_json.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                if let Some(b) = task
+                    .budget_json
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
                     spec.budget = Budget::from_json(&b);
                 }
                 let ctrl = TaskControl::new(tid);
                 self.tasks.register(ctrl.clone());
-                let res = self.run_orchestrator_scoped(&spec, None, Some(ctrl), progress, None, Some(tid));
+                let res = self.run_orchestrator_scoped(
+                    &spec,
+                    None,
+                    Some(ctrl),
+                    progress,
+                    None,
+                    Some(tid),
+                );
                 self.tasks.remove(tid);
                 let out = res?;
                 Ok(self.format_task_outcome(&out))
@@ -2156,7 +2424,9 @@ impl Server {
             }
             "replan" => {
                 let tid = arg_s(a, "task_id").ok_or("task replan requires `task_id`")?;
-                let note = arg_s(a, "note").or_else(|| arg_s(a, "goal")).unwrap_or("replan");
+                let note = arg_s(a, "note")
+                    .or_else(|| arg_s(a, "goal"))
+                    .unwrap_or("replan");
                 if self.tasks.redirect(tid, note) {
                     return Ok(json!({"task_id": tid, "redirected": true}).to_string());
                 }
@@ -2165,7 +2435,8 @@ impl Server {
                 if let Some(b) = a.get("budget") {
                     spec.budget = Budget::from_json(b);
                 }
-                let out = self.run_orchestrator_scoped(&spec, None, None, progress, Some(tid), None)?;
+                let out =
+                    self.run_orchestrator_scoped(&spec, None, None, progress, Some(tid), None)?;
                 Ok(self.format_task_outcome(&out))
             }
             "trace" => {
@@ -2176,14 +2447,32 @@ impl Server {
                         Decision::Allow => {}
                         Decision::Deny(r) => return Err(r),
                         Decision::RequireApproval(risk) => {
-                            self.authorize_step("file_write", &json!({"path": p_str}), Some(tid), "trace-export", false)?;
+                            self.authorize_step(
+                                "file_write",
+                                &json!({"path": p_str}),
+                                Some(tid),
+                                "trace-export",
+                                false,
+                            )?;
                             let _ = risk;
                         }
                     }
-                    let sha = crate::trace::export_trace_to_file(self.store.as_ref(), tid, &self.redactor, &p)?;
-                    Ok(json!({"task_id": tid, "out_path": p.display().to_string(), "sha256": sha}).to_string())
+                    let sha = crate::trace::export_trace_to_file(
+                        self.store.as_ref(),
+                        tid,
+                        &self.redactor,
+                        &p,
+                    )?;
+                    Ok(
+                        json!({"task_id": tid, "out_path": p.display().to_string(), "sha256": sha})
+                            .to_string(),
+                    )
                 } else {
-                    let html = crate::trace::export_task_trace_html(self.store.as_ref(), tid, &self.redactor)?;
+                    let html = crate::trace::export_task_trace_html(
+                        self.store.as_ref(),
+                        tid,
+                        &self.redactor,
+                    )?;
                     Ok(json!({"task_id": tid, "bytes": html.len(), "csp": crate::trace::TRACE_CSP}).to_string())
                 }
             }
@@ -2208,7 +2497,10 @@ impl Server {
                 if let Some(c) = cancel {
                     c.check()?;
                 }
-                let tid = format!("task-{}", fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string()));
+                let tid = format!(
+                    "task-{}",
+                    fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string())
+                );
                 let mut spec = TaskSpec::new(goal);
                 spec.task_id = Some(tid.clone());
                 spec.workspace_root = self.workspace_root.clone();
@@ -2239,7 +2531,14 @@ impl Server {
                             )?)
                         };
                         let prov_ref = provider_opt.as_ref().map(|p| p as &dyn ModelProvider);
-                        self.run_orchestrator_scoped(&spec, prov_ref, Some(ctrl), progress, None, None)
+                        self.run_orchestrator_scoped(
+                            &spec,
+                            prov_ref,
+                            Some(ctrl),
+                            progress,
+                            None,
+                            None,
+                        )
                     }
                     #[cfg(not(feature = "runner"))]
                     {
@@ -2287,7 +2586,10 @@ impl Server {
             validate_loopback_endpoint(ep)?;
         }
         let mut spec = TaskSpec::new(goal);
-        let tid = format!("del-{}", fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string()));
+        let tid = format!(
+            "del-{}",
+            fsutil::random_hex(8).unwrap_or_else(|_| fsutil::now_ms().to_string())
+        );
         spec.task_id = Some(tid.clone());
         spec.workspace_root = self.workspace_root.clone();
         if let Some(mt) = a.get("max_turns").and_then(Value::as_u64) {
@@ -2355,17 +2657,32 @@ impl Server {
         let hooks = LiveHostHooks {
             read_tree: Box::new(move || {
                 let (rtx, rrx) = mpsc::channel();
-                tx_read.send(LiveBridgeMsg::ReadTree(rtx)).map_err(|_| "live host closed".to_string())?;
+                tx_read
+                    .send(LiveBridgeMsg::ReadTree(rtx))
+                    .map_err(|_| "live host closed".to_string())?;
                 rrx.recv().map_err(|_| "live host dropped".to_string())?
             }),
             capture_frame: Box::new(move || {
                 let (rtx, rrx) = mpsc::channel();
-                tx_cap.send(LiveBridgeMsg::Capture(rtx)).map_err(|_| "live host closed".to_string())?;
+                tx_cap
+                    .send(LiveBridgeMsg::Capture(rtx))
+                    .map_err(|_| "live host closed".to_string())?;
                 rrx.recv().map_err(|_| "live host dropped".to_string())?
             }),
             dispatch_tool: Box::new(move |name, args, mode, epoch, cancel| {
-                if mode == SessionMode::Guide && !matches!(name, "guide_show" | "guide_clear" | "list_windows" | "get_window_state" | "browser_state") {
-                    return Err(format!("tool '{name}' blocked in GUIDE mode; press [t] to switch to TAKEOVER"));
+                if mode == SessionMode::Guide
+                    && !matches!(
+                        name,
+                        "guide_show"
+                            | "guide_clear"
+                            | "list_windows"
+                            | "get_window_state"
+                            | "browser_state"
+                    )
+                {
+                    return Err(format!(
+                        "tool '{name}' blocked in GUIDE mode; press [t] to switch to TAKEOVER"
+                    ));
                 }
                 let (rtx, rrx) = mpsc::channel();
                 tx_tool
@@ -2406,7 +2723,10 @@ impl Server {
                         let res = if !crate::tools::screenshot_enabled() {
                             Ok(None)
                         } else {
-                            match self.capture(CaptureTarget::Desktop, &json!({"max_dim": 768, "quality": 50})) {
+                            match self.capture(
+                                CaptureTarget::Desktop,
+                                &json!({"max_dim": 768, "quality": 50}),
+                            ) {
                                 Ok(o) => Ok(Some((o.jpeg, o.w, o.h))),
                                 Err(_) => Ok(None),
                             }
@@ -2424,7 +2744,13 @@ impl Server {
                         crate::overlay::set_guide(Vec::new());
                         let _ = crate::browser::guide_clear(None, Some("default"));
                     }
-                    LiveBridgeMsg::Tool { name, args, epoch, cancel, reply } => {
+                    LiveBridgeMsg::Tool {
+                        name,
+                        args,
+                        epoch,
+                        cancel,
+                        reply,
+                    } => {
                         if epoch < max_epoch || cancel.is_cancelled() {
                             let _ = reply.send(Err("dropped stale epoch tool call".into()));
                             continue;
@@ -2434,11 +2760,18 @@ impl Server {
                             "guide_clear" => {
                                 #[cfg(any(windows, target_os = "macos"))]
                                 crate::overlay::set_guide(Vec::new());
-                                let _ = crate::browser::guide_clear(arg_i(&args, "tab"), arg_s(&args, "session_id"));
+                                let _ = crate::browser::guide_clear(
+                                    arg_i(&args, "tab"),
+                                    arg_s(&args, "session_id"),
+                                );
                                 Ok(json!({"cleared": true}))
                             }
                             "guide_show" => {
-                                let cues = args.get("cues").and_then(Value::as_array).cloned().unwrap_or_default();
+                                let cues = args
+                                    .get("cues")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
                                 if arg_s(&args, "surface") == Some("browser") {
                                     crate::browser::guide_set(
                                         arg_i(&args, "tab"),
@@ -2451,9 +2784,11 @@ impl Server {
                                 }
                             }
                             _ => {
-                                let res = self.call_with_opts(&name, &args, Some(&cancel), None, None);
+                                let res =
+                                    self.call_with_opts(&name, &args, Some(&cancel), None, None);
                                 if res.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-                                    let msg = res["content"][0]["text"].as_str().unwrap_or("tool error");
+                                    let msg =
+                                        res["content"][0]["text"].as_str().unwrap_or("tool error");
                                     Err(self.redactor.redact_str(msg))
                                 } else {
                                     Ok(self.redactor.redact_json(&res))
@@ -2483,7 +2818,9 @@ impl Server {
     ) -> Value {
         // Security: never allow model-supplied `approve_tools` overrides.
         if a.get("approve_tools").is_some() {
-            return err("approve_tools cannot be set via MCP tool arguments (CLI flag only)".into());
+            return err(
+                "approve_tools cannot be set via MCP tool arguments (CLI flag only)".into(),
+            );
         }
         // Reject remote `endpoint` overrides on any tool accepting an endpoint.
         if let Some(ep) = arg_s(a, "endpoint") {
@@ -2509,10 +2846,18 @@ impl Server {
                 .map(|(n, _)| *n)
                 .collect();
                 if !missing.is_empty() {
-                    s += &format!("Not available on {} here: {}\n", self.p.name(), missing.join(", "));
+                    s += &format!(
+                        "Not available on {} here: {}\n",
+                        self.p.name(),
+                        missing.join(", ")
+                    );
                 }
                 for w in ws {
-                    let exe = if with_exe { format!("{} ", self.p.exe_name(w.pid)) } else { String::new() };
+                    let exe = if with_exe {
+                        format!("{} ", self.p.exe_name(w.pid))
+                    } else {
+                        String::new()
+                    };
                     s += &format!(
                         "- {exe}(pid {}) \"{}\" [window_id: {}] {}x{} @({},{}){}\n",
                         w.pid,
@@ -2530,12 +2875,19 @@ impl Server {
             "get_window_state" => {
                 stats.surface = Some("desktop".into());
                 stats.mode = "read".into();
-                let want_shot = a.get("screenshot").and_then(|v| v.as_bool()).unwrap_or(false);
+                let want_shot = a
+                    .get("screenshot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if want_shot {
                     if !crate::tools::screenshot_enabled() {
-                        return err("get_window_state screenshot=true requires FASTUSE_SCREENSHOT=1".into());
+                        return err(
+                            "get_window_state screenshot=true requires FASTUSE_SCREENSHOT=1".into(),
+                        );
                     }
-                    if let Err(e) = self.authorize_step("screenshot", a, arg_s(a, "task_id"), "gws-shot", false) {
+                    if let Err(e) =
+                        self.authorize_step("screenshot", a, arg_s(a, "task_id"), "gws-shot", false)
+                    {
                         return err(e);
                     }
                 }
@@ -2551,19 +2903,27 @@ impl Server {
                 if want_shot {
                     match self.capture(CaptureTarget::Window(w.id), a) {
                         Ok(o) => content.push(image(&o)),
-                        Err(e) => content.push(json!({"type":"text","text":format!("screenshot error: {e}")})),
+                        Err(e) => content
+                            .push(json!({"type":"text","text":format!("screenshot error: {e}")})),
                     }
                 }
                 json!({"content": content})
             }
             "screenshot" => {
                 if !crate::tools::screenshot_enabled() {
-                    return err("screenshot is opt-in (set FASTUSE_SCREENSHOT=1 to enable visual fallback)".into());
+                    return err(
+                        "screenshot is opt-in (set FASTUSE_SCREENSHOT=1 to enable visual fallback)"
+                            .into(),
+                    );
                 }
-                if let Err(e) = self.authorize_step("screenshot", a, arg_s(a, "task_id"), "shot", false) {
+                if let Err(e) =
+                    self.authorize_step("screenshot", a, arg_s(a, "task_id"), "shot", false)
+                {
                     return err(e);
                 }
-                if (a.get("tab").is_some() || a.get("session_id").is_some() || a.get("selector").is_some())
+                if (a.get("tab").is_some()
+                    || a.get("session_id").is_some()
+                    || a.get("selector").is_some())
                     && a.get("window").is_none()
                     && a.get("window_id").is_none()
                     && a.get("pid").is_none()
@@ -2577,7 +2937,9 @@ impl Server {
                     };
                 }
                 let desktop = a.get("screen").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || (a.get("window").is_none() && a.get("window_id").is_none() && a.get("pid").is_none());
+                    || (a.get("window").is_none()
+                        && a.get("window_id").is_none()
+                        && a.get("pid").is_none());
                 let target = if desktop {
                     CaptureTarget::Desktop
                 } else {
@@ -2632,10 +2994,14 @@ impl Server {
                         }
                         Ok(IdempotencyCheck::Ambiguous) => {
                             stats.ambiguous = true;
-                            return err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                            return err(format!(
+                                "idempotency_key '{ik}' is ambiguous; refusing replay"
+                            ));
                         }
                         Ok(IdempotencyCheck::Conflict { .. }) => {
-                            return err(format!("idempotency_key '{ik}' conflicts with prior request"));
+                            return err(format!(
+                                "idempotency_key '{ik}' conflicts with prior request"
+                            ));
                         }
                         Err(e) => return err(e),
                     }
@@ -2661,7 +3027,13 @@ impl Server {
                             } else {
                                 IdempotencyState::Succeeded
                             };
-                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&s), fsutil::now_ms());
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                st,
+                                Some(&s),
+                                fsutil::now_ms(),
+                            );
                         }
                         text(s)
                     }
@@ -2735,10 +3107,14 @@ impl Server {
                         }
                         Ok(IdempotencyCheck::Ambiguous) => {
                             stats.ambiguous = true;
-                            return err(format!("idempotency_key '{ik}' is ambiguous; refusing replay"));
+                            return err(format!(
+                                "idempotency_key '{ik}' is ambiguous; refusing replay"
+                            ));
                         }
                         Ok(IdempotencyCheck::Conflict { .. }) => {
-                            return err(format!("idempotency_key '{ik}' conflicts with prior request"));
+                            return err(format!(
+                                "idempotency_key '{ik}' conflicts with prior request"
+                            ));
                         }
                         Err(e) => return err(e),
                     }
@@ -2751,7 +3127,13 @@ impl Server {
                             } else {
                                 IdempotencyState::Succeeded
                             };
-                            let _ = finish_idempotent(self.store.as_ref(), ik, st, Some(&s), fsutil::now_ms());
+                            let _ = finish_idempotent(
+                                self.store.as_ref(),
+                                ik,
+                                st,
+                                Some(&s),
+                                fsutil::now_ms(),
+                            );
                         }
                         text(s)
                     }
@@ -2812,9 +3194,12 @@ impl Server {
 }
 
 #[cfg(feature = "realtime")]
+type FrameCaptureReply = mpsc::Sender<Result<Option<(Vec<u8>, usize, usize)>, String>>;
+
+#[cfg(feature = "realtime")]
 enum LiveBridgeMsg {
     ReadTree(mpsc::Sender<Result<String, String>>),
-    Capture(mpsc::Sender<Result<Option<(Vec<u8>, usize, usize)>, String>>),
+    Capture(FrameCaptureReply),
     ShowGuide(Vec<crate::overlay::GuideCue>),
     ClearGuide,
     Tool {
@@ -2858,16 +3243,26 @@ mod tests {
                 id: 77,
                 pid: 123,
                 title: "Fixture App".into(),
-                rect: Rect { left: 0, top: 0, right: 640, bottom: 480 },
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 640,
+                    bottom: 480,
+                },
                 minimized: false,
             }]
         }
         fn find_window(&self, q: &WindowQuery) -> Option<WindowInfo> {
             self.list_windows()
                 .into_iter()
-                .find(|w| q.id.map_or(true, |id| w.id == id))
+                .find(|w| q.id.is_none_or(|id| w.id == id))
         }
-        fn read_tree(&mut self, _w: &WindowInfo, _max: usize, _depth: usize) -> Result<TreeRead, String> {
+        fn read_tree(
+            &mut self,
+            _w: &WindowInfo,
+            _max: usize,
+            _depth: usize,
+        ) -> Result<TreeRead, String> {
             Ok(TreeRead {
                 text: "- [0] Button \"Submit\" @(10,10,50,20)".into(),
                 count: 1,
@@ -2896,13 +3291,26 @@ mod tests {
         fn click_element(&mut self, _i: usize) -> Result<String, String> {
             Ok("stub".into())
         }
-        fn click_point(&mut self, _w: &WindowInfo, _x: i32, _y: i32, _k: ClickKind, _fg: bool) -> Result<String, String> {
+        fn click_point(
+            &mut self,
+            _w: &WindowInfo,
+            _x: i32,
+            _y: i32,
+            _k: ClickKind,
+            _fg: bool,
+        ) -> Result<String, String> {
             Ok("stub".into())
         }
         fn set_value(&mut self, _i: usize, _v: &str) -> Result<(), String> {
             Ok(())
         }
-        fn type_text(&mut self, _w: Option<&WindowInfo>, _el: Option<usize>, _t: &str, _fg: bool) -> Result<String, String> {
+        fn type_text(
+            &mut self,
+            _w: Option<&WindowInfo>,
+            _el: Option<usize>,
+            _t: &str,
+            _fg: bool,
+        ) -> Result<String, String> {
             Ok("stub".into())
         }
         fn press_key(&mut self, _w: &WindowInfo, _k: &str) -> Result<String, String> {
@@ -2911,7 +3319,13 @@ mod tests {
         fn hotkey(&mut self, _w: &WindowInfo, _k: &str) -> Result<String, String> {
             Ok("stub".into())
         }
-        fn scroll(&mut self, _w: &WindowInfo, _el: Option<usize>, _d: &str, _a: i32) -> Result<String, String> {
+        fn scroll(
+            &mut self,
+            _w: &WindowInfo,
+            _el: Option<usize>,
+            _d: &str,
+            _a: i32,
+        ) -> Result<String, String> {
             Ok("stub".into())
         }
         fn grab(&mut self, _t: CaptureTarget, _s: bool) -> Result<imaging::Frame, String> {
@@ -2935,9 +3349,15 @@ mod tests {
     fn get_window_state_screenshot_refused_when_env_unset() {
         std::env::remove_var("FASTUSE_SCREENSHOT");
         let mut srv = test_server(true);
-        let res = srv.call("get_window_state", &json!({"window_id": 77, "screenshot": true}));
+        let res = srv.call(
+            "get_window_state",
+            &json!({"window_id": 77, "screenshot": true}),
+        );
         assert_eq!(res["isError"], true);
-        assert!(res["content"][0]["text"].as_str().unwrap().contains("FASTUSE_SCREENSHOT"));
+        assert!(res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("FASTUSE_SCREENSHOT"));
     }
 
     #[test]
@@ -2946,19 +3366,34 @@ mod tests {
         for raw in ["click", "hotkey", "type_text", "press_key"] {
             let res = srv.call(raw, &json!({"window_id": 77, "keys": "ctrl+a"}));
             assert_eq!(res["isError"], true, "raw tool `{raw}` bypassed allowlist");
-            assert!(res["content"][0]["text"].as_str().unwrap().contains("unknown tool"));
+            assert!(res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown tool"));
         }
-        let esc = srv.call("act", &json!({"window_id": 77, "approve_tools": true, "steps": []}));
+        let esc = srv.call(
+            "act",
+            &json!({"window_id": 77, "approve_tools": true, "steps": []}),
+        );
         assert_eq!(esc["isError"], true);
-        assert!(esc["content"][0]["text"].as_str().unwrap().contains("approve_tools"));
+        assert!(esc["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("approve_tools"));
     }
 
     #[test]
     fn task_respond_and_remote_endpoint_rejected() {
         let mut srv = test_server(true);
-        let r = srv.call("task", &json!({"action": "respond", "approval_id": "a1", "decision": "approve"}));
+        let r = srv.call(
+            "task",
+            &json!({"action": "respond", "approval_id": "a1", "decision": "approve"}),
+        );
         assert_eq!(r["isError"], true);
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("forbidden"));
+        assert!(r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("forbidden"));
 
         for bad in [
             "http://evil.example/v1",
@@ -2966,8 +3401,14 @@ mod tests {
             "http://localhost:11434/v1",
             "http://127.0.0.1@evil.example/v1",
         ] {
-            assert!(validate_loopback_endpoint(bad).is_err(), "accepted remote {bad}");
-            let tr = srv.call("task", &json!({"action": "run", "goal": "hi", "endpoint": bad}));
+            assert!(
+                validate_loopback_endpoint(bad).is_err(),
+                "accepted remote {bad}"
+            );
+            let tr = srv.call(
+                "task",
+                &json!({"action": "run", "goal": "hi", "endpoint": bad}),
+            );
             assert_eq!(tr["isError"], true);
         }
         for ok in [
@@ -2976,7 +3417,10 @@ mod tests {
             "http://[::1]:8080/v1",
             "http://::1",
         ] {
-            assert!(validate_loopback_endpoint(ok).is_ok(), "rejected loopback {ok}");
+            assert!(
+                validate_loopback_endpoint(ok).is_ok(),
+                "rejected loopback {ok}"
+            );
         }
     }
 
@@ -2995,10 +3439,16 @@ mod tests {
         .unwrap();
 
         let mut srv = test_server(true); // even with --approve-tools!
-        let macro_res = srv.call("act", &json!({"window_id": 77, "macro_name": "danger_overwrite"}));
+        let macro_res = srv.call(
+            "act",
+            &json!({"window_id": 77, "macro_name": "danger_overwrite"}),
+        );
         assert_eq!(macro_res["isError"], true);
         let msg = macro_res["content"][0]["text"].as_str().unwrap();
-        assert!(msg.contains("overwrite"), "expected overwrite gate, got: {msg}");
+        assert!(
+            msg.contains("overwrite"),
+            "expected overwrite gate, got: {msg}"
+        );
 
         // Browser items expansion with file:// URL must be blocked post-expansion!
         let items_res = srv.call(
@@ -3010,7 +3460,10 @@ mod tests {
         );
         assert_eq!(items_res["isError"], true);
         let bmsg = items_res["content"][0]["text"].as_str().unwrap();
-        assert!(bmsg.contains("file://") || bmsg.contains("denied"), "expected URL block, got: {bmsg}");
+        assert!(
+            bmsg.contains("file://") || bmsg.contains("denied"),
+            "expected URL block, got: {bmsg}"
+        );
 
         std::env::remove_var("FASTUSE_MACROS_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3021,11 +3474,26 @@ mod tests {
         let mut srv = test_server(true);
         let r = srv.call("get_window_state", &json!({"window_id": 77}));
         let body = r["content"][0]["text"].as_str().unwrap();
-        assert!(body.contains("state_id=d-w77-s1"), "missing state_id in: {body}");
-        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1").is_ok());
-        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(88), "d-w77-s1").is_err());
+        assert!(
+            body.contains("state_id=d-w77-s1"),
+            "missing state_id in: {body}"
+        );
+        assert!(srv
+            .state_guard
+            .check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1")
+            .is_ok());
+        assert!(srv
+            .state_guard
+            .check_state_id(TargetKey::DesktopWindow(88), "d-w77-s1")
+            .is_err());
         let _ = srv.call("get_window_state", &json!({"window_id": 77}));
-        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1").is_err());
-        assert!(srv.state_guard.check_state_id(TargetKey::DesktopWindow(77), "d-w77-s2").is_ok());
+        assert!(srv
+            .state_guard
+            .check_state_id(TargetKey::DesktopWindow(77), "d-w77-s1")
+            .is_err());
+        assert!(srv
+            .state_guard
+            .check_state_id(TargetKey::DesktopWindow(77), "d-w77-s2")
+            .is_ok());
     }
 }
