@@ -87,6 +87,61 @@ pub fn context_size_for_ram(ram_bytes: Option<u64>) -> u32 {
     }
 }
 
+/// Layer 4 adaptive execution & model routing tier.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingTier {
+    /// Layer 1 zero-LLM deterministic local execution (`< 30 ms`).
+    Layer1Deterministic,
+    /// Layer 2/3 fast local model (Ollama / GGUF) or low-latency flash/mini model.
+    FastCompactModel,
+    /// Layer 4 frontier multimodal reasoning for ambiguous layouts or multi-step recovery.
+    FrontierMultimodal,
+}
+
+impl RoutingTier {
+    #[allow(dead_code)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoutingTier::Layer1Deterministic => "layer1_deterministic",
+            RoutingTier::FastCompactModel => "fast_compact_model",
+            RoutingTier::FrontierMultimodal => "frontier_multimodal",
+        }
+    }
+}
+
+/// Select the fastest reliable execution tier automatically based on intent determinism,
+/// retry depth, visual ambiguity, and live GPU/VRAM headroom.
+#[allow(dead_code)]
+pub fn recommend_routing_tier(
+    goal: &str,
+    retry_attempt: usize,
+    visual_ambiguity: bool,
+) -> (RoutingTier, bool) {
+    if retry_attempt == 0
+        && !visual_ambiguity
+        && matches!(
+            crate::intent::classify_intent(goal),
+            crate::intent::IntentResolution::Matched { .. }
+        )
+    {
+        return (RoutingTier::Layer1Deterministic, false);
+    }
+    let hw = crate::hardware::HardwareProfile::detect();
+    let budget = hw.recommend_budget(&crate::hardware::list_running_exe_names());
+    if retry_attempt >= 1 || visual_ambiguity || goal.chars().count() > 260 {
+        (
+            RoutingTier::FrontierMultimodal,
+            budget.allow_local_gpu_inference,
+        )
+    } else {
+        (
+            RoutingTier::FastCompactModel,
+            budget.allow_local_gpu_inference,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolCall {
     pub id: String,

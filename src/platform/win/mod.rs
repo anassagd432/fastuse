@@ -5,6 +5,7 @@ mod capture;
 mod cursor;
 mod enumerate;
 pub(crate) mod input;
+pub(crate) mod ocr;
 mod uia;
 
 use crate::imaging::Frame;
@@ -216,11 +217,73 @@ impl Platform for WinPlatform {
         amount: i32,
     ) -> Result<String, String> {
         self.uia.mark_mutated(w.id as isize);
+        // Layer 2: Try UIA ScrollPattern directly on target element if it exposes one.
+        if let Some(u) = el.and_then(|i| self.uia.element(i)) {
+            if let Ok(msg) = input::scroll_uia_verified(u, direction, amount) {
+                return Ok(msg);
+            }
+        }
         let (sx, sy) = el.and_then(|i| self.uia.center_of(i)).unwrap_or((
             (w.rect.left + w.rect.right) / 2,
             (w.rect.top + w.rect.bottom) / 2,
         ));
         input::scroll_xy(w.id as isize, sx, sy, direction, amount)
+    }
+
+    fn scroll_region(
+        &mut self,
+        w: &WindowInfo,
+        region: &str,
+        direction: &str,
+        amount: i32,
+    ) -> Result<String, String> {
+        self.uia.mark_mutated(w.id as isize);
+        let win_rc = [w.rect.left, w.rect.top, w.rect.right, w.rect.bottom];
+        if let Some((container, rc)) =
+            self.uia
+                .find_scrollable_in_region(w.id as isize, win_rc, Some(region))
+        {
+            let cx = (rc[0] + rc[2]) / 2;
+            let cy = (rc[1] + rc[3]) / 2;
+            cursor::go(cx, cy, false);
+            if let Ok(msg) = input::scroll_uia_verified(&container, direction, amount) {
+                return Ok(format!("{msg} [region={region}]"));
+            }
+            return input::scroll_xy(w.id as isize, cx, cy, direction, amount)
+                .map(|m| format!("{m} [region={region} container fallback]"));
+        }
+        // Spatial geometric fallback within window bounds (`left`=20%, `right`=80%, `main`=58%).
+        let ww = (w.rect.right - w.rect.left).max(1);
+        let wh = (w.rect.bottom - w.rect.top).max(1);
+        let x_ratio = match region.to_ascii_lowercase().as_str() {
+            "left" | "sidebar" => 0.20,
+            "right" => 0.80,
+            "main" => 0.58,
+            _ => 0.50,
+        };
+        let sx = w.rect.left + (ww as f32 * x_ratio).round() as i32;
+        let sy = w.rect.top + (wh as f32 * 0.52).round() as i32;
+        cursor::go(sx, sy, false);
+        input::scroll_xy(w.id as isize, sx, sy, direction, amount)
+            .map(|m| format!("{m} [region={region} spatial]"))
+    }
+
+    fn resolve_ocr_target(
+        &mut self,
+        w: &WindowInfo,
+        needle: &str,
+    ) -> Result<((i32, i32), [i32; 4]), String> {
+        let frame = capture::grab(CaptureTarget::Window(w.id), false)?;
+        let scan = ocr::recognize_frame(&frame, w.rect.left, w.rect.top)?;
+        scan.find_target(needle).ok_or_else(|| {
+            format!(
+                "OCR scanned {:.1}ms ({} lines) in \"{}\" but did not find '{}'",
+                scan.elapsed_ms,
+                scan.lines.len(),
+                w.title,
+                needle
+            )
+        })
     }
 
     fn grab(&mut self, t: CaptureTarget, screen_mode: bool) -> Result<Frame, String> {
@@ -285,13 +348,18 @@ impl Platform for WinPlatform {
         } else {
             "disabled"
         };
+        let ocr_st = if ocr::probe_ocr_available() {
+            "WinRT OCR ready"
+        } else {
+            "WinRT OCR unavailable (no language pack)"
+        };
         if win_count > 0 {
             format!(
-                "Windows: UI Automation OK, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay} ({win_count} visible windows)."
+                "Windows: UI Automation OK, {ocr_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay} ({win_count} visible windows)."
             )
         } else {
             format!(
-                "Windows: UI Automation OK, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay}."
+                "Windows: UI Automation OK, {ocr_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay}."
             )
         }
     }

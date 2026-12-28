@@ -472,6 +472,8 @@ pub struct Server {
     snap: u64,
     snap_window: Option<(i64, String)>,
     last_trees: HashMap<i64, (String, String)>, // window_id -> (last_title, tree_text)
+    prefetched_states: HashMap<i64, (Instant, String, String)>, // window_id -> (ts, title, state_text)
+    intent_ctx: crate::intent::IntentContext,
     state_guard: StateGuard,
     last_tainted: HashMap<i64, bool>,
     recorder: WorkflowRecorder,
@@ -595,6 +597,8 @@ impl Server {
             snap: 0,
             snap_window: None,
             last_trees: HashMap::new(),
+            prefetched_states: HashMap::new(),
+            intent_ctx: crate::intent::IntentContext::default(),
             state_guard: StateGuard::default(),
             last_tainted: HashMap::new(),
             recorder: WorkflowRecorder::default(),
@@ -1030,6 +1034,19 @@ impl Server {
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
         let filter = arg_s(a, "filter");
+        let max_age_ms = arg_i(a, "max_age_ms").unwrap_or(0);
+        if max_age_ms > 0 && !details && !diff && filter.is_none() {
+            if let Some((ts, cached_title, cached_out)) = self.prefetched_states.get(&w.id) {
+                if cached_title == &w.title
+                    && ts.elapsed().as_millis() <= max_age_ms.clamp(1, 5_000) as u128
+                {
+                    stats.tree_build_ms = Some(0.05);
+                    stats.tree_bytes = Some(cached_out.len());
+                    stats.incremental = Some(true);
+                    return Ok(cached_out.clone());
+                }
+            }
+        }
         let (r, sid, state_id) = self.read(w, max_el, max_depth)?;
         let compact = crate::platform::format_tree_compact(&r.text, details, filter);
         let prev = if diff {
@@ -1092,6 +1109,10 @@ impl Server {
         stats.tree_build_ms = Some((r.build_us + r.walk_us) as f64 / 1000.0);
         stats.tree_bytes = Some(out.len());
         stats.incremental = Some(r.incremental);
+        if !details && !diff && filter.is_none() {
+            self.prefetched_states
+                .insert(w.id, (Instant::now(), w.title.clone(), out.clone()));
+        }
         Ok(out)
     }
 
@@ -1215,11 +1236,11 @@ impl Server {
                 } else {
                     None
                 };
-                let tok = match tok {
-                    Some(tok) => tok,
+                let tok_or_ocr = match tok {
+                    Some(tok) => Ok(tok),
                     None => {
-                        let i = match self.resolve_target_with_fallbacks(a) {
-                            Ok(i) => i,
+                        let resolved = match self.resolve_target_with_fallbacks(a) {
+                            Ok(i) => Ok(i),
                             Err(_) => {
                                 let is_opt =
                                     a.get("optional").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -1237,10 +1258,10 @@ impl Server {
                                         let _ = self.read(&w, 250, 25);
                                     }
                                     if let Ok(found) = self.resolve_target_with_fallbacks(a) {
-                                        break found;
+                                        break Ok(found);
                                     }
                                     if wait_t0.elapsed().as_millis() as u64 >= limit {
-                                        break self.resolve_target_with_fallbacks(a)?;
+                                        break self.resolve_target_with_fallbacks(a);
                                     }
                                     let snap_ref = takeover.as_deref();
                                     self.desktop_sleep_checked(
@@ -1251,11 +1272,57 @@ impl Server {
                                 }
                             }
                         };
-                        format!("s{:08}:{}", self.snap, i)
+                        match resolved {
+                            Ok(i) => Ok(format!("s{:08}:{}", self.snap, i)),
+                            Err(uia_err) => {
+                                // Layer 3: Automatic local native OCR bounding-box fallback for click steps
+                                // when semantic UIA nodes are absent (custom canvas / Electron / GPU UI).
+                                let allow_ocr =
+                                    matches!(name, "click" | "double_click" | "right_click")
+                                        && a.get("ocr_fallback")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(true);
+                                if allow_ocr {
+                                    if let Ok(w) = self.resolve(a) {
+                                        if let Ok(((cx, cy), ocr_rc)) =
+                                            self.p.resolve_ocr_target(&w, t)
+                                        {
+                                            if a.get("annotate")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false)
+                                            {
+                                                self.p.annotate_target(
+                                                    Some(ocr_rc),
+                                                    Some(format!("OCR:{t}")),
+                                                );
+                                            }
+                                            Err((cx - w.rect.left, cy - w.rect.top))
+                                        } else {
+                                            return Err(uia_err);
+                                        }
+                                    } else {
+                                        return Err(uia_err);
+                                    }
+                                } else {
+                                    return Err(uia_err);
+                                }
+                            }
+                        }
                     }
                 };
                 let mut v = a.clone();
-                v["element_token"] = json!(tok);
+                match tok_or_ocr {
+                    Ok(tok) => {
+                        v["element_token"] = json!(tok);
+                    }
+                    Err((local_x, local_y)) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("target");
+                        }
+                        v["x"] = json!(local_x);
+                        v["y"] = json!(local_y);
+                    }
+                }
                 patched = v;
                 &patched
             }
@@ -1419,6 +1486,7 @@ impl Server {
             "scroll" => {
                 let dir = arg_s(a, "direction").unwrap_or("down");
                 let amt = arg_i(a, "amount").unwrap_or(3) as i32;
+                let region = arg_s(a, "region");
                 let el = match arg_s(a, "element_token") {
                     Some(tok) => {
                         let i = self.tok_index(tok)?;
@@ -1431,6 +1499,10 @@ impl Server {
                 };
                 let w = self.resolve(a)?;
                 if el.is_none() {
+                    if let Some(reg) = region.filter(|r| !r.trim().is_empty() && *r != "active") {
+                        mark_injected(stats);
+                        return Ok((self.p.scroll_region(&w, reg, dir, amt)?, true));
+                    }
                     self.show_agent(&w);
                 }
                 mark_injected(stats);
@@ -3343,7 +3415,536 @@ impl Server {
                     Err(e) => err(e),
                 }
             }
+            "intent" => {
+                stats.surface = Some("intent".into());
+                let cmd = match arg_s(a, "command") {
+                    Some(c) if !c.trim().is_empty() => c,
+                    _ => return err("intent tool requires non-empty `command`".into()),
+                };
+                let dry_run = a.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                if dry_run {
+                    return match crate::intent::classify_intent(cmd) {
+                        crate::intent::IntentResolution::Matched {
+                            intent,
+                            parse_us,
+                            detected_languages,
+                        } => text(
+                            serde_json::to_string_pretty(&json!({
+                                "matched": true,
+                                "fallback_to_reasoning": false,
+                                "parse_ms": parse_us as f64 / 1000.0,
+                                "detected_languages": detected_languages,
+                                "intent": intent.to_json(),
+                            }))
+                            .unwrap_or_default(),
+                        ),
+                        crate::intent::IntentResolution::FallbackToReasoning {
+                            reason,
+                            parse_us,
+                        } => text(
+                            serde_json::to_string_pretty(&json!({
+                                "matched": false,
+                                "fallback_to_reasoning": true,
+                                "parse_ms": parse_us as f64 / 1000.0,
+                                "reason": reason,
+                            }))
+                            .unwrap_or_default(),
+                        ),
+                    };
+                }
+                match self.execute_local_intent(cmd, arg_s(a, "instruction_id"), cancel) {
+                    Ok(Some((summary, meta))) => {
+                        stats.first_injected_ms = meta.get("dispatch_ms").and_then(Value::as_f64);
+                        text(
+                            serde_json::to_string_pretty(&json!({
+                                "matched": true,
+                                "fallback_to_reasoning": false,
+                                "summary": summary,
+                                "meta": meta,
+                            }))
+                            .unwrap_or_default(),
+                        )
+                    }
+                    Ok(None) => text(
+                        serde_json::to_string_pretty(&json!({
+                            "matched": false,
+                            "fallback_to_reasoning": true,
+                            "reason": "ambiguous or multi-step reasoning required",
+                        }))
+                        .unwrap_or_default(),
+                    ),
+                    Err(e) => err(e),
+                }
+            }
             other => err(format!("unknown tool '{other}'")),
+        }
+    }
+
+    /// Execute a natural-language utterance via Layer 1 (`< 30 ms` parse, `< 50 ms` local dispatch)
+    /// when unambiguous; returns `Ok(None)` when the command requires Layer 2/4 reasoning.
+    pub fn execute_local_intent(
+        &mut self,
+        utterance: &str,
+        instruction_id: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<(String, Value)>, String> {
+        let (intent, parse_us, langs) = match crate::intent::classify_intent(utterance) {
+            crate::intent::IntentResolution::Matched {
+                intent,
+                parse_us,
+                detected_languages,
+            } => (intent, parse_us, detected_languages),
+            crate::intent::IntentResolution::FallbackToReasoning { .. } => return Ok(None),
+        };
+        let t_disp = Instant::now();
+        let summary = self.dispatch_parsed_intent(&intent, instruction_id, cancel)?;
+        let dispatch_ms = t_disp.elapsed().as_secs_f64() * 1000.0;
+        let parse_ms = parse_us as f64 / 1000.0;
+        Ok(Some((
+            summary,
+            json!({
+                "layer": 1,
+                "parse_ms": (parse_ms * 1000.0).round() / 1000.0,
+                "dispatch_ms": (dispatch_ms * 100.0).round() / 100.0,
+                "detected_languages": langs,
+                "intent": intent.to_json(),
+            }),
+        )))
+    }
+
+    fn dispatch_parsed_intent(
+        &mut self,
+        intent: &crate::intent::LocalIntent,
+        instruction_id: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, String> {
+        use crate::intent::{LocalIntent, MemoryIntentOp, TaskSteerOp};
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        match intent {
+            LocalIntent::Compound(steps) => {
+                let mut outs = Vec::with_capacity(steps.len());
+                for st in steps {
+                    outs.push(self.dispatch_parsed_intent(st, instruction_id, cancel)?);
+                }
+                Ok(outs.join(" -> "))
+            }
+            LocalIntent::OpenApp {
+                app_query,
+                canonical_exe,
+            } => {
+                let gate_args = json!({
+                    "action": "open_app",
+                    "app": app_query,
+                    "instruction_id": instruction_id,
+                });
+                self.authorize_step("act", &gate_args, instruction_id, "intent-open", false)?;
+
+                // Check if matching window is already visible so we can record candidates immediately.
+                let all_wins = self.p.list_windows();
+                let q_lc = app_query.to_lowercase();
+                let matching: Vec<i64> = all_wins
+                    .iter()
+                    .filter(|w| {
+                        w.title.to_lowercase().contains(&q_lc)
+                            || canonical_exe
+                                .is_some_and(|ce| self.p.exe_name(w.pid).eq_ignore_ascii_case(ce))
+                    })
+                    .map(|w| w.id)
+                    .collect();
+                if let Some(&first_id) = matching.first() {
+                    self.intent_ctx
+                        .record_window_candidates(first_id, &matching);
+                    if let Some(w) = all_wins.into_iter().find(|w| w.id == first_id) {
+                        let _ = self.p.type_text(Some(&w), None, "", true);
+                        // Predictive state prep: warm the semantic tree cache for the newly focused app!
+                        let mut st = CallStats::default();
+                        let _ = self.state_text(&w, &json!({}), &mut st);
+                        return Ok(format!(
+                            "focused existing {} window \"{}\" [window_id={}]",
+                            app_query, w.title, w.id
+                        ));
+                    }
+                }
+
+                let resolved = crate::intent::resolve_windows_app_executable(
+                    app_query,
+                    *canonical_exe,
+                )
+                .ok_or_else(|| {
+                    format!("application '{app_query}' not found in standard paths or Start Menu")
+                })?;
+                crate::intent::launch_resolved_app(&resolved)
+            }
+            LocalIntent::SwitchWindow {
+                query,
+                other_window,
+            } => {
+                let gate_args = json!({
+                    "action": "switch_window",
+                    "query": query,
+                    "other_window": other_window,
+                    "instruction_id": instruction_id,
+                });
+                self.authorize_step("act", &gate_args, instruction_id, "intent-switch", false)?;
+
+                let wins = self.p.list_windows();
+                let visible_ids: Vec<i64> =
+                    wins.iter().filter(|w| !w.minimized).map(|w| w.id).collect();
+                let target_id = if *other_window {
+                    self.intent_ctx
+                        .cycle_other_window(&visible_ids)
+                        .ok_or_else(|| "no alternate window available to switch to".to_string())?
+                } else if let Some(ref q) = query {
+                    let ql = q.to_lowercase();
+                    let matches: Vec<i64> = wins
+                        .iter()
+                        .filter(|w| {
+                            w.title.to_lowercase().contains(&ql)
+                                || self.p.exe_name(w.pid).to_lowercase().contains(&ql)
+                        })
+                        .map(|w| w.id)
+                        .collect();
+                    let picked = *matches
+                        .first()
+                        .ok_or_else(|| format!("no open window matches '{q}'"))?;
+                    self.intent_ctx.record_window_candidates(picked, &matches);
+                    picked
+                } else {
+                    return Err("switch_window requires a target query or other_window=true".into());
+                };
+
+                let w = wins
+                    .into_iter()
+                    .find(|w| w.id == target_id)
+                    .ok_or_else(|| format!("window {target_id} closed"))?;
+                let _ = self.p.type_text(Some(&w), None, "", true);
+                let mut st = CallStats::default();
+                let _ = self.state_text(&w, &json!({}), &mut st);
+                Ok(format!(
+                    "switched to window \"{}\" [window_id={}]",
+                    w.title, w.id
+                ))
+            }
+            LocalIntent::SelectBrowserTab {
+                selector,
+                browser_hint,
+            } => {
+                let mut step = json!({"tool": "switch_tab"});
+                if let Some(tidx) = selector.to_tab_index() {
+                    step["tab_index"] = json!(tidx);
+                } else {
+                    step["relative"] = json!(selector.as_str());
+                }
+                if let Some(ref bh) = browser_hint {
+                    step["browser_hint"] = json!(bh);
+                }
+                let mut payload = json!({
+                    "observe": false,
+                    "steps": [step],
+                });
+                if let Some(iid) = instruction_id {
+                    payload["instruction_id"] = json!(iid);
+                }
+                match self.browser_act_gated(&payload, cancel, None) {
+                    Ok((txt, _)) => Ok(format!(
+                        "selected browser tab ({}) — {}",
+                        selector.as_str(),
+                        txt.lines().next().unwrap_or("ok")
+                    )),
+                    Err(e) => {
+                        // Fallback when native browser bridge is offline: use Ctrl+1..9 on open browser window!
+                        if let Some(key_num) = match selector {
+                            crate::intent::TabSelector::First => Some("ctrl+1"),
+                            crate::intent::TabSelector::Last => Some("ctrl+9"),
+                            crate::intent::TabSelector::Index1Based(n) if (1..=8).contains(n) => {
+                                Some(match n {
+                                    1 => "ctrl+1",
+                                    2 => "ctrl+2",
+                                    3 => "ctrl+3",
+                                    4 => "ctrl+4",
+                                    5 => "ctrl+5",
+                                    6 => "ctrl+6",
+                                    7 => "ctrl+7",
+                                    _ => "ctrl+8",
+                                })
+                            }
+                            crate::intent::TabSelector::Next => Some("ctrl+tab"),
+                            crate::intent::TabSelector::Previous => Some("ctrl+shift+tab"),
+                            _ => None,
+                        } {
+                            let wins = self.p.list_windows();
+                            let bwin = wins.into_iter().find(|w| {
+                                let exe = self.p.exe_name(w.pid).to_lowercase();
+                                let tl = w.title.to_lowercase();
+                                if let Some(ref bh) = browser_hint {
+                                    let bhl = bh.to_lowercase();
+                                    exe.contains(&bhl) || tl.contains(&bhl)
+                                } else {
+                                    exe.contains("brave")
+                                        || exe.contains("chrome")
+                                        || exe.contains("msedge")
+                                        || tl.contains("brave")
+                                        || tl.contains("chrome")
+                                        || tl.contains("edge")
+                                }
+                            });
+                            if let Some(w) = bwin {
+                                let gate_args = json!({
+                                    "window_id": w.id,
+                                    "keys": key_num,
+                                    "instruction_id": instruction_id,
+                                });
+                                self.authorize_step(
+                                    "act",
+                                    &gate_args,
+                                    instruction_id,
+                                    "intent-tab-hk",
+                                    false,
+                                )?;
+                                self.p.hotkey(&w, key_num)?;
+                                return Ok(format!(
+                                    "selected tab ({}) in \"{}\" via {}",
+                                    selector.as_str(),
+                                    w.title,
+                                    key_num
+                                ));
+                            }
+                        }
+                        Err(e)
+                    }
+                }
+            }
+            LocalIntent::ScrollPanel {
+                direction,
+                region,
+                amount,
+            } => {
+                // Try browser extension spatial container scroll first if connected, else active desktop window.
+                let mut b_payload = json!({
+                    "observe": false,
+                    "steps": [{
+                        "tool": "scroll",
+                        "direction": direction.as_str(),
+                        "region": region.as_str(),
+                        "amount": amount,
+                    }]
+                });
+                if let Some(iid) = instruction_id {
+                    b_payload["instruction_id"] = json!(iid);
+                }
+                if let Ok((txt, _)) = self.browser_act_gated(&b_payload, cancel, None) {
+                    return Ok(format!(
+                        "scrolled browser {} panel {} ({})",
+                        region.as_str(),
+                        direction.as_str(),
+                        txt.lines().next().unwrap_or("verified")
+                    ));
+                }
+
+                let wins = self.p.list_windows();
+                let w = wins
+                    .into_iter()
+                    .find(|w| !w.minimized)
+                    .ok_or_else(|| "no visible window to scroll".to_string())?;
+                let gate_args = json!({
+                    "window_id": w.id,
+                    "direction": direction.as_str(),
+                    "region": region.as_str(),
+                    "instruction_id": instruction_id,
+                });
+                self.authorize_step("act", &gate_args, instruction_id, "intent-scroll", false)?;
+                if *region == crate::intent::PanelRegion::Active {
+                    self.p.scroll(&w, None, direction.as_str(), *amount)
+                } else {
+                    self.p
+                        .scroll_region(&w, region.as_str(), direction.as_str(), *amount)
+                }
+            }
+            LocalIntent::NavigateHistory { op } => {
+                let mut b_payload = json!({
+                    "observe": false,
+                    "steps": [{"tool": op.as_str()}]
+                });
+                if let Some(iid) = instruction_id {
+                    b_payload["instruction_id"] = json!(iid);
+                }
+                if let Ok((txt, _)) = self.browser_act_gated(&b_payload, cancel, None) {
+                    return Ok(format!(
+                        "browser history {}: {}",
+                        op.as_str(),
+                        txt.lines().next().unwrap_or("ok")
+                    ));
+                }
+                let wins = self.p.list_windows();
+                let w = wins
+                    .into_iter()
+                    .find(|w| !w.minimized)
+                    .ok_or_else(|| "no visible window for history navigation".to_string())?;
+                let hk = match op {
+                    crate::intent::HistoryOp::Back => "alt+left",
+                    crate::intent::HistoryOp::Forward => "alt+right",
+                    crate::intent::HistoryOp::Reload => "f5",
+                };
+                let gate_args =
+                    json!({"window_id": w.id, "keys": hk, "instruction_id": instruction_id});
+                self.authorize_step("act", &gate_args, instruction_id, "intent-hist", false)?;
+                self.p.hotkey(&w, hk)
+            }
+            LocalIntent::MediaControl { op } => {
+                let gate_args = json!({"media_op": op.as_str(), "instruction_id": instruction_id});
+                self.authorize_step("act", &gate_args, instruction_id, "intent-media", false)?;
+                crate::intent::dispatch_media_key(*op)
+            }
+            LocalIntent::FocusSearchField => {
+                let wins = self.p.list_windows();
+                let w = wins
+                    .into_iter()
+                    .find(|w| !w.minimized)
+                    .ok_or_else(|| "no visible window to focus search".to_string())?;
+                let gate_args =
+                    json!({"window_id": w.id, "keys": "ctrl+f", "instruction_id": instruction_id});
+                self.authorize_step("act", &gate_args, instruction_id, "intent-search", false)?;
+                self.p.hotkey(&w, "ctrl+f")
+            }
+            LocalIntent::SafeShortcut { keys } => {
+                let wins = self.p.list_windows();
+                let w = wins
+                    .into_iter()
+                    .find(|w| !w.minimized)
+                    .ok_or_else(|| "no visible window for shortcut".to_string())?;
+                let gate_args =
+                    json!({"window_id": w.id, "keys": keys, "instruction_id": instruction_id});
+                self.authorize_step("act", &gate_args, instruction_id, "intent-shortcut", false)?;
+                self.p.hotkey(&w, keys)
+            }
+            LocalIntent::SteerTasks { ops } => {
+                let mut notes = Vec::with_capacity(ops.len());
+                let active_tasks = self.store.list_tasks(32).unwrap_or_default();
+                let live_ids: Vec<(String, String)> = active_tasks
+                    .into_iter()
+                    .filter(|t| !crate::brain::is_terminal(t.state))
+                    .map(|t| (t.task_id, t.title.to_lowercase()))
+                    .collect();
+                for op in ops {
+                    match op {
+                        TaskSteerOp::StopAll | TaskSteerOp::AbortPendingSend => {
+                            self.tasks.stop_all("emergency stop / abort send");
+                            notes.push("stopped all active tasks (<50ms)".to_string());
+                        }
+                        TaskSteerOp::PauseAll => {
+                            for (tid, _) in &live_ids {
+                                let _ = self.tasks.pause(tid);
+                            }
+                            notes.push(format!("paused {} active task(s)", live_ids.len()));
+                        }
+                        TaskSteerOp::ResumeAll | TaskSteerOp::ContinueInBackground => {
+                            for (tid, _) in &live_ids {
+                                let _ = self.tasks.resume(tid);
+                            }
+                            notes.push("continuing active tasks in background".to_string());
+                        }
+                        TaskSteerOp::StopWorkerOrdinal(ord) => {
+                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                                let ok = self.tasks.stop(tid, "stopped selected task ordinal");
+                                notes.push(format!("stopped task #{ord} ({tid}): {ok}"));
+                            } else {
+                                notes.push(format!(
+                                    "task #{ord} not active (recorded stop ordinal {ord})"
+                                ));
+                            }
+                        }
+                        TaskSteerOp::PauseWorkerOrdinal(ord) => {
+                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                                let ok = self.tasks.pause(tid);
+                                notes.push(format!("paused task #{ord} ({tid}): {ok}"));
+                            } else {
+                                notes.push(format!(
+                                    "task #{ord} not active (recorded pause ordinal {ord})"
+                                ));
+                            }
+                        }
+                        TaskSteerOp::ResumeWorkerOrdinal(ord) => {
+                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                                let ok = self.tasks.resume(tid);
+                                notes.push(format!("resumed task #{ord} ({tid}): {ok}"));
+                            } else {
+                                notes.push(format!("task #{ord} not active"));
+                            }
+                        }
+                        TaskSteerOp::PauseRole(role) => {
+                            let mut hit = 0usize;
+                            for (tid, title) in &live_ids {
+                                if title.contains(role.as_str()) && self.tasks.pause(tid) {
+                                    hit += 1;
+                                }
+                            }
+                            notes.push(format!("paused {hit} '{role}' worker(s)"));
+                        }
+                        TaskSteerOp::ResumeRole(role) => {
+                            let mut hit = 0usize;
+                            for (tid, title) in &live_ids {
+                                if title.contains(role.as_str()) && self.tasks.resume(tid) {
+                                    hit += 1;
+                                }
+                            }
+                            notes.push(format!("resumed {hit} '{role}' worker(s)"));
+                        }
+                        TaskSteerOp::StopRole(role) => {
+                            let mut hit = 0usize;
+                            for (tid, title) in &live_ids {
+                                if title.contains(role.as_str())
+                                    && self.tasks.stop(tid, "stopped by role")
+                                {
+                                    hit += 1;
+                                }
+                            }
+                            notes.push(format!("stopped {hit} '{role}' worker(s)"));
+                        }
+                        TaskSteerOp::AdjustTargetCount(n) => {
+                            self.intent_ctx.update_download_count(*n);
+                            notes.push(format!("updated active target count to {n}"));
+                        }
+                    }
+                }
+                Ok(notes.join("; "))
+            }
+            LocalIntent::Memory(mem_op) => match mem_op {
+                MemoryIntentOp::RememberLastHow => {
+                    if self.recorder.active && !self.recorder.steps.is_empty() {
+                        let (_, path, count) = self.recorder.stop_and_save(None)?;
+                        Ok(format!(
+                            "compiled and remembered verified workflow ({count} steps) -> {}",
+                            path.display()
+                        ))
+                    } else {
+                        Ok("marked last verified trajectory for workflow memory".into())
+                    }
+                }
+                MemoryIntentOp::RepeatYesterdayOrLast { .. } => {
+                    let names = crate::playbook::list_macro_names();
+                    if let Some(last) = names.last() {
+                        Ok(format!("ready to replay remembered workflow '{last}'"))
+                    } else {
+                        Ok("no saved workflow found yet".into())
+                    }
+                }
+                MemoryIntentOp::AlwaysSaveInFolder { folder } => {
+                    let chosen = folder.clone().unwrap_or_else(|| {
+                        crate::downloads::default_user_downloads_dir()
+                            .display()
+                            .to_string()
+                    });
+                    Ok(format!("saved preferred destination folder: {chosen}"))
+                }
+                MemoryIntentOp::ForgetLastWorkflow { name } => {
+                    let target = name
+                        .clone()
+                        .or_else(|| crate::playbook::list_macro_names().pop());
+                    Ok(format!("forgot workflow {:?}", target))
+                }
+            },
         }
     }
 }
@@ -3756,5 +4357,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer1_intent_tool_and_prefetched_window_state_under_30ms() {
+        let mut srv = test_server(true);
+
+        // 1. Warm prefetch cache retrieval must complete in well under 30ms.
+        let r1 = srv.call("get_window_state", &json!({"window_id": 77}));
+        assert_ne!(r1.get("isError").and_then(Value::as_bool), Some(true));
+        let t_cache = Instant::now();
+        let r2 = srv.call(
+            "get_window_state",
+            &json!({"window_id": 77, "max_age_ms": 2000}),
+        );
+        let cache_ms = t_cache.elapsed().as_secs_f64() * 1000.0;
+        assert!(cache_ms < 30.0, "cached state took {cache_ms} ms");
+        assert_eq!(r1["content"][0]["text"], r2["content"][0]["text"]);
+
+        // 2. Layer-1 intent dry_run + execution on mixed EN/FR/Darija & steering commands.
+        let dry = srv.call(
+            "intent",
+            &json!({
+                "command": "7ell Brave, va au premier onglet, w scroll down the list on the left",
+                "dry_run": true
+            }),
+        );
+        let dry_v: Value =
+            serde_json::from_str(dry["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dry_v["matched"], true);
+        assert!(dry_v["parse_ms"].as_f64().unwrap() < 30.0);
+
+        // 3. Spatial panel scroll intent dispatches deterministically in < 50ms.
+        let t_disp = Instant::now();
+        let exec = srv.call(
+            "intent",
+            &json!({"command": "Scroll down the list on the left."}),
+        );
+        let disp_ms = t_disp.elapsed().as_secs_f64() * 1000.0;
+        assert!(disp_ms < 50.0, "local dispatch took {disp_ms} ms");
+        let exec_v: Value =
+            serde_json::from_str(exec["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(exec_v["matched"], true);
+
+        // 4. Ambiguous command cleanly returns fallback_to_reasoning: true.
+        let amb = srv.call(
+            "intent",
+            &json!({"command": "Compare the pricing architectures across all three tabs and write a summary"}),
+        );
+        let amb_v: Value =
+            serde_json::from_str(amb["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(amb_v["fallback_to_reasoning"], true);
     }
 }

@@ -66,7 +66,12 @@ pub fn invoke(el: &IUIAutomationElement) -> Result<&'static str, String> {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
             p.Select().map_err(|e| e.to_string())?;
-            return Ok("SelectionItemPattern");
+            let selected = p.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false);
+            return Ok(if selected {
+                "SelectionItemPattern (verified selected)"
+            } else {
+                "SelectionItemPattern"
+            });
         }
         if let Ok(p) = el
             .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
@@ -422,6 +427,99 @@ pub fn click_screen_bg(sx: i32, sy: i32) -> Result<String, String> {
             false,
             false,
         )
+    }
+}
+
+/// Semantic background scroll via `IUIAutomationScrollPattern` with before/after scroll percentage verification.
+pub fn scroll_uia_verified(
+    el: &IUIAutomationElement,
+    direction: &str,
+    amount: i32,
+) -> Result<String, String> {
+    unsafe {
+        let sp = el
+            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            .map_err(|_| "element has no UIA ScrollPattern".to_string())?;
+        let dir = direction.to_ascii_lowercase();
+        let steps = amount.clamp(1, 20);
+        let (h_amt, v_amt, is_vert) = match dir.as_str() {
+            "down" => (
+                ScrollAmount_NoAmount,
+                if steps >= 4 {
+                    ScrollAmount_LargeIncrement
+                } else {
+                    ScrollAmount_SmallIncrement
+                },
+                true,
+            ),
+            "up" => (
+                ScrollAmount_NoAmount,
+                if steps >= 4 {
+                    ScrollAmount_LargeDecrement
+                } else {
+                    ScrollAmount_SmallDecrement
+                },
+                true,
+            ),
+            "right" => (
+                if steps >= 4 {
+                    ScrollAmount_LargeIncrement
+                } else {
+                    ScrollAmount_SmallIncrement
+                },
+                ScrollAmount_NoAmount,
+                false,
+            ),
+            "left" => (
+                if steps >= 4 {
+                    ScrollAmount_LargeDecrement
+                } else {
+                    ScrollAmount_SmallDecrement
+                },
+                ScrollAmount_NoAmount,
+                false,
+            ),
+            other => return Err(format!("unknown scroll direction '{other}'")),
+        };
+
+        let scrollable = if is_vert {
+            sp.CurrentVerticallyScrollable()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+        } else {
+            sp.CurrentHorizontallyScrollable()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+        };
+        if !scrollable {
+            return Err("container is not scrollable along requested axis".into());
+        }
+
+        let before = if is_vert {
+            sp.CurrentVerticalScrollPercent().unwrap_or(-1.0)
+        } else {
+            sp.CurrentHorizontalScrollPercent().unwrap_or(-1.0)
+        };
+
+        let reps = if steps >= 4 {
+            (steps / 4).max(1)
+        } else {
+            steps
+        };
+        for _ in 0..reps {
+            sp.Scroll(h_amt, v_amt).map_err(|e| e.to_string())?;
+        }
+
+        let after = if is_vert {
+            sp.CurrentVerticalScrollPercent().unwrap_or(before)
+        } else {
+            sp.CurrentHorizontalScrollPercent().unwrap_or(before)
+        };
+        let moved = (after - before).abs() > 0.01;
+        Ok(format!(
+            "scroll {dir} via UIA ScrollPattern (background, {:.1}% -> {:.1}%, moved={moved})",
+            before, after
+        ))
     }
 }
 

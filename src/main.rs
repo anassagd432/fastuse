@@ -6,6 +6,7 @@ mod downloads;
 mod fsutil;
 mod hardware;
 mod imaging;
+mod intent;
 mod metrics;
 #[cfg(any(windows, target_os = "macos"))]
 mod overlay;
@@ -256,6 +257,7 @@ fastuse setup [--no-agy]           Auto-configure MCP + skills for Codex, Claude
 fastuse onboarding [--mode <m>]    Configure persistent UI permissions (ask_each_session | always_allow_ui)\n  \
 fastuse permissions <subcmd>       Inspect, modify, revoke UI permissions or manage OS Credential Manager keys\n  \
 fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adaptive concurrency budget\n  \
+fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multilingual deterministic router\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -1138,6 +1140,38 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
     if sub == Some("demo") {
         srv.demo();
         return 0;
+    }
+
+    if sub == Some("intent") {
+        let mut dry_run = false;
+        let mut parts = Vec::new();
+        for a in &argv[2..] {
+            if a == "--dry-run" {
+                dry_run = true;
+            } else {
+                parts.push(a.as_str());
+            }
+        }
+        let cmd = parts.join(" ");
+        if cmd.trim().is_empty() {
+            eprintln!("usage: fastuse intent [--dry-run] \"<utterance>\"");
+            return 2;
+        }
+        let res = srv.call("intent", &json!({"command": cmd, "dry_run": dry_run}));
+        if let Some(t) = res
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
+            println!("{t}");
+        }
+        return if res.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
     }
 
     if sub == Some("trace") {

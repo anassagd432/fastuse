@@ -150,6 +150,27 @@ pub trait Platform {
     ) -> Result<String, String> {
         Err(format!("scroll is not implemented on {}", self.name()))
     }
+    /// Spatial region scroll (`region`: `"left"` | `"right"` | `"sidebar"` | `"main"` | `"active"`).
+    /// Prefers semantic scroll containers (`UIA ScrollPattern`) with post-scroll verification before
+    /// falling back to spatially positioned wheel delivery.
+    fn scroll_region(
+        &mut self,
+        w: &WindowInfo,
+        _region: &str,
+        direction: &str,
+        amount: i32,
+    ) -> Result<String, String> {
+        self.scroll(w, None, direction, amount)
+    }
+    /// Layer 3 native local OCR fallback: locate `(screen_x, screen_y)` and `[l, t, r, b]` for
+    /// visible text inside window `w` when semantic accessibility nodes are absent.
+    fn resolve_ocr_target(
+        &mut self,
+        _w: &WindowInfo,
+        _needle: &str,
+    ) -> Result<((i32, i32), [i32; 4]), String> {
+        Err(format!("local OCR is not available on {}", self.name()))
+    }
 
     /// BGRA pixels. `screen_mode` asks for a screen-region grab instead of per-window rendering.
     fn grab(&mut self, t: CaptureTarget, screen_mode: bool) -> Result<Frame, String>;

@@ -613,53 +613,92 @@ fn try_deterministic_route(
     srv: &mut crate::server::Server,
     opts: &RunOpts,
 ) -> Option<Result<RunOutcome, String>> {
-    let (name, extra) = parse_workflow_spec(opts)?;
-    let started = Instant::now();
-    let meta = match crate::playbook::load_workflow_meta(&name) {
-        Ok(m) => m,
-        Err(e) => return Some(Err(e)),
-    };
-    let tool = match meta.surface.as_str() {
-        "browser" => "browser_act",
-        "cross_app" => "coordinate",
-        _ => "act",
-    };
-    let mut args = if extra.is_object() { extra } else { json!({}) };
-    if tool == "coordinate" {
-        args["stages"] = Value::Array(meta.steps);
-    } else {
-        args["macro_name"] = json!(meta.name);
-        if args.get("observe").is_none() {
-            args["observe"] = json!(false);
+    if let Some((name, extra)) = parse_workflow_spec(opts) {
+        let started = Instant::now();
+        let meta = match crate::playbook::load_workflow_meta(&name) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        let tool = match meta.surface.as_str() {
+            "browser" => "browser_act",
+            "cross_app" => "coordinate",
+            _ => "act",
+        };
+        let mut args = if extra.is_object() { extra } else { json!({}) };
+        if tool == "coordinate" {
+            args["stages"] = Value::Array(meta.steps);
+        } else {
+            args["macro_name"] = json!(meta.name);
+            if args.get("observe").is_none() {
+                args["observe"] = json!(false);
+            }
+        }
+        let dispatch_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let out = srv.call(tool, &args);
+        let tool_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let injected_ms = out["_meta"]["fastuse"]["first_injected_ms"]
+            .as_f64()
+            .map(|ms| dispatch_ms + ms);
+        let (txt, is_err) = text_of(&out);
+        if is_err {
+            return Some(Err(txt));
+        }
+        return Some(Ok(RunOutcome {
+            answer: txt,
+            provider: "deterministic".into(),
+            model: format!("workflow:{}", meta.name),
+            turns: 1,
+            total_ms: tool_ms,
+            model_ms: 0.0,
+            tool_ms,
+            first_action_dispatch_ms: Some(dispatch_ms),
+            first_action_injected_ms: injected_ms,
+            model_setup_ms: 0.0,
+            concurrent_warmup_ms: 0.0,
+            deterministic_routed: true,
+            input_tokens: 0,
+            output_tokens: 0,
+            calls: vec![tool.to_string()],
+        }));
+    }
+
+    // Layer 1 `< 30 ms` Multilingual Deterministic Intent Fast-Path (zero LLM calls).
+    if opts.workflow.is_none() {
+        let started = Instant::now();
+        match srv.execute_local_intent(&opts.task, None, None) {
+            Ok(Some((summary, meta))) => {
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let parse_ms = meta
+                    .get("parse_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(total_ms);
+                let dispatch_ms = meta
+                    .get("dispatch_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(total_ms);
+                return Some(Ok(RunOutcome {
+                    answer: summary,
+                    provider: "deterministic".into(),
+                    model: "layer1-intent".into(),
+                    turns: 1,
+                    total_ms,
+                    model_ms: 0.0,
+                    tool_ms: dispatch_ms,
+                    first_action_dispatch_ms: Some(parse_ms),
+                    first_action_injected_ms: Some(total_ms),
+                    model_setup_ms: 0.0,
+                    concurrent_warmup_ms: 0.0,
+                    deterministic_routed: true,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    calls: vec!["intent".into()],
+                }));
+            }
+            Ok(None) => {} // Ambiguous/complex -> fall through cleanly to Layer 2/4 model loop.
+            Err(e) => return Some(Err(e)),
         }
     }
-    let dispatch_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let out = srv.call(tool, &args);
-    let tool_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let injected_ms = out["_meta"]["fastuse"]["first_injected_ms"]
-        .as_f64()
-        .map(|ms| dispatch_ms + ms);
-    let (txt, is_err) = text_of(&out);
-    if is_err {
-        return Some(Err(txt));
-    }
-    Some(Ok(RunOutcome {
-        answer: txt,
-        provider: "deterministic".into(),
-        model: format!("workflow:{}", meta.name),
-        turns: 1,
-        total_ms: tool_ms,
-        model_ms: 0.0,
-        tool_ms,
-        first_action_dispatch_ms: Some(dispatch_ms),
-        first_action_injected_ms: injected_ms,
-        model_setup_ms: 0.0,
-        concurrent_warmup_ms: 0.0,
-        deterministic_routed: true,
-        input_tokens: 0,
-        output_tokens: 0,
-        calls: vec![tool.to_string()],
-    }))
+    None
 }
 
 /// Extracts fallback tool calls when a small local GGUF/Ollama model emits `<tool_call>{...}</tool_call>`

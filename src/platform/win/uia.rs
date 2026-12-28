@@ -304,6 +304,86 @@ impl Uia {
         resolve_in(&self.meta, target)
     }
 
+    /// Locate a scrollable UIA container inside `hwnd` matching optional spatial `region`
+    /// (`"left"`, `"sidebar"`, `"right"`, `"main"`).
+    pub fn find_scrollable_in_region(
+        &self,
+        hwnd: isize,
+        win_rect: [i32; 4],
+        region: Option<&str>,
+    ) -> Option<(IUIAutomationElement, [i32; 4])> {
+        let [wl, wt, wr, wb] = win_rect;
+        let ww = (wr - wl).max(1) as f32;
+        let wh = (wb - wt).max(1) as f32;
+        let reg = region.unwrap_or("active").to_ascii_lowercase();
+
+        unsafe {
+            let root = self
+                .window_caches
+                .get(&hwnd)
+                .map(|c| c.root.clone())
+                .or_else(|| self.auto.ElementFromHandle(HWND(hwnd as *mut _)).ok())?;
+            let cond = self.auto.ControlViewCondition().ok()?;
+            let all = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+            let n = all.Length().unwrap_or(0).min(240);
+
+            let mut best: Option<(i64, IUIAutomationElement, [i32; 4])> = None;
+            for idx in 0..n {
+                let Ok(el) = all.GetElement(idx) else {
+                    continue;
+                };
+                let Ok(sp) =
+                    el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                else {
+                    continue;
+                };
+                let v_ok = sp
+                    .CurrentVerticallyScrollable()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let h_ok = sp
+                    .CurrentHorizontallyScrollable()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if !v_ok && !h_ok {
+                    continue;
+                }
+                let Ok(rc) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let ew = rc.right - rc.left;
+                let eh = rc.bottom - rc.top;
+                if ew < 40 || eh < 40 {
+                    continue;
+                }
+                let cx_rel = ((rc.left + rc.right) as f32 * 0.5 - wl as f32) / ww;
+                let width_ratio = ew as f32 / ww;
+                let matches_region = match reg.as_str() {
+                    "left" | "sidebar" => cx_rel <= 0.45 && width_ratio <= 0.65,
+                    "right" => cx_rel >= 0.55 && width_ratio <= 0.65,
+                    "main" => width_ratio >= 0.42 || (cx_rel > 0.30 && cx_rel < 0.85),
+                    _ => true,
+                };
+                if !matches_region {
+                    continue;
+                }
+                let area = (ew as i64) * (eh as i64);
+                let score = match reg.as_str() {
+                    "left" | "sidebar" => {
+                        area + ((1.0 - cx_rel) * 200_000.0) as i64
+                            + (eh as f32 / wh * 50_000.0) as i64
+                    }
+                    "right" => area + (cx_rel * 200_000.0) as i64,
+                    _ => area,
+                };
+                if best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best = Some((score, el, [rc.left, rc.top, rc.right, rc.bottom]));
+                }
+            }
+            best.map(|(_, el, r)| (el, r))
+        }
+    }
+
     pub fn mark_mutated(&mut self, hwnd: isize) {
         if let Some(c) = self.window_caches.get_mut(&hwnd) {
             c.mutated_hint = true;
