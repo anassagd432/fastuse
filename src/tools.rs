@@ -140,6 +140,16 @@ pub fn base_tools() -> Vec<Value> {
             json!({"command":{"type":"string","description":"Natural-language user utterance"},
                    "dry_run":{"type":"boolean","description":"Parse and classify intent without dispatching side effects"},
                    "instruction_id":{"type":"string"}})),
+        tool("parallel",
+            "TRUE PARALLEL MULTITASKING DAG: Decompose or execute multiple independent & dependency-linked workers concurrently (4 to 8+ browser sessions, download monitors, file organizers, research workers, and verifiers) with per-resource conflict locks, adaptive GPU workload throttling, color-coded virtual cursors, and individual worker pause/resume/cancel.",
+            json!({"action":{"type":"string","enum":["run","decompose","status","pause","resume","cancel","stop_all"]},
+                   "goal":{"type":"string","description":"Multi-objective goal to auto-decompose or label the DAG"},
+                   "nodes":{"type":"array","description":"Explicit DAG nodes [{id, title, role, depends_on, resources, steps, session_id, download_dir, dest_dir, expected_files}]","items":{"type":"object"}},
+                   "max_workers":{"type":"integer","description":"Optional concurrency cap override (1..=16)"},
+                   "simulated_active_apps":{"type":"array","items":{"type":"string"},"description":"Optional process names for adaptive GPU throttling verification"},
+                   "worker_ordinal":{"type":"integer","description":"1-based worker ordinal for pause/resume/cancel"},
+                   "role":{"type":"string","description":"Role filter (e.g. research, download) for pause/resume"},
+                   "instruction_id":{"type":"string"}})),
     ];
     if screenshot_enabled() {
         list.push(tool("screenshot",

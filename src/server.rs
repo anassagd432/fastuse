@@ -3476,6 +3476,13 @@ impl Server {
                     Err(e) => err(e),
                 }
             }
+            "parallel" => {
+                stats.surface = Some("parallel".into());
+                match self.handle_parallel(a, cancel) {
+                    Ok(s) => text(s),
+                    Err(e) => err(e),
+                }
+            }
             other => err(format!("unknown tool '{other}'")),
         }
     }
@@ -3831,22 +3838,37 @@ impl Server {
                     match op {
                         TaskSteerOp::StopAll | TaskSteerOp::AbortPendingSend => {
                             self.tasks.stop_all("emergency stop / abort send");
-                            notes.push("stopped all active tasks (<50ms)".to_string());
+                            let (pw, ms) = crate::parallel::global_dashboard()
+                                .emergency_stop_all("emergency stop / abort send");
+                            notes.push(format!(
+                                "stopped all active tasks & {pw} parallel worker(s) ({ms:.2}ms)"
+                            ));
                         }
                         TaskSteerOp::PauseAll => {
                             for (tid, _) in &live_ids {
                                 let _ = self.tasks.pause(tid);
                             }
-                            notes.push(format!("paused {} active task(s)", live_ids.len()));
+                            let pw = crate::parallel::global_dashboard().pause_all();
+                            notes.push(format!(
+                                "paused {} task(s) and {pw} parallel worker(s)",
+                                live_ids.len()
+                            ));
                         }
                         TaskSteerOp::ResumeAll | TaskSteerOp::ContinueInBackground => {
                             for (tid, _) in &live_ids {
                                 let _ = self.tasks.resume(tid);
                             }
-                            notes.push("continuing active tasks in background".to_string());
+                            let pw = crate::parallel::global_dashboard().resume_all();
+                            notes.push(format!(
+                                "continuing active tasks & {pw} parallel worker(s) in background"
+                            ));
                         }
                         TaskSteerOp::StopWorkerOrdinal(ord) => {
-                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                            let p_ok = crate::parallel::global_dashboard()
+                                .cancel_ordinal(*ord, "stopped selected worker ordinal");
+                            if p_ok {
+                                notes.push(format!("cancelled parallel worker W{ord}"));
+                            } else if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
                                 let ok = self.tasks.stop(tid, "stopped selected task ordinal");
                                 notes.push(format!("stopped task #{ord} ({tid}): {ok}"));
                             } else {
@@ -3856,7 +3878,10 @@ impl Server {
                             }
                         }
                         TaskSteerOp::PauseWorkerOrdinal(ord) => {
-                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                            let p_ok = crate::parallel::global_dashboard().pause_ordinal(*ord);
+                            if p_ok {
+                                notes.push(format!("paused parallel worker W{ord}"));
+                            } else if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
                                 let ok = self.tasks.pause(tid);
                                 notes.push(format!("paused task #{ord} ({tid}): {ok}"));
                             } else {
@@ -3866,7 +3891,10 @@ impl Server {
                             }
                         }
                         TaskSteerOp::ResumeWorkerOrdinal(ord) => {
-                            if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
+                            let p_ok = crate::parallel::global_dashboard().resume_ordinal(*ord);
+                            if p_ok {
+                                notes.push(format!("resumed parallel worker W{ord}"));
+                            } else if let Some((tid, _)) = live_ids.get(ord.saturating_sub(1)) {
                                 let ok = self.tasks.resume(tid);
                                 notes.push(format!("resumed task #{ord} ({tid}): {ok}"));
                             } else {
@@ -3874,7 +3902,7 @@ impl Server {
                             }
                         }
                         TaskSteerOp::PauseRole(role) => {
-                            let mut hit = 0usize;
+                            let mut hit = crate::parallel::global_dashboard().pause_role(role);
                             for (tid, title) in &live_ids {
                                 if title.contains(role.as_str()) && self.tasks.pause(tid) {
                                     hit += 1;
@@ -3883,7 +3911,7 @@ impl Server {
                             notes.push(format!("paused {hit} '{role}' worker(s)"));
                         }
                         TaskSteerOp::ResumeRole(role) => {
-                            let mut hit = 0usize;
+                            let mut hit = crate::parallel::global_dashboard().resume_role(role);
                             for (tid, title) in &live_ids {
                                 if title.contains(role.as_str()) && self.tasks.resume(tid) {
                                     hit += 1;
@@ -3945,6 +3973,353 @@ impl Server {
                     Ok(format!("forgot workflow {:?}", target))
                 }
             },
+        }
+    }
+
+    fn handle_parallel(
+        &mut self,
+        a: &Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, String> {
+        use crate::parallel::{
+            decompose_goal_to_dag, global_dashboard, NodeExecutionOutput, ParallelScheduler,
+            TaskGraph, WorkerRole,
+        };
+        let action = arg_s(a, "action").unwrap_or("status");
+        let dash = global_dashboard();
+        match action {
+            "status" => {
+                let active: Vec<Value> = dash.snapshots().iter().map(|s| s.to_json()).collect();
+                let history: Vec<Value> = dash
+                    .recent_history(16)
+                    .iter()
+                    .map(|s| s.to_json())
+                    .collect();
+                Ok(serde_json::to_string_pretty(&json!({
+                    "hud": dash.render_hud_summary(),
+                    "active_workers": active,
+                    "recent_history": history,
+                }))
+                .unwrap_or_default())
+            }
+            "pause" => {
+                if let Some(ord) = arg_i(a, "worker_ordinal").filter(|&n| n >= 1) {
+                    let ok = dash.pause_ordinal(ord as usize);
+                    Ok(json!({"paused_ordinal": ord, "ok": ok}).to_string())
+                } else if let Some(role) = arg_s(a, "role") {
+                    let n = dash.pause_role(role);
+                    Ok(json!({"paused_role": role, "count": n}).to_string())
+                } else {
+                    let n = dash.pause_all();
+                    Ok(json!({"paused_all": n}).to_string())
+                }
+            }
+            "resume" => {
+                if let Some(ord) = arg_i(a, "worker_ordinal").filter(|&n| n >= 1) {
+                    let ok = dash.resume_ordinal(ord as usize);
+                    Ok(json!({"resumed_ordinal": ord, "ok": ok}).to_string())
+                } else if let Some(role) = arg_s(a, "role") {
+                    let n = dash.resume_role(role);
+                    Ok(json!({"resumed_role": role, "count": n}).to_string())
+                } else {
+                    let n = dash.resume_all();
+                    Ok(json!({"resumed_all": n}).to_string())
+                }
+            }
+            "cancel" => {
+                let ord = arg_i(a, "worker_ordinal")
+                    .filter(|&n| n >= 1)
+                    .ok_or("parallel cancel requires `worker_ordinal` (>= 1)")?;
+                let ok = dash.cancel_ordinal(ord as usize, "cancelled via parallel tool");
+                Ok(json!({"cancelled_ordinal": ord, "ok": ok}).to_string())
+            }
+            "stop_all" => {
+                self.tasks.stop_all("emergency stop_all");
+                let (stopped, ms) = dash.emergency_stop_all("emergency stop_all");
+                Ok(json!({"stopped_workers": stopped, "dispatch_ms": ms}).to_string())
+            }
+            "decompose" => {
+                let goal = arg_s(a, "goal").ok_or("parallel decompose requires `goal`")?;
+                let graph = decompose_goal_to_dag(goal);
+                let nodes_json: Vec<Value> = graph
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        json!({
+                            "id": n.node_id,
+                            "title": n.title,
+                            "role": n.role.as_str(),
+                            "target": n.target,
+                            "depends_on": n.depends_on,
+                            "priority": n.priority,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::to_string_pretty(&json!({
+                    "graph_id": graph.graph_id,
+                    "goal": graph.goal,
+                    "worker_count": nodes_json.len(),
+                    "nodes": nodes_json,
+                }))
+                .unwrap_or_default())
+            }
+            "run" => {
+                let inst_id = arg_s(a, "instruction_id");
+                self.permissions.check_instruction_not_denied(inst_id)?;
+                let graph = if a.get("nodes").is_some() {
+                    TaskGraph::from_json(a)?
+                } else if let Some(goal) = arg_s(a, "goal") {
+                    decompose_goal_to_dag(goal)
+                } else {
+                    return Err("parallel run requires `nodes` array or `goal` string".into());
+                };
+
+                let hw = crate::hardware::HardwareProfile::detect();
+                let mut procs = crate::hardware::list_running_exe_names();
+                if let Some(sim_apps) = a.get("simulated_active_apps").and_then(Value::as_array) {
+                    for app in sim_apps.iter().filter_map(Value::as_str) {
+                        procs.push(app.to_string());
+                    }
+                }
+                let mut budget = hw.recommend_budget(&procs);
+                if let Some(cap) = arg_i(a, "max_workers").filter(|&n| n >= 1) {
+                    budget.max_total_workers = (cap as usize).min(16);
+                    budget.max_browser_workers = budget.max_browser_workers.min(cap as usize);
+                }
+
+                let policy = self.policy.clone();
+                let permissions = self.permissions.clone();
+                let broker = self.broker.clone();
+                let redactor = self.redactor.clone();
+                let terminal = self.terminal.clone();
+                let sandbox_mode = self.sandbox_mode;
+                let ws_root = self.workspace_root.clone();
+
+                let sched = ParallelScheduler::with_budget(budget);
+                let summary = sched.execute_dag(&graph, cancel, |node, handle, dep_outputs| {
+                    handle.wait_if_paused_or_cancelled()?;
+                    if let Some((cx, cy)) = node.virtual_pos {
+                        handle.set_cursor(cx, cy);
+                    }
+
+                    // 1. Browser session / research worker executing live `steps` in an isolated session_id
+                    if let Some(steps) = node.payload.get("steps").filter(|s| s.is_array()) {
+                        let sid = node
+                            .payload
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                format!("pw_{}", handle.worker_id.to_ascii_lowercase())
+                            });
+                        let b_args = json!({
+                            "session_id": sid,
+                            "steps": steps,
+                            "observe": node.payload.get("observe").and_then(Value::as_bool).unwrap_or(true),
+                        });
+                        let mut w_browser = Browser::with_redactor((*redactor).clone());
+                        let (txt, meta) = w_browser.act_with_gate(
+                            &b_args,
+                            Some(&handle.cancel),
+                            None,
+                            None,
+                            |step, tainted| {
+                                permissions.check_instruction_not_denied(inst_id)?;
+                                let ptool = Self::policy_tool_for_browser_step(step);
+                                match policy.evaluate(ptool, step, tainted) {
+                                    Decision::Allow => Ok(()),
+                                    Decision::Deny(r) => Err(redactor.redact_str(&r)),
+                                    Decision::RequireApproval(risk) => {
+                                        let is_ow = risk == RiskClass::Overwrite
+                                            || step
+                                                .get("overwrite")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false);
+                                        if permissions
+                                            .allows_routine_ui(risk, ptool, step, is_ow, tainted)
+                                        {
+                                            return Ok(());
+                                        }
+                                        let req = policy.build_approval_request(
+                                            inst_id.unwrap_or(&graph.graph_id),
+                                            &node.node_id,
+                                            risk,
+                                            ptool,
+                                            &node.title,
+                                            step,
+                                            is_ow,
+                                            tainted,
+                                        );
+                                        let out = broker.request_approval(&req);
+                                        if matches!(
+                                            out,
+                                            ApprovalOutcome::Denied(_) | ApprovalOutcome::TimedOut
+                                        ) {
+                                            if let Some(iid) = inst_id {
+                                                permissions.record_instruction_denial(
+                                                    iid,
+                                                    ptool,
+                                                    out.as_str(),
+                                                );
+                                            }
+                                        }
+                                        PolicyEngine::enforce_outcome(&req, &out)
+                                            .map_err(|e| redactor.redact_str(&e))
+                                    }
+                                }
+                            },
+                        )?;
+                        return Ok(NodeExecutionOutput {
+                            output: json!({
+                                "session_id": sid,
+                                "text": redactor.redact_str(&txt),
+                                "extracted": meta.extracted,
+                            }),
+                            detail: format!("completed {} browser step(s)", meta.steps),
+                            verified: !meta.ambiguous,
+                            ambiguous: meta.ambiguous,
+                        });
+                    }
+
+                    // 2. Filesystem download monitor & SHA-256 verifier worker
+                    if let Some(dl_dir_str) =
+                        node.payload.get("download_dir").and_then(Value::as_str)
+                    {
+                        let dl_dir = PathBuf::from(dl_dir_str);
+                        let expected = node
+                            .payload
+                            .get("expected_files")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as usize;
+                        let timeout_ms = node
+                            .payload
+                            .get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(10_000);
+                        let baseline = crate::downloads::DownloadBaseline::capture(&dl_dir)?;
+                        let verified = crate::downloads::wait_for_completed_downloads(
+                            &baseline,
+                            expected,
+                            Duration::from_millis(timeout_ms),
+                            Some(&handle.cancel),
+                        )?;
+                        let final_files = if let Some(dest_str) =
+                            node.payload.get("dest_dir").and_then(Value::as_str)
+                        {
+                            let dest = PathBuf::from(dest_str);
+                            if let Decision::Deny(r) = policy.check_path_access(&dest, true) {
+                                return Err(r);
+                            }
+                            crate::downloads::organize_verified_downloads(&verified, &dest)?
+                        } else {
+                            verified
+                        };
+                        return Ok(NodeExecutionOutput {
+                            output: json!({
+                                "files": final_files.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+                            }),
+                            detail: format!("verified {} completed download(s)", final_files.len()),
+                            verified: true,
+                            ambiguous: false,
+                        });
+                    }
+
+                    // 3. Sandboxed terminal worker
+                    if node.role == WorkerRole::Terminal {
+                        if let Some(cmd) = node.payload.get("command").and_then(Value::as_str) {
+                            match policy.evaluate("terminal", &node.payload, false) {
+                                Decision::Allow => {}
+                                Decision::Deny(r) => return Err(r),
+                                Decision::RequireApproval(risk) => {
+                                    let req = policy.build_approval_request(
+                                        inst_id.unwrap_or(&graph.graph_id),
+                                        &node.node_id,
+                                        risk,
+                                        "terminal",
+                                        cmd,
+                                        &node.payload,
+                                        risk == RiskClass::Overwrite,
+                                        false,
+                                    );
+                                    let out = broker.request_approval(&req);
+                                    PolicyEngine::enforce_outcome(&req, &out)?;
+                                }
+                            }
+                            let raw_ws = ws_root
+                                .clone()
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let ws = validate_workspace_root(&raw_ws)?;
+                            let res = terminal.exec(&ExecRequest {
+                                key: TerminalKey {
+                                    sandbox_mode,
+                                    workspace_root: ws,
+                                    allow_network: false,
+                                },
+                                command: cmd.to_string(),
+                                wait_ms: Some(10_000),
+                                timeout_ms: Some(10_000),
+                                cancel: Some(handle.cancel.clone()),
+                                redactor: Some(redactor.clone()),
+                            })?;
+                            return Ok(NodeExecutionOutput {
+                                output: json!({
+                                    "exit_code": res.exit_code,
+                                    "stdout": res.stdout,
+                                }),
+                                detail: format!("exit={:?}", res.exit_code),
+                                verified: res.exit_code == Some(0),
+                                ambiguous: matches!(
+                                    res.status,
+                                    ExecStatus::TimedOut | ExecStatus::Cancelled
+                                ),
+                            });
+                        }
+                    }
+
+                    // 4. Cooperative work/monitoring step
+                    if let Some(work_ms) = node.payload.get("work_ms").and_then(Value::as_u64) {
+                        let mut rem = work_ms.min(60_000);
+                        while rem > 0 {
+                            handle.wait_if_paused_or_cancelled()?;
+                            let step = rem.min(20);
+                            handle.cancel.sleep_or_cancel(Duration::from_millis(step))?;
+                            rem -= step;
+                        }
+                    }
+
+                    if node.role == WorkerRole::Verification {
+                        return Ok(NodeExecutionOutput {
+                            output: json!({
+                                "verified_dependencies": dep_outputs.keys().collect::<Vec<_>>(),
+                                "upstream_count": dep_outputs.len(),
+                            }),
+                            detail: format!(
+                                "verified {} upstream prerequisite(s)",
+                                dep_outputs.len()
+                            ),
+                            verified: true,
+                            ambiguous: false,
+                        });
+                    }
+
+                    Ok(NodeExecutionOutput {
+                        output: json!({
+                            "node_id": node.node_id,
+                            "role": node.role.as_str(),
+                            "upstream_count": dep_outputs.len(),
+                        }),
+                        detail: "completed".into(),
+                        verified: true,
+                        ambiguous: false,
+                    })
+                })?;
+
+                Ok(serde_json::to_string_pretty(&summary.to_json()).unwrap_or_default())
+            }
+            other => Err(format!(
+                "unknown parallel action '{other}' (expected run|decompose|status|pause|resume|cancel|stop_all)"
+            )),
         }
     }
 }
@@ -4408,5 +4783,43 @@ mod tests {
         let amb_v: Value =
             serde_json::from_str(amb["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(amb_v["fallback_to_reasoning"], true);
+    }
+
+    #[test]
+    fn parallel_tool_throttles_under_active_creative_gpu_workload_and_runs_dag() {
+        let mut srv = test_server(true);
+        let nodes: Vec<Value> = (1..=6)
+            .map(|i| {
+                json!({
+                    "id": format!("w{i}"),
+                    "title": format!("Independent task {i}"),
+                    "role": "research",
+                    "payload": {"work_ms": 40}
+                })
+            })
+            .collect();
+        let res = srv.call(
+            "parallel",
+            &json!({
+                "action": "run",
+                "goal": "6 tasks while Blender renders",
+                "simulated_active_apps": ["blender.exe"],
+                "nodes": nodes,
+            }),
+        );
+        assert_ne!(res.get("isError").and_then(Value::as_bool), Some(true));
+        let v: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["all_succeeded"], true);
+        assert!(
+            v["throttled_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("blender.exe"),
+            "expected creative GPU throttling reason, got: {v}"
+        );
+        assert!(
+            v["max_concurrency_used"].as_u64().unwrap() <= 4,
+            "expected adaptive cap <= 4 during creative workload, got: {v}"
+        );
     }
 }

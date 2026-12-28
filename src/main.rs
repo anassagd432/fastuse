@@ -10,6 +10,7 @@ mod intent;
 mod metrics;
 #[cfg(any(windows, target_os = "macos"))]
 mod overlay;
+mod parallel;
 mod permissions;
 mod platform;
 mod playbook;
@@ -224,6 +225,8 @@ mod win_ctrl_teardown {
                     const INFINITE: u32 = 0xFFFF_FFFF;
                     let _ = WaitForSingleObject(ev_addr as *mut c_void, INFINITE);
                     tasks.stop_all("console ctrl shutdown");
+                    let _ = crate::parallel::global_dashboard()
+                        .emergency_stop_all("console ctrl shutdown");
                     let _ = crate::overlay::clear_all_sync(250);
                     terminal.close_all();
                     let active_req = active_browser.lock().ok().and_then(|g| g.clone());
@@ -258,6 +261,7 @@ fastuse onboarding [--mode <m>]    Configure persistent UI permissions (ask_each
 fastuse permissions <subcmd>       Inspect, modify, revoke UI permissions or manage OS Credential Manager keys\n  \
 fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adaptive concurrency budget\n  \
 fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multilingual deterministic router\n  \
+fastuse parallel '<json_or_goal>'  Execute or decompose multi-worker parallel DAG tasks\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -1225,6 +1229,34 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
         let raw = argv.get(2).map(String::as_str).unwrap_or("{}");
         let args: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
         let res = srv.call("coordinate", &args);
+        if let Some(items) = res.get("content").and_then(|c| c.as_array()) {
+            for item in items {
+                if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                    println!("{t}");
+                }
+            }
+        }
+        return if res
+            .get("isError")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
+    }
+
+    if sub == Some("parallel") {
+        let raw = argv[2..].join(" ");
+        let args: Value = if raw.trim().is_empty() {
+            json!({"action": "status"})
+        } else if raw.trim_start().starts_with('{') {
+            serde_json::from_str(&raw).unwrap_or_else(|_| json!({"action": "status"}))
+        } else {
+            json!({"action": "decompose", "goal": raw.trim()})
+        };
+        let res = srv.call("parallel", &args);
         if let Some(items) = res.get("content").and_then(|c| c.as_array()) {
             for item in items {
                 if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
