@@ -614,7 +614,9 @@ mod tests {
 
     #[test]
     fn stats_and_privacy_safe_serialization() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_dis = std::env::var_os("FASTUSE_DISABLE_METRICS");
+        std::env::remove_var("FASTUSE_DISABLE_METRICS");
         let vals = vec![10.0, 20.0, 30.0, 40.0, 100.0];
         let d = calc_stats(&vals).unwrap();
         assert_eq!(d.count, 5);
@@ -656,6 +658,9 @@ mod tests {
         assert_eq!(sum.desktop_dismissal.as_ref().unwrap().p50, 12.4);
         let html = render_html_dashboard(&sum, &loaded);
         assert!(html.contains("FastUse Combined Performance Dashboard"));
+        if let Some(v) = prev_dis {
+            std::env::set_var("FASTUSE_DISABLE_METRICS", v);
+        }
         std::env::remove_var("FASTUSE_METRICS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }
@@ -684,7 +689,9 @@ mod tests {
 
     #[test]
     fn rotates_metrics_file_keeping_newest_valid_tail() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_dis = std::env::var_os("FASTUSE_DISABLE_METRICS");
+        std::env::remove_var("FASTUSE_DISABLE_METRICS");
         let tmp = std::env::temp_dir().join(format!(
             "fastuse-metrics-rot-{}.jsonl",
             crate::fsutil::random_hex(4).unwrap()
@@ -713,6 +720,9 @@ mod tests {
         assert_eq!(raw.lines().count(), loaded.len());
 
         std::env::remove_var("FASTUSE_METRICS_MAX_BYTES");
+        if let Some(v) = prev_dis {
+            std::env::set_var("FASTUSE_DISABLE_METRICS", v);
+        }
         std::env::remove_var("FASTUSE_METRICS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }

@@ -48,37 +48,37 @@ fn fill_random(buf: &mut [u8]) -> Result<(), String> {
         .map_err(|e| format!("read /dev/urandom: {e}"))
 }
 
-#[cfg(all(windows, feature = "realtime"))]
+#[cfg(windows)]
 fn fill_random(buf: &mut [u8]) -> Result<(), String> {
-    getrandom::getrandom(buf).map_err(|e| format!("getrandom: {e}"))
-}
-
-#[cfg(all(windows, not(feature = "realtime")))]
-fn fill_random(buf: &mut [u8]) -> Result<(), String> {
-    // Windows handoff: replace with BCryptGenRandom so non-realtime builds avoid RandomState mixing.
-    use sha2::{Digest, Sha256};
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    let mut offset = 0usize;
-    let mut counter = 0u64;
-    while offset < buf.len() {
-        let mut h = Sha256::new();
-        for _ in 0..2 {
-            let rs = RandomState::new();
-            let mut hasher = rs.build_hasher();
-            hasher.write_u64(counter);
-            hasher.write_u64(TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
-            h.update(hasher.finish().to_le_bytes());
-            counter += 1;
-        }
-        h.update(std::process::id().to_le_bytes());
-        h.update(now_ms().to_le_bytes());
-        let digest = h.finalize();
-        let take = (buf.len() - offset).min(digest.len());
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
     }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let chunk = (buf.len() - offset).min(u32::MAX as usize);
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf[offset..].as_mut_ptr(),
+                chunk as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            ));
+        }
+        offset += chunk;
+    }
+    let _ = &TEMP_SEQ;
     Ok(())
 }
 

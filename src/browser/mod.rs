@@ -79,7 +79,8 @@ fn hosts_dirs() -> Vec<PathBuf> {
     if std::env::var_os("FASTUSE_DATA_DIR").is_some() {
         return vec![data_dir().join("hosts")];
     }
-    let dirs = vec![data_dir().join("hosts")];
+    #[allow(unused_mut)]
+    let mut dirs = vec![data_dir().join("hosts")];
     #[cfg(windows)]
     if let Ok(up) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(up)

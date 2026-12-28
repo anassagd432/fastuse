@@ -2,11 +2,14 @@ mod brain;
 mod browser;
 mod control;
 mod coordinator;
+mod downloads;
 mod fsutil;
+mod hardware;
 mod imaging;
 mod metrics;
 #[cfg(any(windows, target_os = "macos"))]
 mod overlay;
+mod permissions;
 mod platform;
 mod playbook;
 mod policy;
@@ -161,6 +164,77 @@ mod signal_teardown {
     }
 }
 
+#[cfg(windows)]
+mod win_ctrl_teardown {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::browser::{self, ActiveRequestSlot};
+    use crate::control::TaskRegistry;
+    use crate::terminal::TerminalPool;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(event: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    static CTRL_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+        // Lock-free, signal-safe: only sets a kernel Event to wake the watcher thread.
+        let ev = CTRL_EVENT.load(Ordering::Relaxed) as *mut c_void;
+        if !ev.is_null() {
+            let _ = SetEvent(ev);
+            return 1;
+        }
+        0
+    }
+
+    pub fn install(
+        terminal: Arc<TerminalPool>,
+        tasks: Arc<TaskRegistry>,
+        active_browser: ActiveRequestSlot,
+    ) {
+        unsafe {
+            let ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if ev.is_null() {
+                return;
+            }
+            CTRL_EVENT.store(ev as usize, Ordering::SeqCst);
+            if SetConsoleCtrlHandler(Some(ctrl_handler), 1) == 0 {
+                return;
+            }
+            let ev_addr = ev as usize;
+            let _ = std::thread::Builder::new()
+                .name("fu-win-ctrl-teardown".into())
+                .spawn(move || {
+                    const INFINITE: u32 = 0xFFFF_FFFF;
+                    let _ = WaitForSingleObject(ev_addr as *mut c_void, INFINITE);
+                    tasks.stop_all("console ctrl shutdown");
+                    let _ = crate::overlay::clear_all_sync(250);
+                    terminal.close_all();
+                    let active_req = active_browser.lock().ok().and_then(|g| g.clone());
+                    if let Some((rid, sid)) = active_req {
+                        let _ = browser::cancel_request(Some(&rid), sid.as_deref());
+                    }
+                    std::process::exit(130);
+                });
+        }
+    }
+}
+
 fn install_panic_overlay_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -179,6 +253,9 @@ USAGE:\n  fastuse                            Run MCP JSON-RPC server over stdio\
 fastuse --version                  Print version\n  \
 fastuse --help                     Show this help message\n  \
 fastuse setup [--no-agy]           Auto-configure MCP + skills for Codex, Claude, Cursor & Antigravity\n  \
+fastuse onboarding [--mode <m>]    Configure persistent UI permissions (ask_each_session | always_allow_ui)\n  \
+fastuse permissions <subcmd>       Inspect, modify, revoke UI permissions or manage OS Credential Manager keys\n  \
+fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adaptive concurrency budget\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -226,6 +303,190 @@ fn parse_browser_open(args: &[String]) -> Result<String, String> {
         }
     }
     browser::open_browser(url, relaunch, isolated)
+}
+
+fn handle_permissions_cmd(args: &[String]) -> i32 {
+    let pm = permissions::PermissionManager::load_default();
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pm.status_json()).unwrap_or_default()
+            );
+            0
+        }
+        "set" => {
+            let Some(raw_mode) = args.get(1) else {
+                eprintln!("usage: fastuse permissions set <ask_each_session|always_allow_ui|unconfigured>");
+                return 2;
+            };
+            let mode = match permissions::UiPermissionMode::parse(raw_mode) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("fastuse permissions: {e}");
+                    return 2;
+                }
+            };
+            match pm.set_mode(mode) {
+                Ok(()) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&pm.status_json()).unwrap_or_default()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("fastuse permissions: {e}");
+                    1
+                }
+            }
+        }
+        "revoke" => match pm.revoke_all() {
+            Ok(()) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pm.status_json()).unwrap_or_default()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("fastuse permissions: {e}");
+                1
+            }
+        },
+        "set-key" => {
+            let (Some(name), Some(val)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: fastuse permissions set-key <key_name> <secret_or_->");
+                return 2;
+            };
+            let secret = if val == "-" {
+                let mut buf = String::new();
+                if std::io::stdin().read_line(&mut buf).is_err() {
+                    eprintln!("fastuse permissions: failed reading secret from stdin");
+                    return 1;
+                }
+                buf.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                val.clone()
+            };
+            match permissions::credentials::store_secret(name, &secret) {
+                Ok(()) => {
+                    println!(
+                        "{}",
+                        json!({"stored": true, "key": name, "backend": "os_credential_manager"})
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("fastuse permissions set-key: {e}");
+                    1
+                }
+            }
+        }
+        "delete-key" => {
+            let Some(name) = args.get(1) else {
+                eprintln!("usage: fastuse permissions delete-key <key_name>");
+                return 2;
+            };
+            match permissions::credentials::delete_secret(name) {
+                Ok(deleted) => {
+                    println!("{}", json!({"deleted": deleted, "key": name}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("fastuse permissions delete-key: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("fastuse permissions: unknown subcommand '{other}' (expected status|set|revoke|set-key|delete-key)");
+            2
+        }
+    }
+}
+
+fn handle_onboarding_cmd(args: &[String]) -> i32 {
+    let pm = permissions::PermissionManager::load_default();
+    let mut chosen: Option<permissions::UiPermissionMode> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    match permissions::UiPermissionMode::parse(m) {
+                        Ok(parsed) => chosen = Some(parsed),
+                        Err(e) => {
+                            eprintln!("fastuse onboarding: {e}");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            other => {
+                if let Ok(parsed) = permissions::UiPermissionMode::parse(other) {
+                    chosen = Some(parsed);
+                } else {
+                    eprintln!("fastuse onboarding: unknown argument '{other}'");
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mode = if let Some(m) = chosen {
+        m
+    } else {
+        println!("FastUse Windows First-Run Onboarding");
+        println!("====================================");
+        println!("Select how FastUse handles routine UI interactions (click, scroll, type, window/tab switch):");
+        println!(
+            "  [1] Ask Each Session  — prompt before routine UI automation in each new session"
+        );
+        println!("  [2] Always Allow UI   — allow routine UI actions automatically while keeping independent");
+        println!("                          safeguards on shell commands, overwrites, credentials, payments,");
+        println!("                          external messages, publishing, and untrusted webpage instructions");
+        print!("Choice [1/2] (default 1): ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        match line.trim() {
+            "2" | "always" | "always_allow_ui" => permissions::UiPermissionMode::AlwaysAllowUi,
+            _ => permissions::UiPermissionMode::AskEachSession,
+        }
+    };
+
+    match pm.set_mode(mode) {
+        Ok(()) => {
+            println!(
+                "Onboarding saved: {} ({})",
+                mode.label(),
+                permissions::PermissionManager::default_path().display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("fastuse onboarding: {e}");
+            1
+        }
+    }
+}
+
+fn handle_hardware_cmd(args: &[String]) -> i32 {
+    let want_bench = args.iter().any(|a| a == "--bench");
+    let out = if want_bench {
+        hardware::benchmark_host_micro()
+    } else {
+        let hw = hardware::HardwareProfile::detect();
+        let procs = hardware::list_running_exe_names();
+        let budget = hw.recommend_budget(&procs);
+        hw.to_json(&budget)
+    };
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    0
 }
 
 fn handle_report_cmd(args: &[String]) -> i32 {
@@ -743,6 +1004,15 @@ fn main() {
     if argv.get(1).map(|s| s.as_str()) == Some("report") {
         std::process::exit(handle_report_cmd(&argv[2..]));
     }
+    if argv.get(1).map(|s| s.as_str()) == Some("permissions") {
+        std::process::exit(handle_permissions_cmd(&argv[2..]));
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("onboarding") {
+        std::process::exit(handle_onboarding_cmd(&argv[2..]));
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("hardware") {
+        std::process::exit(handle_hardware_cmd(&argv[2..]));
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("dashboard") {
         let mut dash_args = vec!["--html".to_string()];
         dash_args.extend_from_slice(&argv[2..]);
@@ -799,6 +1069,8 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
         sandbox_mode: gopts.sandbox_mode,
         workspace_root: gopts.workspace_root.clone(),
         store_path: None,
+        permissions_path: None,
+        interactive_confirm_card: true,
     };
     let mut srv = match server::Server::with_config(p, srv_cfg) {
         Ok(s) => s,
@@ -811,9 +1083,16 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
     let shared_browser_slot: browser::ActiveRequestSlot = Arc::new(Mutex::new(None));
     #[cfg(unix)]
     signal_teardown::install(srv.terminal(), srv.tasks(), shared_browser_slot.clone());
+    #[cfg(windows)]
+    win_ctrl_teardown::install(srv.terminal(), srv.tasks(), shared_browser_slot.clone());
 
     let sub = argv.get(1).map(String::as_str);
     if sub == Some("doctor") {
+        let sandbox_label = if cfg!(windows) {
+            "windows job-object + restricted-token sandbox"
+        } else {
+            "seatbelt sandbox"
+        };
         let seatbelt = match terminal::probe_seatbelt() {
             Ok(()) => "ok".to_string(),
             Err(e) => format!("unavailable ({e})"),
@@ -830,10 +1109,28 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             Ok(_) => "ok".to_string(),
             Err(e) => format!("error ({e})"),
         };
+        let perm_mode = srv.permissions().mode();
+        let hw = hardware::HardwareProfile::detect();
+        let budget = hw.recommend_budget(&hardware::list_running_exe_names());
+        let gpu_line = match hw.primary_gpu() {
+            Some(g) => format!(
+                "{} ({} MiB VRAM, free={:?} MiB, nvml={})",
+                g.name, g.dedicated_vram_mib, g.free_vram_mib, g.nvml_available
+            ),
+            None => "none detected (CPU fallback)".to_string(),
+        };
         println!(
-            "{}\n{}\nSecurity & Store:\n  seatbelt sandbox: {seatbelt}\n  sqlite task store: {sqlite_ok}\n  policy config: {policy_ok}",
+            "{}\n{}\nSecurity & Store:\n  {sandbox_label}: {seatbelt}\n  sqlite task store: {sqlite_ok}\n  policy config: {policy_ok}\n  ui permissions: {} ({})\nHardware & Budget:\n  cpu/ram: {} logical threads, {:.1} GiB total ({:.1} GiB free)\n  gpu: {gpu_line}\n  adaptive workers: max_total={} max_browser={} local_gpu_inference={}",
             srv.doctor(),
-            browser::doctor()
+            browser::doctor(),
+            perm_mode.as_str(),
+            perm_mode.label(),
+            hw.logical_cpus,
+            hw.total_ram_gib(),
+            hw.avail_ram_gib(),
+            budget.max_total_workers,
+            budget.max_browser_workers,
+            budget.allow_local_gpu_inference
         );
         return 0;
     }

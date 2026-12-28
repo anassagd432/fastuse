@@ -101,6 +101,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Resul
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let existing_mode = {
         #[cfg(unix)]
         {

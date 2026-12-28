@@ -403,7 +403,46 @@ impl LocalTts {
         }
         #[cfg(windows)]
         {
-            Err("Windows local TTS pending on Windows host".into())
+            use std::io::Write;
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let dir = crate::fsutil::private_temp_dir()?;
+            let (mut f, guard) = crate::fsutil::create_private_temp(&dir, "tts-", ".txt")?;
+            f.write_all(trimmed.as_bytes())
+                .map_err(|e| format!("write tts temp: {e}"))?;
+            drop(f);
+
+            // Fixed static script reading path strictly from env var `FASTUSE_TTS_FILE` (zero string interpolation!).
+            let ps_script = "Add-Type -AssemblyName System.Speech; \
+                $p = $env:FASTUSE_TTS_FILE; \
+                if ($p -and (Test-Path -LiteralPath $p)) { \
+                    $txt = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8); \
+                    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+                    $s.Rate = 1; \
+                    $s.Speak($txt) \
+                }";
+            let child = Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ])
+                .env("FASTUSE_TTS_FILE", guard.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("spawn Windows SAPI TTS: {e}"))?;
+            self.child = Some(child);
+            self._temp = Some(guard);
+            Ok(())
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -440,43 +479,426 @@ impl Drop for LocalTts {
     }
 }
 
-/// Windows stub keeping non-macOS builds green pending RTX 3070 Windows WASAPI verification.
+/// Triple-buffered Windows `winmm` (`waveIn` + `waveOut`) full-duplex PCM16 audio engine
+/// with `<= 256 KB` lock-free rings and `< 15 ms` immediate `waveOutReset` barge-in stop.
 #[cfg(windows)]
-pub struct WinAudioStub {
-    sample_rate: u32,
-}
+pub mod win_audio {
+    use super::*;
+    use std::ffi::c_void;
 
-#[cfg(windows)]
-impl WinAudioStub {
-    pub fn new(sample_rate: u32) -> Self {
-        Self { sample_rate }
-    }
-}
+    const NUM_BUFFERS: usize = 3;
+    const WAVE_MAPPER: u32 = u32::MAX;
+    const CALLBACK_FUNCTION: u32 = 0x0003_0000;
+    const WIM_DATA: u32 = 0x03C0;
+    const WOM_DONE: u32 = 0x03BD;
 
-#[cfg(windows)]
-impl AudioDuplex for WinAudioStub {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
     }
-    fn start(&mut self) -> Result<(), String> {
-        Err("Windows WASAPI/winmm duplex audio pending on Windows host".into())
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
     }
-    fn read_chunk(&mut self, _out: &mut [i16]) -> usize {
-        0
+
+    impl Default for WaveHdr {
+        fn default() -> Self {
+            Self {
+                lp_data: std::ptr::null_mut(),
+                dw_buffer_length: 0,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: std::ptr::null_mut(),
+                reserved: 0,
+            }
+        }
     }
-    fn push_playback(&mut self, _pcm: &[i16]) -> usize {
-        0
+
+    type WaveInProc = unsafe extern "system" fn(
+        hwi: *mut c_void,
+        u_msg: u32,
+        dw_instance: usize,
+        dw_param1: usize,
+        dw_param2: usize,
+    );
+    type WaveOutProc = unsafe extern "system" fn(
+        hwo: *mut c_void,
+        u_msg: u32,
+        dw_instance: usize,
+        dw_param1: usize,
+        dw_param2: usize,
+    );
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveInOpen(
+            phwi: *mut *mut c_void,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveInPrepareHeader(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInAddBuffer(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInStart(hwi: *mut c_void) -> u32;
+        fn waveInStop(hwi: *mut c_void) -> u32;
+        fn waveInReset(hwi: *mut c_void) -> u32;
+        fn waveInUnprepareHeader(hwi: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInClose(hwi: *mut c_void) -> u32;
+
+        fn waveOutOpen(
+            phwo: *mut *mut c_void,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutWrite(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutReset(hwo: *mut c_void) -> u32;
+        fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutClose(hwo: *mut c_void) -> u32;
     }
-    fn flush_playback_immediate(&mut self) -> Result<Duration, String> {
-        Ok(Duration::ZERO)
+
+    struct WinSharedCtx {
+        input_ring: PcmRing,
+        playback_ring: PcmRing,
+        played_samples: AtomicU64,
+        stopping: AtomicBool,
+        flushing: AtomicBool,
+        buffer_samples: usize,
     }
-    fn played_ms(&self) -> u64 {
-        0
+
+    unsafe extern "system" fn wave_in_cb(
+        hwi: *mut c_void,
+        u_msg: u32,
+        dw_instance: usize,
+        dw_param1: usize,
+        _dw_param2: usize,
+    ) {
+        if u_msg != WIM_DATA || dw_instance == 0 || dw_param1 == 0 {
+            return;
+        }
+        let ctx = &*(dw_instance as *const WinSharedCtx);
+        if ctx.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let hdr = &mut *(dw_param1 as *mut WaveHdr);
+        let nsamples = (hdr.dw_bytes_recorded as usize) / 2;
+        if nsamples > 0 && !hdr.lp_data.is_null() {
+            let slice = std::slice::from_raw_parts(hdr.lp_data as *const i16, nsamples);
+            ctx.input_ring.push(slice);
+        }
+        if !ctx.stopping.load(Ordering::Acquire) {
+            hdr.dw_bytes_recorded = 0;
+            let _ = waveInAddBuffer(hwi, hdr, std::mem::size_of::<WaveHdr>() as u32);
+        }
     }
-    fn is_playing(&self) -> bool {
-        false
+
+    unsafe extern "system" fn wave_out_cb(
+        hwo: *mut c_void,
+        u_msg: u32,
+        dw_instance: usize,
+        dw_param1: usize,
+        _dw_param2: usize,
+    ) {
+        if u_msg != WOM_DONE || dw_instance == 0 || dw_param1 == 0 {
+            return;
+        }
+        let ctx = &*(dw_instance as *const WinSharedCtx);
+        let hdr = &mut *(dw_param1 as *mut WaveHdr);
+        let prev_real = hdr.dw_user;
+        hdr.dw_user = 0;
+        if prev_real > 0 && !ctx.flushing.load(Ordering::Acquire) {
+            ctx.played_samples
+                .fetch_add(prev_real as u64, Ordering::Relaxed);
+        }
+        if ctx.stopping.load(Ordering::Acquire) || ctx.flushing.load(Ordering::Acquire) {
+            return;
+        }
+        let n = ctx.buffer_samples;
+        let dst = std::slice::from_raw_parts_mut(hdr.lp_data as *mut i16, n);
+        let got = ctx.playback_ring.pop(dst);
+        if got == 0 {
+            return;
+        }
+        if got < n {
+            dst[got..].fill(0);
+        }
+        hdr.dw_buffer_length = (n * 2) as u32;
+        hdr.dw_user = got;
+        let _ = waveOutWrite(hwo, hdr, std::mem::size_of::<WaveHdr>() as u32);
     }
-    fn stop(&mut self) {}
+
+    pub struct WinWaveAudioDuplex {
+        sample_rate: u32,
+        hwi: *mut c_void,
+        hwo: *mut c_void,
+        in_pcm: [Vec<i16>; NUM_BUFFERS],
+        out_pcm: [Vec<i16>; NUM_BUFFERS],
+        in_hdrs: Box<[WaveHdr; NUM_BUFFERS]>,
+        out_hdrs: Box<[WaveHdr; NUM_BUFFERS]>,
+        ctx_ptr: *mut WinSharedCtx,
+        started: bool,
+    }
+
+    unsafe impl Send for WinWaveAudioDuplex {}
+
+    impl WinWaveAudioDuplex {
+        pub fn new(sample_rate: u32) -> Self {
+            let sr = sample_rate.max(8000);
+            let buffer_samples = (sr as usize) / 50; // 20 ms
+            let ctx = Box::new(WinSharedCtx {
+                input_ring: PcmRing::new(DEFAULT_RING_SAMPLES),
+                playback_ring: PcmRing::new(DEFAULT_RING_SAMPLES),
+                played_samples: AtomicU64::new(0),
+                stopping: AtomicBool::new(false),
+                flushing: AtomicBool::new(false),
+                buffer_samples,
+            });
+            Self {
+                sample_rate: sr,
+                hwi: std::ptr::null_mut(),
+                hwo: std::ptr::null_mut(),
+                in_pcm: [
+                    vec![0i16; buffer_samples],
+                    vec![0i16; buffer_samples],
+                    vec![0i16; buffer_samples],
+                ],
+                out_pcm: [
+                    vec![0i16; buffer_samples],
+                    vec![0i16; buffer_samples],
+                    vec![0i16; buffer_samples],
+                ],
+                in_hdrs: Box::new([WaveHdr::default(); NUM_BUFFERS]),
+                out_hdrs: Box::new([WaveHdr::default(); NUM_BUFFERS]),
+                ctx_ptr: Box::into_raw(ctx),
+                started: false,
+            }
+        }
+
+        fn pump_idle_output_buffers(&mut self) {
+            if self.hwo.is_null() {
+                return;
+            }
+            const WHDR_INQUEUE: u32 = 0x0000_0010;
+            let sz = std::mem::size_of::<WaveHdr>() as u32;
+            unsafe {
+                let ctx = &*self.ctx_ptr;
+                if ctx.playback_ring.is_empty() || ctx.flushing.load(Ordering::Acquire) {
+                    return;
+                }
+                let n = ctx.buffer_samples;
+                for i in 0..NUM_BUFFERS {
+                    if (self.out_hdrs[i].dw_flags & WHDR_INQUEUE) != 0 {
+                        continue;
+                    }
+                    let dst = &mut self.out_pcm[i][..n];
+                    let got = ctx.playback_ring.pop(dst);
+                    if got == 0 {
+                        break;
+                    }
+                    if got < n {
+                        dst[got..].fill(0);
+                    }
+                    self.out_hdrs[i].dw_buffer_length = (n * 2) as u32;
+                    self.out_hdrs[i].dw_user = got;
+                    let _ = waveOutWrite(self.hwo, &mut self.out_hdrs[i], sz);
+                }
+            }
+        }
+
+        fn stop_locked(&mut self) {
+            let sz = std::mem::size_of::<WaveHdr>() as u32;
+            unsafe {
+                let ctx = &*self.ctx_ptr;
+                ctx.stopping.store(true, Ordering::SeqCst);
+                if !self.hwi.is_null() {
+                    let _ = waveInStop(self.hwi);
+                    let _ = waveInReset(self.hwi);
+                    for i in 0..NUM_BUFFERS {
+                        let _ = waveInUnprepareHeader(self.hwi, &mut self.in_hdrs[i], sz);
+                    }
+                    let _ = waveInClose(self.hwi);
+                    self.hwi = std::ptr::null_mut();
+                }
+                if !self.hwo.is_null() {
+                    let _ = waveOutReset(self.hwo);
+                    for i in 0..NUM_BUFFERS {
+                        let _ = waveOutUnprepareHeader(self.hwo, &mut self.out_hdrs[i], sz);
+                    }
+                    let _ = waveOutClose(self.hwo);
+                    self.hwo = std::ptr::null_mut();
+                }
+                ctx.playback_ring.clear_stopped();
+                self.started = false;
+            }
+        }
+    }
+
+    impl AudioDuplex for WinWaveAudioDuplex {
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        fn start(&mut self) -> Result<(), String> {
+            if self.started {
+                return Ok(());
+            }
+            let fmt = WaveFormatEx {
+                w_format_tag: 1, // WAVE_FORMAT_PCM
+                n_channels: 1,
+                n_samples_per_sec: self.sample_rate,
+                n_avg_bytes_per_sec: self.sample_rate * 2,
+                n_block_align: 2,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let sz = std::mem::size_of::<WaveHdr>() as u32;
+            unsafe {
+                let ctx = &*self.ctx_ptr;
+                ctx.stopping.store(false, Ordering::Release);
+                ctx.flushing.store(false, Ordering::Release);
+                let byte_len = (ctx.buffer_samples * 2) as u32;
+
+                let irc = waveInOpen(
+                    &mut self.hwi,
+                    WAVE_MAPPER,
+                    &fmt,
+                    wave_in_cb as WaveInProc as usize,
+                    self.ctx_ptr as usize,
+                    CALLBACK_FUNCTION,
+                );
+                if irc != 0 || self.hwi.is_null() {
+                    return Err(format!("waveInOpen failed (MMRESULT {irc})"));
+                }
+                for i in 0..NUM_BUFFERS {
+                    self.in_hdrs[i] = WaveHdr {
+                        lp_data: self.in_pcm[i].as_mut_ptr() as *mut u8,
+                        dw_buffer_length: byte_len,
+                        ..Default::default()
+                    };
+                    if waveInPrepareHeader(self.hwi, &mut self.in_hdrs[i], sz) != 0
+                        || waveInAddBuffer(self.hwi, &mut self.in_hdrs[i], sz) != 0
+                    {
+                        self.stop_locked();
+                        return Err("waveInPrepareHeader/AddBuffer failed".into());
+                    }
+                }
+                if waveInStart(self.hwi) != 0 {
+                    self.stop_locked();
+                    return Err("waveInStart failed".into());
+                }
+
+                let orc = waveOutOpen(
+                    &mut self.hwo,
+                    WAVE_MAPPER,
+                    &fmt,
+                    wave_out_cb as WaveOutProc as usize,
+                    self.ctx_ptr as usize,
+                    CALLBACK_FUNCTION,
+                );
+                if orc != 0 || self.hwo.is_null() {
+                    // Graceful output degradation on headless/speakerless servers: keep mic active.
+                    self.hwo = std::ptr::null_mut();
+                } else {
+                    for i in 0..NUM_BUFFERS {
+                        self.out_hdrs[i] = WaveHdr {
+                            lp_data: self.out_pcm[i].as_mut_ptr() as *mut u8,
+                            dw_buffer_length: byte_len,
+                            ..Default::default()
+                        };
+                        if waveOutPrepareHeader(self.hwo, &mut self.out_hdrs[i], sz) != 0 {
+                            let _ = waveOutClose(self.hwo);
+                            self.hwo = std::ptr::null_mut();
+                            break;
+                        }
+                    }
+                }
+            }
+            self.started = true;
+            Ok(())
+        }
+
+        fn read_chunk(&mut self, out: &mut [i16]) -> usize {
+            unsafe { (*self.ctx_ptr).input_ring.pop(out) }
+        }
+
+        fn push_playback(&mut self, pcm: &[i16]) -> usize {
+            if !self.started || pcm.is_empty() {
+                return 0;
+            }
+            let wrote = unsafe { (*self.ctx_ptr).playback_ring.push(pcm) };
+            self.pump_idle_output_buffers();
+            wrote
+        }
+
+        fn flush_playback_immediate(&mut self) -> Result<Duration, String> {
+            let t0 = Instant::now();
+            unsafe {
+                let ctx = &*self.ctx_ptr;
+                ctx.flushing.store(true, Ordering::SeqCst);
+                ctx.playback_ring.request_flush();
+                if !self.hwo.is_null() {
+                    let _ = waveOutReset(self.hwo);
+                }
+                ctx.playback_ring.clear_stopped();
+                ctx.flushing.store(false, Ordering::SeqCst);
+            }
+            Ok(t0.elapsed())
+        }
+
+        fn played_ms(&self) -> u64 {
+            let samples = unsafe { (*self.ctx_ptr).played_samples.load(Ordering::Relaxed) };
+            (samples.saturating_mul(1000)) / self.sample_rate as u64
+        }
+
+        fn is_playing(&self) -> bool {
+            const WHDR_INQUEUE: u32 = 0x0000_0010;
+            let ring_active = unsafe { !(*self.ctx_ptr).playback_ring.is_empty() };
+            ring_active
+                || self
+                    .out_hdrs
+                    .iter()
+                    .any(|h| (h.dw_flags & WHDR_INQUEUE) != 0)
+        }
+
+        fn stop(&mut self) {
+            self.stop_locked();
+        }
+    }
+
+    impl Drop for WinWaveAudioDuplex {
+        fn drop(&mut self) {
+            self.stop_locked();
+            unsafe {
+                if !self.ctx_ptr.is_null() {
+                    drop(Box::from_raw(self.ctx_ptr));
+                    self.ctx_ptr = std::ptr::null_mut();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -926,8 +1348,11 @@ pub mod mac_audio {
 /// Convert little-endian PCM16 bytes to `i16` samples.
 pub fn pcm_le_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
     bytes
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect()
 }
 

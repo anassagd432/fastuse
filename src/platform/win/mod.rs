@@ -13,6 +13,17 @@ use crate::platform::{
     WindowQuery,
 };
 
+pub fn list_visible_exe_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for w in enumerate::list() {
+        let exe = enumerate::exe_name(w.pid);
+        if !exe.is_empty() && !names.contains(&exe) {
+            names.push(exe);
+        }
+    }
+    names
+}
+
 pub struct WinPlatform {
     uia: uia::Uia,
 }

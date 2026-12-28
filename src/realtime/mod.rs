@@ -333,7 +333,9 @@ fn default_audio(sample_rate: u32, mock_audio: bool) -> Result<Box<dyn AudioDupl
     }
     #[cfg(windows)]
     {
-        Ok(Box::new(audio::WinAudioStub::new(sample_rate)))
+        Ok(Box::new(audio::win_audio::WinWaveAudioDuplex::new(
+            sample_rate,
+        )))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -566,7 +568,32 @@ fn spawn_key_listener(stop_flag: Arc<AtomicBool>) -> std::sync::mpsc::Receiver<K
             }
         }
     });
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        extern "C" {
+            fn _kbhit() -> i32;
+            fn _getch() -> i32;
+        }
+        while !stop_flag.load(Ordering::Acquire) {
+            let hit = unsafe { _kbhit() != 0 };
+            if hit {
+                let ch = unsafe { _getch() };
+                match ch {
+                    0x74 | 0x54 => {
+                        let _ = tx.send(KeyCmd::ToggleMode);
+                    }
+                    0x1b | 0x03 => {
+                        let _ = tx.send(KeyCmd::Stop);
+                        break;
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+    #[cfg(not(any(unix, windows)))]
     let _ = stop_flag;
     rx
 }

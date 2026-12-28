@@ -319,6 +319,7 @@ pub fn hotkey(top: isize, keys: &str) -> Result<(), String> {
 }
 
 /// Click at window-local pixel (x, y). Background = posted mouse messages to the deepest child.
+#[allow(clippy::too_many_arguments)]
 pub fn click_xy(
     top: isize,
     left: i32,

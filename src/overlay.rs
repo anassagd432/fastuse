@@ -110,6 +110,18 @@ pub enum GuideCue {
     },
 }
 
+/// Specification for a color-coded independent worker virtual cursor on the desktop overlay.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerCursorSpec {
+    pub worker_id: String,
+    pub label: String,
+    pub color: [u8; 3],
+    pub x: i32,
+    pub y: i32,
+    pub active: bool,
+}
+
 /// Specification for a non-focus-stealing pre-action confirmation card.
 /// `expires_ms`: Unix epoch milliseconds (>= 1e12) or relative TTL milliseconds (< 1e12); 0 defaults to 30 s.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +149,7 @@ pub struct ConfirmCardReply {
 }
 
 /// Rendered Guide Mode bitmap tightly cropped to the union bounding box of active cues.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct GuideBitmap {
     /// Logical top-left offset in screen coordinates (points on macOS, pixels on Windows).
@@ -264,7 +277,16 @@ fn edge_dist(poly: &[(f32, f32); 7], px: f32, py: f32) -> f32 {
 /// arrow with a graded brand fill, white outline, a soft brand-colored halo and a drop shadow.
 /// `ring` = (radius in logical units, alpha) adds a click ripple around the tip.
 pub fn render_cursor(size: i32, s: f32, ring: Option<(f32, f32)>) -> Vec<u32> {
-    let col = color();
+    render_cursor_colored(size, s, color(), ring)
+}
+
+/// Color-parameterized cursor sprite renderer used by both the primary cursor and color-coded parallel workers.
+pub fn render_cursor_colored(
+    size: i32,
+    s: f32,
+    col: (f32, f32, f32),
+    ring: Option<(f32, f32)>,
+) -> Vec<u32> {
     let top = mix(col, (255.0, 255.0, 255.0), 0.15);
     let bottom = (col.0 * 0.93, col.1 * 0.93, col.2 * 0.93);
     let poly = pts(s);
@@ -1085,6 +1107,320 @@ pub fn render_guide_scene(w: i32, h: i32, scale: f32, cues: &[GuideCue]) -> Opti
     })
 }
 
+/// Render a color-coded worker cursor + compact worker ID pill into a premultiplied `0xAARRGGBB` sprite.
+/// Returns `(width_px, height_px, tip_offset_px, pixels)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn render_worker_cursor_sprite(s: f32, rgb: [u8; 3], label: &str) -> (i32, i32, i32, Vec<u32>) {
+    let s = s.max(1.0);
+    let arrow_sz = (CANVAS * s).ceil() as i32;
+    let tip_px = (TIP * s) as i32;
+    let col = (rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+    let arrow = render_cursor_colored(arrow_sz, s, col, None);
+
+    let tag: String = label.trim().chars().take(18).collect();
+    if tag.is_empty() {
+        return (arrow_sz, arrow_sz, tip_px, arrow);
+    }
+    let (pw, ph) = pill_logical_dims(&tag);
+    let extra_w = ((pw + 12.0) * s).ceil() as i32;
+    let total_w = arrow_sz + extra_w;
+    let total_h = arrow_sz.max(((TIP + 26.0 + ph) * s).ceil() as i32);
+    let mut buf = vec![0u32; (total_w * total_h) as usize];
+
+    for y in 0..arrow_sz {
+        let src_row = (y * arrow_sz) as usize;
+        let dst_row = (y * total_w) as usize;
+        buf[dst_row..dst_row + arrow_sz as usize]
+            .copy_from_slice(&arrow[src_row..src_row + arrow_sz as usize]);
+    }
+
+    // Draw colored badge pill at the lower-right tail of the arrow.
+    let fill = (col.0 * 0.40, col.1 * 0.40, col.2 * 0.40);
+    let border = mix(col, (255.0, 255.0, 255.0), 0.42);
+    let wpx = (pw * s).ceil();
+    let hpx = (ph * s).ceil();
+    let x_left = (TIP + 15.0) * s;
+    let y_top = (TIP + 16.0) * s;
+    let r = hpx * 0.5;
+    let px0 = (x_left - 2.0 * s).floor().max(0.0) as i32;
+    let py0 = (y_top - 2.0 * s).floor().max(0.0) as i32;
+    let px1 = (x_left + wpx + 2.0 * s).ceil().min(total_w as f32) as i32;
+    let py1 = (y_top + hpx + 2.0 * s).ceil().min(total_h as f32) as i32;
+    for y in py0..py1 {
+        for x in px0..px1 {
+            let (px, py) = (x as f32 + 0.5 - x_left, y as f32 + 0.5 - y_top);
+            let cx = px.clamp(r, (wpx - r).max(r));
+            let d = ((px - cx).powi(2) + (py - r).powi(2)).sqrt() - r;
+            let edge = (0.5 - d).clamp(0.0, 1.0);
+            if edge > 0.0 {
+                blend_px(&mut buf, total_w, total_h, x, y, border, edge * 0.95);
+            }
+            let inner = (0.5 - (d + 1.2 * s)).clamp(0.0, 1.0);
+            if inner > 0.0 {
+                blend_px(&mut buf, total_w, total_h, x, y, fill, inner * 0.95);
+            }
+        }
+    }
+    let (tw, th) = text_logical_size(&tag, 1.5 * s);
+    draw_text_5x7(
+        &mut buf,
+        total_w,
+        total_h,
+        x_left + (wpx - tw) * 0.5,
+        y_top + (hpx - th) * 0.5,
+        &tag,
+        1.5 * s,
+        (255.0, 255.0, 255.0),
+        1.0,
+    );
+    (total_w, total_h, tip_px, buf)
+}
+
+/// Render a non-focus-stealing Safeguard `ConfirmCard` into premultiplied `0xAARRGGBB` pixels,
+/// returning `(width_px, height_px, approve_rect_px, deny_rect_px, pixels)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn render_confirm_card_bitmap(
+    s: f32,
+    spec: &ConfirmCardSpec,
+) -> (i32, i32, [i32; 4], [i32; 4], Vec<u32>) {
+    let s = s.max(1.0);
+    let w = (376.0 * s).ceil() as i32;
+    let h = (if spec.tainted_hint { 168.0 } else { 146.0 } * s).ceil() as i32;
+    let mut buf = vec![0u32; (w * h) as usize];
+
+    let fill_rounded = |buf: &mut [u32],
+                        rect: [f32; 4],
+                        rad: f32,
+                        fill: (f32, f32, f32),
+                        fill_a: f32,
+                        border: Option<((f32, f32, f32), f32)>| {
+        let [x0, y0, x1, y1] = rect;
+        let rw = (x1 - x0).max(2.0);
+        let rh = (y1 - y0).max(2.0);
+        let r = rad.min(rw * 0.5).min(rh * 0.5);
+        let (cx0, cy0) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let (hw, hh) = (rw * 0.5, rh * 0.5);
+        let px0 = (x0 - 3.0 * s).floor().max(0.0) as i32;
+        let py0 = (y0 - 3.0 * s).floor().max(0.0) as i32;
+        let px1 = (x1 + 3.0 * s).ceil().min(w as f32) as i32;
+        let py1 = (y1 + 3.0 * s).ceil().min(h as f32) as i32;
+        for y in py0..py1 {
+            for x in px0..px1 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let qx = (px - cx0).abs() - (hw - r).max(0.0);
+                let qy = (py - cy0).abs() - (hh - r).max(0.0);
+                let d =
+                    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                if let Some((bc, bw_px)) = border {
+                    let bcov = (0.5 - d).clamp(0.0, 1.0);
+                    if bcov > 0.0 {
+                        blend_px(buf, w, h, x, y, bc, bcov * fill_a);
+                    }
+                    let icov = (0.5 - (d + bw_px)).clamp(0.0, 1.0);
+                    if icov > 0.0 {
+                        blend_px(buf, w, h, x, y, fill, icov * fill_a);
+                    }
+                } else {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_px(buf, w, h, x, y, fill, cov * fill_a);
+                    }
+                }
+            }
+        }
+    };
+
+    let pad = 6.0 * s;
+    let accent = if spec.is_overwrite {
+        (229.0, 72.0, 77.0) // crimson overwrite gate
+    } else {
+        color()
+    };
+    // Card background + border
+    fill_rounded(
+        &mut buf,
+        [pad, pad + 2.0 * s, w as f32 - pad, h as f32 - pad + 2.0 * s],
+        12.0 * s,
+        (0.0, 0.0, 0.0),
+        0.38,
+        None,
+    );
+    fill_rounded(
+        &mut buf,
+        [pad, pad, w as f32 - pad, h as f32 - pad],
+        12.0 * s,
+        (17.0, 20.0, 28.0),
+        0.97,
+        Some((mix(accent, (255.0, 255.0, 255.0), 0.25), 1.4 * s)),
+    );
+
+    // Header badge + title
+    let badge_txt = if spec.is_overwrite {
+        "OVERWRITE"
+    } else {
+        "APPROVAL REQUIRED"
+    };
+    let (btw, _) = text_logical_size(badge_txt, 1.3 * s);
+    let badge_w = btw + 12.0 * s;
+    let badge_h = 18.0 * s;
+    let bx0 = pad + 12.0 * s;
+    let by0 = pad + 12.0 * s;
+    fill_rounded(
+        &mut buf,
+        [bx0, by0, bx0 + badge_w, by0 + badge_h],
+        5.0 * s,
+        accent,
+        0.95,
+        None,
+    );
+    draw_text_5x7(
+        &mut buf,
+        w,
+        h,
+        bx0 + 6.0 * s,
+        by0 + 4.5 * s,
+        badge_txt,
+        1.3 * s,
+        (255.0, 255.0, 255.0),
+        1.0,
+    );
+
+    let title_clean: String = spec.title.trim().chars().take(30).collect();
+    draw_text_5x7(
+        &mut buf,
+        w,
+        h,
+        bx0 + badge_w + 10.0 * s,
+        by0 + 4.0 * s,
+        &title_clean,
+        1.4 * s,
+        (240.0, 244.0, 255.0),
+        1.0,
+    );
+
+    let mut cursor_y = by0 + badge_h + 10.0 * s;
+    if spec.tainted_hint {
+        let tw0 = bx0;
+        let tw1 = w as f32 - pad - 12.0 * s;
+        fill_rounded(
+            &mut buf,
+            [tw0, cursor_y, tw1, cursor_y + 20.0 * s],
+            5.0 * s,
+            (180.0, 110.0, 12.0),
+            0.92,
+            None,
+        );
+        draw_text_5x7(
+            &mut buf,
+            w,
+            h,
+            tw0 + 8.0 * s,
+            cursor_y + 5.5 * s,
+            "TAINTED UNTRUSTED PAGE CONTENT",
+            1.25 * s,
+            (255.0, 250.0, 235.0),
+            1.0,
+        );
+        cursor_y += 26.0 * s;
+    }
+
+    // Action summary (up to two lines of crisp text)
+    let summary = spec.action_summary.trim();
+    let chars: Vec<char> = summary.chars().collect();
+    let line1: String = chars.iter().take(42).collect();
+    draw_text_5x7(
+        &mut buf,
+        w,
+        h,
+        bx0,
+        cursor_y + 2.0 * s,
+        &line1,
+        1.35 * s,
+        (198.0, 206.0, 224.0),
+        1.0,
+    );
+    if chars.len() > 42 {
+        let line2: String = chars.iter().skip(42).take(42).collect();
+        draw_text_5x7(
+            &mut buf,
+            w,
+            h,
+            bx0,
+            cursor_y + 16.0 * s,
+            &line2,
+            1.35 * s,
+            (170.0, 180.0, 200.0),
+            1.0,
+        );
+    }
+
+    // Deny & Approve buttons along bottom-right
+    let btn_h = 30.0 * s;
+    let btn_w = 104.0 * s;
+    let btn_y0 = h as f32 - pad - 12.0 * s - btn_h;
+    let btn_y1 = btn_y0 + btn_h;
+    let app_x1 = w as f32 - pad - 12.0 * s;
+    let app_x0 = app_x1 - btn_w;
+    let deny_x1 = app_x0 - 10.0 * s;
+    let deny_x0 = deny_x1 - btn_w;
+
+    fill_rounded(
+        &mut buf,
+        [deny_x0, btn_y0, deny_x1, btn_y1],
+        7.0 * s,
+        (44.0, 50.0, 64.0),
+        0.96,
+        Some(((90.0, 98.0, 118.0), 1.0 * s)),
+    );
+    let (dtw, dth) = text_logical_size("DENY", 1.45 * s);
+    draw_text_5x7(
+        &mut buf,
+        w,
+        h,
+        deny_x0 + (btn_w - dtw) * 0.5,
+        btn_y0 + (btn_h - dth) * 0.5,
+        "DENY",
+        1.45 * s,
+        (235.0, 239.0, 248.0),
+        1.0,
+    );
+
+    fill_rounded(
+        &mut buf,
+        [app_x0, btn_y0, app_x1, btn_y1],
+        7.0 * s,
+        accent,
+        0.98,
+        Some((mix(accent, (255.0, 255.0, 255.0), 0.35), 1.0 * s)),
+    );
+    let (atw, ath) = text_logical_size("APPROVE", 1.45 * s);
+    draw_text_5x7(
+        &mut buf,
+        w,
+        h,
+        app_x0 + (btn_w - atw) * 0.5,
+        btn_y0 + (btn_h - ath) * 0.5,
+        "APPROVE",
+        1.45 * s,
+        (255.0, 255.0, 255.0),
+        1.0,
+    );
+
+    let approve_rect = [
+        app_x0.floor() as i32,
+        btn_y0.floor() as i32,
+        app_x1.ceil() as i32,
+        btn_y1.ceil() as i32,
+    ];
+    let deny_rect = [
+        deny_x0.floor() as i32,
+        btn_y0.floor() as i32,
+        deny_x1.ceil() as i32,
+        btn_y1.ceil() as i32,
+    ];
+    (w, h, approve_rect, deny_rect, buf)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Motion
 // ---------------------------------------------------------------------------------------------
@@ -1115,6 +1451,8 @@ pub trait Surface {
     fn poll_card_reply(&mut self) -> Option<ConfirmCardReply> {
         None
     }
+    /// Update independent color-coded virtual cursors for concurrent parallel workers.
+    fn set_worker_cursors(&mut self, _cursors: &[WorkerCursorSpec]) {}
     /// Let the OS deliver window messages (Windows needs this; elsewhere nothing to do).
     fn pump(&mut self) {}
 }
@@ -1140,6 +1478,8 @@ enum Msg {
     ConfirmCard {
         card: Option<ConfirmCardSpec>,
     },
+    #[allow(dead_code)]
+    WorkerCursors(Vec<WorkerCursorSpec>),
     ClearAll {
         ack: Option<mpsc::Sender<()>>,
     },
@@ -1288,9 +1628,46 @@ pub fn show_confirm_card(card: Option<ConfirmCardSpec>) {
 }
 
 /// Pop the next user decision (`Approve`, `Deny`, or `Expired`) from the confirmation card.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn poll_card_reply() -> Option<ConfirmCardReply> {
     card_replies().lock().ok().and_then(|mut q| q.pop_front())
+}
+
+/// Update color-coded virtual cursors representing live parallel workers on the desktop overlay.
+#[allow(dead_code)]
+pub fn set_worker_cursors(cursors: Vec<WorkerCursorSpec>) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(Msg::WorkerCursors(cursors));
+    }
+}
+
+/// Show a non-focus-stealing `ConfirmCard` on the desktop overlay and wait up to `timeout`
+/// for the user to click Approve or Deny without stealing foreground window focus.
+#[allow(dead_code)]
+pub fn request_confirm_card_blocking(
+    spec: ConfirmCardSpec,
+    timeout: Duration,
+) -> ConfirmCardDecision {
+    let Some(tx) = TX.get() else {
+        return ConfirmCardDecision::Deny;
+    };
+    let card_id = spec.id.clone();
+    if tx.send(Msg::ConfirmCard { card: Some(spec) }).is_err() {
+        return ConfirmCardDecision::Deny;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(mut q) = card_replies().lock() {
+            if let Some(pos) = q.iter().position(|r| r.id == card_id) {
+                if let Some(reply) = q.remove(pos) {
+                    return reply.decision;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = tx.send(Msg::ConfirmCard { card: None });
+    ConfirmCardDecision::Expired
 }
 
 /// Synchronously clear frame, annotation, guide cues, confirmation card, and banner override.
@@ -1411,6 +1788,7 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
             sf.set_guide(&[]);
             active_card = None;
             sf.show_confirm_card(None);
+            sf.set_worker_cursors(&[]);
             sf.set_banner_text(None);
             if let Some(a) = $ack {
                 let _ = a.send(());
@@ -1471,6 +1849,9 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                         }
                         Msg::ConfirmCard { card } => {
                             apply_card!(card);
+                        }
+                        Msg::WorkerCursors(cursors) => {
+                            sf.set_worker_cursors(&cursors);
                         }
                         Msg::ClearAll { ack } => {
                             apply_clear_all!(ack);
@@ -1546,6 +1927,9 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                                             }
                                             Msg::Guide(cues) => apply_guide!(cues),
                                             Msg::ConfirmCard { card } => apply_card!(card),
+                                            Msg::WorkerCursors(cursors) => {
+                                                sf.set_worker_cursors(&cursors)
+                                            }
                                             Msg::ClearAll { ack } => {
                                                 apply_clear_all!(ack);
                                                 aborted_motion = true;
@@ -1594,6 +1978,9 @@ fn run_with_guide_ttl<S: Surface>(rx: mpsc::Receiver<Msg>, mut sf: S, guide_ttl:
                                             }
                                             Msg::Guide(cues) => apply_guide!(cues),
                                             Msg::ConfirmCard { card } => apply_card!(card),
+                                            Msg::WorkerCursors(cursors) => {
+                                                sf.set_worker_cursors(&cursors)
+                                            }
                                             other => {
                                                 if current.is_none() {
                                                     current = Some(other);
@@ -1989,5 +2376,32 @@ mod tests {
         assert!(bmp.pixels.len() * 4 <= 24 * 1024 * 1024);
         assert!(bmp.pixels.len() * 4 <= MAX_GUIDE_BYTES);
         assert!(bmp.logical_w > 4000.0 && bmp.logical_h > 2000.0);
+    }
+
+    #[test]
+    fn worker_cursor_and_confirm_card_bitmaps_are_premultiplied_with_valid_hit_rects() {
+        let (ww, wh, tip, wpx) = render_worker_cursor_sprite(1.5, [46, 204, 113], "W2-DL");
+        assert!(ww > (CANVAS * 1.5) as i32 && wh >= (CANVAS * 1.5) as i32);
+        assert!(tip > 0);
+        assert_premultiplied(&wpx);
+
+        let spec = ConfirmCardSpec {
+            id: "apr-99".into(),
+            title: "Overwrite target".into(),
+            action_summary: "Replace report.pdf in Downloads folder".into(),
+            risk: "overwrite".into(),
+            is_overwrite: true,
+            tainted_hint: true,
+            expires_ms: 15_000,
+        };
+        let (cw, ch, approve_rc, deny_rc, cpx) = render_confirm_card_bitmap(1.25, &spec);
+        assert!(cw > 350 && ch > 150);
+        assert!(approve_rc[2] > approve_rc[0] && approve_rc[3] > approve_rc[1]);
+        assert!(deny_rc[2] > deny_rc[0] && deny_rc[3] > deny_rc[1]);
+        assert!(
+            deny_rc[2] <= approve_rc[0],
+            "Deny and Approve rects must not overlap"
+        );
+        assert_premultiplied(&cpx);
     }
 }

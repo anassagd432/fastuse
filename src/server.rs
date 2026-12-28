@@ -25,6 +25,7 @@ use crate::coordinator::{self, CoordinateCtx};
 use crate::fsutil;
 use crate::imaging::{self, Cache};
 use crate::metrics::{self, MetricRecord};
+use crate::permissions::PermissionManager;
 use crate::platform::{
     CaptureTarget, ClickKind, Platform, TakeoverSnapshot, TreeRead, WindowInfo, WindowQuery,
 };
@@ -33,8 +34,8 @@ use crate::playbook::{
     WorkflowRecorder,
 };
 use crate::policy::{
-    ApprovalBroker, AutoApproveNonOverwriteBroker, Decision, DenyAllBroker, PolicyConfig,
-    PolicyEngine, RiskClass, UntrustedContent,
+    ApprovalBroker, ApprovalOutcome, ApprovalRequest, AutoApproveNonOverwriteBroker, Decision,
+    DenyAllBroker, PolicyConfig, PolicyEngine, RiskClass, UntrustedContent,
 };
 use crate::redact::Redactor;
 use crate::state_guard::{
@@ -108,6 +109,8 @@ pub struct ServerConfig {
     pub sandbox_mode: SandboxMode,
     pub workspace_root: Option<PathBuf>,
     pub store_path: Option<PathBuf>,
+    pub permissions_path: Option<PathBuf>,
+    pub interactive_confirm_card: bool,
 }
 
 impl Default for ServerConfig {
@@ -118,7 +121,61 @@ impl Default for ServerConfig {
             sandbox_mode: SandboxMode::Strict,
             workspace_root: None,
             store_path: None,
+            permissions_path: None,
+            interactive_confirm_card: false,
         }
+    }
+}
+
+/// Interactive non-focus-stealing overlay `ConfirmCard` broker (falls back to `fallback` when
+/// desktop overlay is disabled or headless).
+pub struct OverlayConfirmBroker {
+    pub fallback: Arc<dyn ApprovalBroker>,
+}
+
+impl ApprovalBroker for OverlayConfirmBroker {
+    fn request_approval(&self, req: &ApprovalRequest) -> ApprovalOutcome {
+        if req.risk == RiskClass::CredentialAccess {
+            return ApprovalOutcome::Denied("credential access is denied by policy".into());
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if crate::overlay::enabled() {
+                // If fallback is AutoApproveNonOverwriteBroker (--approve-tools) and this is NOT
+                // an overwrite or tainted action, let fallback approve without popping a card.
+                if !req.is_overwrite && !req.tainted_hint {
+                    let fb = self.fallback.request_approval(req);
+                    if matches!(
+                        fb,
+                        ApprovalOutcome::ApprovedOnce | ApprovalOutcome::ApprovedTaskScope
+                    ) {
+                        return fb;
+                    }
+                }
+                let now = fsutil::now_ms();
+                let ttl_ms = req.expires_at_ms.saturating_sub(now).clamp(1_000, 120_000);
+                let spec = crate::overlay::ConfirmCardSpec {
+                    id: req.approval_id.clone(),
+                    title: format!("{} ({})", req.tool, req.risk.as_str()),
+                    action_summary: req.summary.clone(),
+                    risk: req.risk.as_str().to_string(),
+                    is_overwrite: req.is_overwrite,
+                    tainted_hint: req.tainted_hint,
+                    expires_ms: req.expires_at_ms,
+                };
+                return match crate::overlay::request_confirm_card_blocking(
+                    spec,
+                    Duration::from_millis(ttl_ms),
+                ) {
+                    crate::overlay::ConfirmCardDecision::Approve => ApprovalOutcome::ApprovedOnce,
+                    crate::overlay::ConfirmCardDecision::Deny => {
+                        ApprovalOutcome::Denied("denied via confirmation card".into())
+                    }
+                    crate::overlay::ConfirmCardDecision::Expired => ApprovalOutcome::TimedOut,
+                };
+            }
+        }
+        self.fallback.request_approval(req)
     }
 }
 
@@ -275,6 +332,7 @@ impl BrowserUseExecutor for ChannelExecutor {
 struct DirectTerminalExecutor {
     terminal: Arc<TerminalPool>,
     policy: Arc<PolicyEngine>,
+    permissions: Arc<PermissionManager>,
     broker: Arc<dyn ApprovalBroker>,
     redactor: Arc<Redactor>,
     sandbox_mode: SandboxMode,
@@ -283,6 +341,17 @@ struct DirectTerminalExecutor {
 
 impl TerminalUseExecutor for DirectTerminalExecutor {
     fn execute(&self, _tool: &str, args: &Value, cancel: Option<&CancelToken>) -> ExecutorOutput {
+        let inst_id = args
+            .get("instruction_id")
+            .or_else(|| args.get("task_id"))
+            .and_then(Value::as_str);
+        if let Err(e) = self.permissions.check_instruction_not_denied(inst_id) {
+            return ExecutorOutput {
+                text: self.redactor.redact_str(&e),
+                is_error: true,
+                ..Default::default()
+            };
+        }
         let cmd = args
             .get("command")
             .or_else(|| args.get("cmd"))
@@ -305,7 +374,7 @@ impl TerminalUseExecutor for DirectTerminalExecutor {
             }
             Decision::RequireApproval(risk) => {
                 let req = self.policy.build_approval_request(
-                    "brain",
+                    inst_id.unwrap_or("brain"),
                     "term-exec",
                     risk,
                     "terminal",
@@ -315,6 +384,12 @@ impl TerminalUseExecutor for DirectTerminalExecutor {
                     tainted,
                 );
                 let out = self.broker.request_approval(&req);
+                if matches!(out, ApprovalOutcome::Denied(_) | ApprovalOutcome::TimedOut) {
+                    if let Some(iid) = inst_id {
+                        self.permissions
+                            .record_instruction_denial(iid, "terminal", out.as_str());
+                    }
+                }
                 if let Err(e) = PolicyEngine::enforce_outcome(&req, &out) {
                     return ExecutorOutput {
                         text: self.redactor.redact_str(&e),
@@ -404,6 +479,7 @@ pub struct Server {
     terminal: Arc<TerminalPool>,
     tasks: Arc<TaskRegistry>,
     policy: Arc<PolicyEngine>,
+    permissions: Arc<PermissionManager>,
     broker: Arc<dyn ApprovalBroker>,
     redactor: Arc<Redactor>,
     skills: Arc<SkillRegistry>,
@@ -466,15 +542,30 @@ impl Server {
             cfg.workspace_root.as_deref(),
         )?;
         let policy = Arc::new(PolicyEngine::new(policy_cfg, (*redactor).clone()));
-        let broker: Arc<dyn ApprovalBroker> = if cfg.approve_tools {
+        let base_broker: Arc<dyn ApprovalBroker> = if cfg.approve_tools {
             Arc::new(AutoApproveNonOverwriteBroker)
         } else {
             Arc::new(DenyAllBroker)
         };
+        let broker: Arc<dyn ApprovalBroker> = if cfg.interactive_confirm_card {
+            Arc::new(OverlayConfirmBroker {
+                fallback: base_broker,
+            })
+        } else {
+            base_broker
+        };
         let store_path = cfg
             .store_path
             .unwrap_or_else(|| crate::browser::data_dir().join("tasks.db"));
-        let store = if store_path == Path::new(":memory:") {
+        let is_mem_store = store_path == Path::new(":memory:");
+        let permissions = match cfg.permissions_path.as_deref() {
+            Some(p) => Arc::new(PermissionManager::load_from(p)),
+            None if is_mem_store => Arc::new(PermissionManager::in_memory(
+                crate::permissions::UiPermissionMode::Unconfigured,
+            )),
+            None => Arc::new(PermissionManager::load_default()),
+        };
+        let store = if is_mem_store {
             Arc::new(SqliteStore::open_in_memory()?)
         } else {
             match SqliteStore::open(&store_path) {
@@ -511,6 +602,7 @@ impl Server {
             terminal,
             tasks,
             policy,
+            permissions,
             broker,
             redactor,
             skills,
@@ -536,6 +628,10 @@ impl Server {
     #[allow(dead_code)]
     pub fn policy(&self) -> Arc<PolicyEngine> {
         self.policy.clone()
+    }
+
+    pub fn permissions(&self) -> Arc<PermissionManager> {
+        self.permissions.clone()
     }
 
     #[allow(dead_code)]
@@ -578,6 +674,15 @@ impl Server {
         step_id: &str,
         tainted_hint: bool,
     ) -> Result<(), String> {
+        let inst_id = args
+            .get("instruction_id")
+            .and_then(Value::as_str)
+            .or(task_id);
+        self.permissions
+            .check_instruction_not_denied(inst_id)
+            .map_err(|e| self.redactor.redact_str(&e))?;
+        self.permissions.reload_from_disk();
+
         match self.policy.evaluate(tool, args, tainted_hint) {
             Decision::Allow => Ok(()),
             Decision::Deny(reason) => Err(self
@@ -589,6 +694,12 @@ impl Server {
                         .get("overwrite")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                if self
+                    .permissions
+                    .allows_routine_ui(risk, tool, args, is_ow, tainted_hint)
+                {
+                    return Ok(());
+                }
                 let summary = format!(
                     "{tool} {}",
                     args.get("command")
@@ -629,6 +740,15 @@ impl Server {
                     });
                 }
                 let outcome = self.broker.request_approval(&req);
+                if matches!(
+                    outcome,
+                    ApprovalOutcome::Denied(_) | ApprovalOutcome::TimedOut
+                ) {
+                    if let Some(iid) = inst_id {
+                        self.permissions
+                            .record_instruction_denial(iid, tool, outcome.as_str());
+                    }
+                }
                 if has_task {
                     let _ = self.store.record_approval_outcome(
                         &req.approval_id,
@@ -658,6 +778,7 @@ impl Server {
         progress: Option<&ProgressSink>,
     ) -> Result<(String, BrowserCallMeta), String> {
         let policy = self.policy.clone();
+        let permissions = self.permissions.clone();
         let broker = self.broker.clone();
         let redactor = self.redactor.clone();
         let store = self.store.clone();
@@ -666,11 +787,23 @@ impl Server {
             .and_then(Value::as_str)
             .or(self.active_task_id.as_deref())
             .map(String::from);
+        let inst_id = a
+            .get("instruction_id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| task_id.clone());
+        permissions
+            .check_instruction_not_denied(inst_id.as_deref())
+            .map_err(|e| redactor.redact_str(&e))?;
+        permissions.reload_from_disk();
         let active_req = self.active_browser_req.clone();
         let mut step_idx = 0usize;
         self.browser
             .act_with_gate(a, cancel, progress, active_req.as_ref(), |step, tainted| {
                 step_idx += 1;
+                permissions
+                    .check_instruction_not_denied(inst_id.as_deref())
+                    .map_err(|e| redactor.redact_str(&e))?;
                 let ptool = Self::policy_tool_for_browser_step(step);
                 let step_id = format!("b-step-{step_idx}");
                 match policy.evaluate(ptool, step, tainted) {
@@ -684,6 +817,9 @@ impl Server {
                                 .get("overwrite")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                        if permissions.allows_routine_ui(risk, ptool, step, is_ow, tainted) {
+                            return Ok(());
+                        }
                         let summary = format!(
                             "browser {} {}",
                             step.get("tool").and_then(Value::as_str).unwrap_or("step"),
@@ -725,6 +861,14 @@ impl Server {
                             });
                         }
                         let outcome = broker.request_approval(&req);
+                        if matches!(
+                            outcome,
+                            ApprovalOutcome::Denied(_) | ApprovalOutcome::TimedOut
+                        ) {
+                            if let Some(ref iid) = inst_id {
+                                permissions.record_instruction_denial(iid, ptool, outcome.as_str());
+                            }
+                        }
                         if has_task {
                             let _ = store.record_approval_outcome(
                                 &req.approval_id,
@@ -1519,6 +1663,16 @@ impl Server {
                 if batch_annotations && args.get("annotate").is_none() {
                     args["annotate"] = json!(true);
                 }
+                if args.get("instruction_id").is_none() {
+                    if let Some(iid) = arg_s(a, "instruction_id") {
+                        args["instruction_id"] = json!(iid);
+                    }
+                }
+                if args.get("task_id").is_none() {
+                    if let Some(ref tid) = task_id_opt {
+                        args["task_id"] = json!(tid);
+                    }
+                }
                 args["window_id"] = json!(tw.id);
 
                 let indent = if is_multi { "  " } else { "" };
@@ -2201,6 +2355,7 @@ impl Server {
         let terminal = Arc::new(DirectTerminalExecutor {
             terminal: self.terminal.clone(),
             policy: self.policy.clone(),
+            permissions: self.permissions.clone(),
             broker: self.broker.clone(),
             redactor: self.redactor.clone(),
             sandbox_mode: self.sandbox_mode,
@@ -3495,5 +3650,111 @@ mod tests {
             .state_guard
             .check_state_id(TargetKey::DesktopWindow(77), "d-w77-s2")
             .is_ok());
+    }
+
+    #[test]
+    fn server_enforces_always_allow_ui_sensitive_gates_and_denial_latch_across_tools() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastuse-srv-perm-{}-{}",
+            std::process::id(),
+            fsutil::random_hex(4).unwrap()
+        ));
+        fsutil::private_dir(&dir).unwrap();
+        let perm_file = dir.join("permissions.json");
+
+        // 1. Without --approve-tools and Unconfigured permissions, routine UI click is denied fail-closed.
+        let mut srv = Server::with_config(
+            Box::new(StubPlatform),
+            ServerConfig {
+                approve_tools: false,
+                store_path: Some(PathBuf::from(":memory:")),
+                permissions_path: Some(perm_file.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let denied_click = srv.call(
+            "act",
+            &json!({"window_id": 77, "steps": [{"tool": "click", "target": "Submit"}]}),
+        );
+        assert_eq!(denied_click["isError"], true);
+
+        // 2. Enable AlwaysAllowUi -> routine UI click succeeds across restarts!
+        srv.permissions()
+            .set_mode(crate::permissions::UiPermissionMode::AlwaysAllowUi)
+            .unwrap();
+        drop(srv);
+
+        let mut srv2 = Server::with_config(
+            Box::new(StubPlatform),
+            ServerConfig {
+                approve_tools: false,
+                store_path: Some(PathBuf::from(":memory:")),
+                permissions_path: Some(perm_file),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            srv2.permissions().mode(),
+            crate::permissions::UiPermissionMode::AlwaysAllowUi
+        );
+
+        let ok_click = srv2.call(
+            "act",
+            &json!({"window_id": 77, "steps": [{"tool": "click", "target": "Submit"}]}),
+        );
+        assert_ne!(
+            ok_click.get("isError").and_then(Value::as_bool),
+            Some(true),
+            "routine UI click should succeed under AlwaysAllowUi: {ok_click}"
+        );
+
+        // 3. Sensitive operations (payment click, overwrite, shell write) MUST STILL fail-closed!
+        let pay_click = srv2.call(
+            "act",
+            &json!({
+                "window_id": 77,
+                "instruction_id": "inst-pay-1",
+                "steps": [{"tool": "click", "target": "Place Order"}]
+            }),
+        );
+        assert_eq!(pay_click["isError"], true);
+
+        // 4. Acceptance #17: Retrying the SAME instruction_id (`inst-pay-1`) via an alternative
+        // routine UI tool (`scroll`) MUST be blocked until a fresh user instruction arrives!
+        let alt_retry = srv2.call(
+            "act",
+            &json!({
+                "window_id": 77,
+                "instruction_id": "inst-pay-1",
+                "steps": [{"tool": "scroll", "direction": "down"}]
+            }),
+        );
+        assert_eq!(alt_retry["isError"], true);
+        assert!(
+            alt_retry["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("alternative tool retries are forbidden"),
+            "unexpected retry msg: {alt_retry}"
+        );
+
+        // 5. A fresh user instruction (`inst-fresh-2`) succeeds normally.
+        let fresh_scroll = srv2.call(
+            "act",
+            &json!({
+                "window_id": 77,
+                "instruction_id": "inst-fresh-2",
+                "steps": [{"tool": "scroll", "direction": "down"}]
+            }),
+        );
+        assert_ne!(
+            fresh_scroll.get("isError").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

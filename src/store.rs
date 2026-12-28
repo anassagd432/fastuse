@@ -538,9 +538,24 @@ fn default_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn default_pid_alive(_pid: u32) -> bool {
-    // Windows handoff: replace with OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess.
-    false
+fn default_pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
 }
 
 impl TaskStore for SqliteStore {

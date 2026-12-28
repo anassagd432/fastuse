@@ -60,7 +60,12 @@ pub fn total_ram_bytes() -> Option<u64> {
 
 #[cfg(windows)]
 pub fn total_ram_bytes() -> Option<u64> {
-    None
+    let (total, _) = crate::hardware::query_memory_bytes();
+    if total > 0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
