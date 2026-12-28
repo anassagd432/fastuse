@@ -354,9 +354,20 @@ function waitLoaded(tabId, signal, limit = 15000) {
 
 async function listTabs(p = {}) {
   const [tabs, ses, st] = await Promise.all([chrome.tabs.query({}), sessionGet(), settings()]);
-  const mine = tabs.filter((tab) => allowed(tab, st, ses, scopeOf(p)));
+  const scope = scopeOf(p);
+  const mine = tabs
+    .filter((tab) => allowed(tab, st, ses, scope))
+    .sort((a, b) => (a.windowId - b.windowId) || ((a.index ?? 0) - (b.index ?? 0)));
   return {
-    tabs: mine.map((t) => ({ id: t.id, title: t.title || '', url: t.url || '', active: t.active, owned: ses.owned.includes(t.id) })),
+    tabs: mine.map((t) => ({
+      id: t.id,
+      windowId: t.windowId,
+      index: t.index ?? 0,
+      title: t.title || '',
+      url: t.url || '',
+      active: t.active,
+      owned: ses.owned.includes(t.id),
+    })),
     hidden: tabs.length - mine.length,
   };
 }
@@ -448,9 +459,55 @@ async function tabStep(s, tab, job) {
   else if (t === 'forward') await chrome.tabs.goForward(tab.id);
   else if (t === 'reload') await chrome.tabs.reload(tab.id);
   else if (t === 'switch_tab') {
-    const n = await chrome.tabs.get(Number(s.tab)).catch(() => null);
-    if (!n || !(await controllable(n, job.scope))) throw new Error('tab ' + s.tab + ' is not one the agent may use');
-    return { tab: n, msg: 'ok: switch_tab ' + n.id };
+    let targetTab = null;
+    if (s.tab !== undefined && s.tab !== null && String(s.tab).trim() !== '') {
+      targetTab = await chrome.tabs.get(Number(s.tab)).catch(() => null);
+      if (!targetTab || !(await controllable(targetTab, job.scope))) {
+        throw new Error('tab ' + s.tab + ' is not one the agent may use');
+      }
+    } else {
+      // Ordered window-aware tab selection (`tab_index: 0` = first tab, `-1` = last tab, `relative`, `title`, `window_id`).
+      const [allTabs, ses, st] = await Promise.all([chrome.tabs.query({}), sessionGet(), settings()]);
+      let pool = allTabs.filter((cand) => allowed(cand, st, ses, job.scope));
+      const targetWinId = s.window_id !== undefined && s.window_id !== null
+        ? Number(s.window_id)
+        : (tab?.windowId ?? null);
+      if (targetWinId !== null && pool.some((cand) => cand.windowId === targetWinId)) {
+        pool = pool.filter((cand) => cand.windowId === targetWinId);
+      }
+      pool.sort((a, b) => (a.windowId - b.windowId) || ((a.index ?? 0) - (b.index ?? 0)));
+      if (!pool.length) {
+        throw new Error('no controllable browser tabs available in scope ' + job.scope);
+      }
+      if (typeof s.title === 'string' && s.title.trim()) {
+        const needle = s.title.trim().toLowerCase();
+        targetTab = pool.find((c) => (c.title || '').toLowerCase().includes(needle) || (c.url || '').toLowerCase().includes(needle)) || null;
+        if (!targetTab) throw new Error('no controllable tab matches "' + s.title + '"');
+      } else if (s.tab_index !== undefined && s.tab_index !== null) {
+        const idx = Number(s.tab_index);
+        const resolvedIdx = idx < 0 ? pool.length + idx : idx;
+        if (resolvedIdx < 0 || resolvedIdx >= pool.length) {
+          throw new Error('tab_index ' + idx + ' out of range (controllable tabs in window: ' + pool.length + ')');
+        }
+        targetTab = pool[resolvedIdx];
+      } else if (typeof s.relative === 'string') {
+        const rel = s.relative.trim().toLowerCase();
+        const curPos = tab ? pool.findIndex((c) => c.id === tab.id) : 0;
+        if (rel === 'first') targetTab = pool[0];
+        else if (rel === 'last') targetTab = pool[pool.length - 1];
+        else if (rel === 'next') targetTab = pool[(Math.max(0, curPos) + 1) % pool.length];
+        else if (rel === 'previous' || rel === 'prev') targetTab = pool[(Math.max(0, curPos) - 1 + pool.length) % pool.length];
+      }
+      if (!targetTab) throw new Error('switch_tab requires tab, tab_index, relative, or title');
+    }
+    const verified = await chrome.tabs.get(targetTab.id).catch(() => null);
+    if (!verified || !(await controllable(verified, job.scope))) {
+      throw new Error('post-switch verification failed for tab ' + targetTab.id);
+    }
+    return {
+      tab: verified,
+      msg: `ok: switch_tab ${verified.id} (window=${verified.windowId} index=${verified.index ?? 0} title="${(verified.title || '').slice(0, 48)}")`,
+    };
   } else if (t === 'close_tab') {
     const ses = await sessionGet();
     if (!ses.owned.includes(tab.id)) throw new Error('only tabs the agent opened can be closed by it');

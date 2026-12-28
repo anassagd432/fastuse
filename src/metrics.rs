@@ -161,17 +161,20 @@ pub fn record(rec: &MetricRecord) {
         return;
     }
     let path = metrics_path();
+    record_to(&path, max_metrics_bytes(), rec);
+}
+
+pub fn record_to(path: &Path, max_bytes: u64, rec: &MetricRecord) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut line = to_json(rec).to_string();
     line.push('\n');
-    let max_bytes = max_metrics_bytes();
 
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
-    rotate_if_needed(&path, max_bytes);
+    rotate_if_needed(path, max_bytes);
 }
 
 fn rotate_if_needed(path: &Path, max_bytes: u64) {
@@ -623,33 +626,43 @@ mod tests {
         assert_eq!(d.p50, 30.0);
         assert_eq!(d.p95, 100.0);
 
-        let tmp =
-            std::env::temp_dir().join(format!("fastuse-metrics-test-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "fastuse-metrics-test-{}-{}.jsonl",
+            std::process::id(),
+            crate::fsutil::random_hex(4).unwrap()
+        ));
         let _ = std::fs::remove_file(&tmp);
-        std::env::set_var("FASTUSE_METRICS_PATH", &tmp);
-        record(&MetricRecord {
-            surface: "browser".into(),
-            operation: "browser_act".into(),
-            mode: "background".into(),
-            bridge_state: "warm".into(),
-            visibility: "hidden".into(),
-            outcome: "ok".into(),
-            steps: 4,
-            completion_ms: 14.5,
-            first_injected_ms: Some(3.2),
-            ..Default::default()
-        });
-        record(&MetricRecord {
-            surface: "desktop".into(),
-            operation: "act".into(),
-            mode: "foreground".into(),
-            outcome: "cancelled".into(),
-            steps: 2,
-            completion_ms: 55.0,
-            dismissal_ms: Some(12.4),
-            ..Default::default()
-        });
-        let loaded = load_records(10);
+        record_to(
+            &tmp,
+            DEFAULT_MAX_METRICS_BYTES,
+            &MetricRecord {
+                surface: "browser".into(),
+                operation: "browser_act".into(),
+                mode: "background".into(),
+                bridge_state: "warm".into(),
+                visibility: "hidden".into(),
+                outcome: "ok".into(),
+                steps: 4,
+                completion_ms: 14.5,
+                first_injected_ms: Some(3.2),
+                ..Default::default()
+            },
+        );
+        record_to(
+            &tmp,
+            DEFAULT_MAX_METRICS_BYTES,
+            &MetricRecord {
+                surface: "desktop".into(),
+                operation: "act".into(),
+                mode: "foreground".into(),
+                outcome: "cancelled".into(),
+                steps: 2,
+                completion_ms: 55.0,
+                dismissal_ms: Some(12.4),
+                ..Default::default()
+            },
+        );
+        let loaded = load_records_from(&tmp, 10);
         assert_eq!(loaded.len(), 2);
         let sum = summarize(&loaded);
         assert_eq!(sum.ok, 1);
@@ -661,7 +674,6 @@ mod tests {
         if let Some(v) = prev_dis {
             std::env::set_var("FASTUSE_DISABLE_METRICS", v);
         }
-        std::env::remove_var("FASTUSE_METRICS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -697,33 +709,33 @@ mod tests {
             crate::fsutil::random_hex(4).unwrap()
         ));
         let _ = std::fs::remove_file(&tmp);
-        std::env::set_var("FASTUSE_METRICS_PATH", &tmp);
-        std::env::set_var("FASTUSE_METRICS_MAX_BYTES", "700");
 
         for i in 1..=30u64 {
-            record(&MetricRecord {
-                ts_ms: i,
-                surface: "browser".into(),
-                operation: "act".into(),
-                steps: i as usize,
-                completion_ms: i as f64,
-                ..Default::default()
-            });
+            record_to(
+                &tmp,
+                700,
+                &MetricRecord {
+                    ts_ms: i,
+                    surface: "browser".into(),
+                    operation: "act".into(),
+                    steps: i as usize,
+                    completion_ms: i as f64,
+                    ..Default::default()
+                },
+            );
         }
         let len = std::fs::metadata(&tmp).unwrap().len();
         assert!(len <= 700, "expected rotated size <= 700, got {len}");
-        let loaded = load_records(0);
+        let loaded = load_records_from(&tmp, 0);
         assert!(!loaded.is_empty());
         assert_eq!(loaded.last().unwrap().ts_ms, 30);
         // Every remaining line must parse cleanly as JSON.
         let raw = std::fs::read_to_string(&tmp).unwrap();
         assert_eq!(raw.lines().count(), loaded.len());
 
-        std::env::remove_var("FASTUSE_METRICS_MAX_BYTES");
         if let Some(v) = prev_dis {
             std::env::set_var("FASTUSE_DISABLE_METRICS", v);
         }
-        std::env::remove_var("FASTUSE_METRICS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }
 }

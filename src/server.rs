@@ -478,6 +478,8 @@ pub struct Server {
     last_tainted: HashMap<i64, bool>,
     recorder: WorkflowRecorder,
     store: Arc<SqliteStore>,
+    memory: Arc<crate::memory::LocalMemory>,
+    checkpoints: Arc<crate::verify::CheckpointStore>,
     terminal: Arc<TerminalPool>,
     tasks: Arc<TaskRegistry>,
     policy: Arc<PolicyEngine>,
@@ -586,6 +588,25 @@ impl Server {
             }
         };
         let _ = store.recover_interrupted();
+        let data_root = crate::browser::data_dir();
+        let memory = if is_mem_store {
+            Arc::new(crate::memory::LocalMemory::open_in_memory(
+                redactor.clone(),
+            )?)
+        } else {
+            Arc::new(
+                crate::memory::LocalMemory::open(&data_root.join("memory.db"), redactor.clone())
+                    .or_else(|_| crate::memory::LocalMemory::open_in_memory(redactor.clone()))?,
+            )
+        };
+        let checkpoints = if is_mem_store {
+            Arc::new(crate::verify::CheckpointStore::open_in_memory()?)
+        } else {
+            Arc::new(
+                crate::verify::CheckpointStore::open(&data_root.join("checkpoints.db"))
+                    .or_else(|_| crate::verify::CheckpointStore::open_in_memory())?,
+            )
+        };
         let terminal = Arc::new(TerminalPool::new(redactor.clone()));
         let tasks = Arc::new(TaskRegistry::default());
         let skills = Arc::new(SkillRegistry::load_default());
@@ -603,6 +624,8 @@ impl Server {
             last_tainted: HashMap::new(),
             recorder: WorkflowRecorder::default(),
             store,
+            memory,
+            checkpoints,
             terminal,
             tasks,
             policy,
@@ -3483,6 +3506,13 @@ impl Server {
                     Err(e) => err(e),
                 }
             }
+            "memory" => {
+                stats.surface = Some("memory".into());
+                match self.handle_memory(a) {
+                    Ok(s) => text(s),
+                    Err(e) => err(e),
+                }
+            }
             other => err(format!("unknown tool '{other}'")),
         }
     }
@@ -3941,35 +3971,73 @@ impl Server {
             LocalIntent::Memory(mem_op) => match mem_op {
                 MemoryIntentOp::RememberLastHow => {
                     if self.recorder.active && !self.recorder.steps.is_empty() {
-                        let (_, path, count) = self.recorder.stop_and_save(None)?;
+                        let steps_copy = self.recorder.steps.clone();
+                        let surf = self.recorder.surface.clone();
+                        let (name, path, count) = self.recorder.stop_and_save(None)?;
+                        let _ = self.memory.compile_workflow(
+                            &name,
+                            &surf,
+                            &["remember how you did that".into()],
+                            &steps_copy,
+                            false,
+                        );
                         Ok(format!(
-                            "compiled and remembered verified workflow ({count} steps) -> {}",
+                            "compiled and remembered verified workflow '{name}' ({count} steps) -> {}",
                             path.display()
+                        ))
+                    } else if let Some(turn) = self.memory.last_turn_with_steps() {
+                        let wf = self.memory.compile_workflow(
+                            "recent_workflow",
+                            "auto",
+                            std::slice::from_ref(&turn.user_utterance),
+                            &turn.recorded_steps,
+                            false,
+                        )?;
+                        Ok(format!(
+                            "compiled workflow '{}' v{} ({} steps) into local memory",
+                            wf.name,
+                            wf.version,
+                            wf.steps.len()
                         ))
                     } else {
                         Ok("marked last verified trajectory for workflow memory".into())
                     }
                 }
-                MemoryIntentOp::RepeatYesterdayOrLast { .. } => {
-                    let names = crate::playbook::list_macro_names();
-                    if let Some(last) = names.last() {
-                        Ok(format!("ready to replay remembered workflow '{last}'"))
+                MemoryIntentOp::RepeatYesterdayOrLast { ref hint } => {
+                    if let Some(wf) = self.memory.get_latest_workflow(hint.as_deref()) {
+                        Ok(format!(
+                            "found compiled workflow '{}' v{} ({} steps, surface={})",
+                            wf.name,
+                            wf.version,
+                            wf.steps.len(),
+                            wf.surface
+                        ))
                     } else {
-                        Ok("no saved workflow found yet".into())
+                        let names = crate::playbook::list_macro_names();
+                        if let Some(last) = names.last() {
+                            Ok(format!("ready to replay remembered workflow '{last}'"))
+                        } else {
+                            Ok("no saved workflow found yet".into())
+                        }
                     }
                 }
-                MemoryIntentOp::AlwaysSaveInFolder { folder } => {
+                MemoryIntentOp::AlwaysSaveInFolder { ref folder } => {
                     let chosen = folder.clone().unwrap_or_else(|| {
                         crate::downloads::default_user_downloads_dir()
                             .display()
                             .to_string()
                     });
+                    self.memory.set_preference(
+                        "preferred_download_folder",
+                        &chosen,
+                        "user_intent",
+                        false,
+                    )?;
                     Ok(format!("saved preferred destination folder: {chosen}"))
                 }
-                MemoryIntentOp::ForgetLastWorkflow { name } => {
-                    let target = name
-                        .clone()
-                        .or_else(|| crate::playbook::list_macro_names().pop());
+                MemoryIntentOp::ForgetLastWorkflow { ref name } => {
+                    let forgotten = self.memory.forget_workflow(name.as_deref())?;
+                    let target = forgotten.or_else(|| crate::playbook::list_macro_names().pop());
                     Ok(format!("forgot workflow {:?}", target))
                 }
             },
@@ -4320,6 +4388,76 @@ impl Server {
             other => Err(format!(
                 "unknown parallel action '{other}' (expected run|decompose|status|pause|resume|cancel|stop_all)"
             )),
+        }
+    }
+
+    fn handle_memory(&self, a: &Value) -> Result<String, String> {
+        let action = arg_s(a, "action").unwrap_or("status");
+        let untrusted = a
+            .get("from_untrusted_webpage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match action {
+            "status" => {
+                Ok(serde_json::to_string_pretty(&self.memory.summary_json()).unwrap_or_default())
+            }
+            "set_preference" => {
+                let k = arg_s(a, "key").ok_or("memory set_preference requires `key`")?;
+                let v = arg_s(a, "value").ok_or("memory set_preference requires `value`")?;
+                self.memory.set_preference(k, v, "mcp_user", untrusted)?;
+                Ok(json!({"saved": true, "key": k}).to_string())
+            }
+            "get_preference" => {
+                let k = arg_s(a, "key").ok_or("memory get_preference requires `key`")?;
+                Ok(json!({"key": k, "value": self.memory.get_preference(k)}).to_string())
+            }
+            "delete_preference" => {
+                let k = arg_s(a, "key").ok_or("memory delete_preference requires `key`")?;
+                let ok = self.memory.delete_preference(k)?;
+                Ok(json!({"deleted": ok, "key": k}).to_string())
+            }
+            "compile_workflow" => {
+                let name = arg_s(a, "name").ok_or("memory compile_workflow requires `name`")?;
+                let surface = arg_s(a, "surface").unwrap_or("auto");
+                let steps = a
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .ok_or("memory compile_workflow requires `steps` array")?;
+                let triggers: Vec<String> = a
+                    .get("trigger_phrases")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let wf = self
+                    .memory
+                    .compile_workflow(name, surface, &triggers, steps, untrusted)?;
+                Ok(serde_json::to_string_pretty(&wf.to_json()).unwrap_or_default())
+            }
+            "find_workflow" => {
+                let q = arg_s(a, "query").or_else(|| arg_s(a, "name"));
+                match self.memory.get_latest_workflow(q) {
+                    Some(wf) => Ok(serde_json::to_string_pretty(&wf.to_json()).unwrap_or_default()),
+                    None => Ok(json!({"found": false}).to_string()),
+                }
+            }
+            "forget_workflow" => {
+                let forgotten = self.memory.forget_workflow(arg_s(a, "name"))?;
+                Ok(json!({"forgotten": forgotten}).to_string())
+            }
+            "checkpoint_status" => {
+                let wid =
+                    arg_s(a, "workflow_id").ok_or("checkpoint_status requires `workflow_id`")?;
+                match self.checkpoints.load(wid)? {
+                    Some(cp) => Ok(serde_json::to_string_pretty(&cp.to_json()).unwrap_or_default()),
+                    None => Ok(json!({"found": false, "workflow_id": wid}).to_string()),
+                }
+            }
+            other => Err(format!("unknown memory action '{other}'")),
         }
     }
 }

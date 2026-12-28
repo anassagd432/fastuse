@@ -545,6 +545,110 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
     return !!top && top !== el && !el.contains(top) && !top.contains(el);
   }
 
+  async function waitElementStable(el, maxMs = 140) {
+    if (!el || !el.getBoundingClientRect) return;
+    let prev = el.getBoundingClientRect();
+    const deadline = performance.now() + maxMs;
+    while (performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 14));
+      checkCancelled();
+      const cur = el.getBoundingClientRect();
+      if (Math.abs(cur.left - prev.left) <= 1.5 && Math.abs(cur.top - prev.top) <= 1.5 &&
+          Math.abs(cur.width - prev.width) <= 1.5 && Math.abs(cur.height - prev.height) <= 1.5) {
+        return;
+      }
+      prev = cur;
+    }
+  }
+
+  function tryDismissBlockingModal(targetEl) {
+    const roots = collectInteractiveRoots();
+    for (const root of roots) {
+      const dialogs = root.querySelectorAll
+        ? Array.from(root.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], .modal.show, .modal.open, [data-modal="open"]')).filter(isAlive)
+        : [];
+      for (const dlg of dialogs) {
+        if (targetEl && dlg.contains(targetEl)) continue;
+        const closeSelectors = [
+          'button[aria-label*="close" i]',
+          'button[aria-label*="dismiss" i]',
+          '[data-dismiss]',
+          '[data-testid*="close" i]',
+          '.close',
+          '.modal-close',
+        ];
+        for (const cs of closeSelectors) {
+          const btn = dlg.querySelector(cs);
+          if (btn && isAlive(btn)) {
+            btn.click();
+            return `dismissed blocking dialog via ${cs}`;
+          }
+        }
+        const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(isAlive);
+        const byTxt = btns.find((b) => /^(close|dismiss|got it|not now|cancel|skip|×|✕)$/i.test((b.innerText || b.textContent || '').trim()));
+        if (byTxt) {
+          byTxt.click();
+          return `dismissed blocking dialog button "${(byTxt.innerText || byTxt.textContent || '').trim()}"`;
+        }
+      }
+    }
+    return null;
+  }
+
+  function isScrollableAxis(el, horizontal) {
+    if (!el || el === document.documentElement || el === document.body) return false;
+    const cs = getComputedStyle(el);
+    const ov = horizontal ? cs.overflowX : cs.overflowY;
+    if (!['auto', 'scroll', 'overlay'].includes(ov)) return false;
+    return horizontal ? (el.scrollWidth > el.clientWidth + 4) : (el.scrollHeight > el.clientHeight + 4);
+  }
+
+  function findScrollableContainer(anchorEl, regionRaw, horizontal) {
+    // 1. Walk up from explicit target element to its nearest overflow-scrollable ancestor.
+    let cur = anchorEl;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.nodeType === 1 && isScrollableAxis(cur, horizontal)) return cur;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+
+    // 2. Spatial region container discovery (`left`, `sidebar`, `right`, `main`).
+    const reg = lc(regionRaw || '');
+    if (!reg || reg === 'active') return null;
+    const W = vw();
+    const roots = collectInteractiveRoots();
+    const candidates = [];
+    for (const root of roots) {
+      const all = root.querySelectorAll ? root.querySelectorAll('aside, nav, main, section, div, ul, ol, [role="navigation"], [role="complementary"], [role="main"], [role="listbox"], [role="tree"]') : [];
+      for (const el of all) {
+        if (!isAlive(el) || !isScrollableAxis(el, horizontal)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 48 || r.height < 48) continue;
+        const cxRel = (r.left + r.width * 0.5) / W;
+        const wRatio = r.width / W;
+        const tag = el.tagName;
+        const role = lc(el.getAttribute('role') || '');
+        const isSidebarLike = tag === 'ASIDE' || tag === 'NAV' || role === 'navigation' || role === 'complementary';
+        if (reg === 'left' || reg === 'sidebar') {
+          if (cxRel <= 0.46 && wRatio <= 0.68) {
+            const bonus = isSidebarLike ? 250000 : 0;
+            candidates.push({ el, score: r.width * r.height + (1 - cxRel) * 180000 + bonus });
+          }
+        } else if (reg === 'right') {
+          if (cxRel >= 0.54 && wRatio <= 0.68) {
+            candidates.push({ el, score: r.width * r.height + cxRel * 180000 });
+          }
+        } else if (reg === 'main') {
+          if (wRatio >= 0.40 || tag === 'MAIN' || role === 'main') {
+            const bonus = (tag === 'MAIN' || role === 'main') ? 300000 : 0;
+            candidates.push({ el, score: r.width * r.height + bonus });
+          }
+        }
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates.length ? candidates[0].el : null;
+  }
+
   function guardWindowTarget(el) {
     const link = el.closest('a[href], area[href]');
     const target = link?.target || (link && document.querySelector('base[target]')?.target);
@@ -720,10 +824,30 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
           const r = await waitResolve(s);
           if (!r) throw new Error('click needs a target, selector, or element_token');
           resolvedTarget = r;
+          await waitElementStable(r.el);
+          let modalNote = '';
+          if (covered(r.el) && s.auto_dismiss_modal !== false) {
+            const dismissed = tryDismissBlockingModal(r.el);
+            if (dismissed) {
+              await new Promise((res) => setTimeout(res, 40));
+              modalNote = ` (${dismissed})`;
+            }
+          }
           const note = covered(r.el) ? ' (note: another element covers it; the click was sent to the element itself)' : '';
           dispatched = true;
           await click(r.el, t === 'double_click' ? 'double' : t === 'right_click' ? 'right' : 'single', stepLabel, !!s.annotate);
-          log.push('ok: ' + t + ' ' + label(r) + note);
+          log.push('ok: ' + t + ' ' + label(r) + modalNote + note);
+        } else if (t === 'dismiss_dialog') {
+          markInjected();
+          const dismissed = tryDismissBlockingModal(null);
+          if (dismissed) {
+            dispatched = true;
+            log.push('ok: ' + dismissed);
+          } else {
+            press(document.activeElement || document.body, 'Escape');
+            dispatched = true;
+            log.push('ok: dismiss_dialog sent Escape');
+          }
         } else if (t === 'hover') {
           const r = await waitResolve(s);
           if (!r) throw new Error('hover needs a target');
@@ -797,21 +921,80 @@ export async function runSteps(steps, jobId, expectedOrigin, annotations) {
           const r = s.target || s.selector || s.element_token !== undefined || s.ref !== undefined ? await waitResolve(s) : null;
           resolvedTarget = r;
           const dir = lc(s.direction || 'down');
-          const amt = s.amount !== undefined ? Number(s.amount) : 600;
+          const rawAmt = s.amount !== undefined ? Number(s.amount) : 480;
+          const amt = rawAmt <= 20 ? rawAmt * 110 : rawAmt;
           markInjected();
           dispatched = true;
-          if (r && !s.direction) {
+          if (r && !s.direction && !s.region) {
             r.el.scrollIntoView({ block: 'center' });
             showAnnotation(r.el, stepLabel, false, !!s.annotate);
             log.push('ok: scrolled to ' + label(r));
           } else {
-            const box = r ? r.el : null;
+            const horiz = dir === 'left' || dir === 'right';
+            const box = findScrollableContainer(r ? r.el : null, s.region, horiz);
             const dx = dir === 'left' ? -amt : dir === 'right' ? amt : 0;
             const dy = dir === 'up' ? -amt : dir === 'down' ? amt : 0;
-            if (box) box.scrollBy(dx, dy);
-            else window.scrollBy(dx, dy);
-            log.push('ok: scroll ' + dir + ' ' + amt + 'px (scrollY=' + Math.round(window.scrollY) + ')');
+            if (box) {
+              showAnnotation(box, stepLabel, false, !!s.annotate);
+              const before = horiz ? box.scrollLeft : box.scrollTop;
+              box.scrollBy(dx, dy);
+              box.dispatchEvent(new Event('scroll', { bubbles: true }));
+              await new Promise((res) => setTimeout(res, 16));
+              const after = horiz ? box.scrollLeft : box.scrollTop;
+              const delta = Math.round(after - before);
+              const moved = Math.abs(delta) > 0;
+              const tagDesc = box.tagName.toLowerCase() + (box.id ? '#' + box.id : '');
+              log.push(`ok: scroll ${dir} ${amt}px [region=${s.region || 'container'} <${tagDesc}>] (scrollTop: ${Math.round(before)} -> ${Math.round(after)}, delta=${delta}, moved=${moved})`);
+            } else {
+              const before = horiz ? window.scrollX : window.scrollY;
+              window.scrollBy(dx, dy);
+              await new Promise((res) => setTimeout(res, 16));
+              const after = horiz ? window.scrollX : window.scrollY;
+              const delta = Math.round(after - before);
+              log.push(`ok: scroll ${dir} ${amt}px [window] (scrollTop: ${Math.round(before)} -> ${Math.round(after)}, delta=${delta}, moved=${Math.abs(delta) > 0})`);
+            }
           }
+        } else if (t === 'list_resources') {
+          markInjected();
+          const container = (s.selector ? findInLiveDom(null, s.selector)?.el : null) ||
+            findScrollableContainer(null, s.region || 'left', false) ||
+            document;
+          const seen = new Map();
+          const harvest = () => {
+            const links = container.querySelectorAll
+              ? Array.from(container.querySelectorAll('a[href], [data-download-url], button[data-filename]'))
+              : [];
+            for (const a of links) {
+              if (!isAlive(a)) continue;
+              const rawHref = a.getAttribute('data-download-url') || a.href || '';
+              const dlAttr = a.getAttribute('download') || a.getAttribute('data-filename') || '';
+              let fname = dlAttr.trim();
+              if (!fname && rawHref) {
+                try {
+                  const u = new URL(rawHref, location.href);
+                  fname = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+                } catch (e) { /* ignore */ }
+              }
+              const labelTxt = String(a.innerText || a.textContent || fname || '').replace(/\s+/g, ' ').trim();
+              const key = (fname || rawHref || labelTxt).toLowerCase();
+              if (!key || seen.has(key)) continue;
+              seen.set(key, { name: labelTxt, filename: fname || labelTxt, href: rawHref });
+            }
+          };
+          harvest();
+          if (container !== document && isScrollableAxis(container, false) && s.auto_scroll !== false) {
+            for (let pass = 0; pass < 8; pass++) {
+              const prev = container.scrollTop;
+              container.scrollBy(0, Math.max(240, container.clientHeight * 0.8));
+              container.dispatchEvent(new Event('scroll', { bubbles: true }));
+              await new Promise((res) => setTimeout(res, 25));
+              harvest();
+              if (Math.abs(container.scrollTop - prev) < 2) break;
+            }
+          }
+          const list = [...seen.values()];
+          extracted[String(s.save_as || 'resources')] = JSON.stringify(list);
+          log.push(`ok: list_resources found ${list.length} item(s)`);
         } else if (t === 'extract') {
           const maxChars = Math.min(Math.max(Number(s.max_chars || 600), 80), 4000);
           const clean = (x) => String(x || '').replace(/\s+/g, ' ').trim();

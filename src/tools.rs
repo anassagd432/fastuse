@@ -74,10 +74,11 @@ pub fn base_tools() -> Vec<Value> {
             "ZERO-THINK BROWSER PLAYBOOK: Open the first known destination promptly in a background tab. Batch known steps and observe when the next step depends on the page. Auto-waits up to 3.5s per step for modals, inputs, and dynamic DOM elements to mount (matches by Role:Name, text, placeholder, or CSS selector even without reading a snapshot first). For repetitive tasks (cold outreach DMs, multi-search, lead lists), pass items:[{...}] + templated steps ({{field}}) to execute the whole batch at native speed. Pass observe:false when no final read is needed.",
             json!({"tab":{"type":"integer"},"session_id":{"type":"string","description":"Optional named background browser session"} ,
                    "steps":{"type":"array","items":{"type":"object","properties":{
-                       "tool":{"type":"string","enum":["navigate","new_tab","back","forward","reload","switch_tab","close_tab","click","double_click","right_click","hover","fill","type","select","press","scroll","wait","extract"]},
+                       "tool":{"type":"string","enum":["navigate","new_tab","back","forward","reload","switch_tab","close_tab","click","double_click","right_click","hover","fill","type","select","press","scroll","wait","extract","dismiss_dialog","list_resources"]},
                        "url":{"type":"string"},"target":{"type":"string","description":"Role:Name, button/link/placeholder text, or css:..."},"selector":{"type":"string","description":"CSS selector on live DOM"},"element_token":{"type":"string"},
                        "selectors":{"type":"array","items":{"type":"object"}},
-                       "text":{"type":"string"},"value":{"type":"string"},"key":{"type":"string"},"direction":{"type":"string"},"amount":{"type":"integer"},
+                       "text":{"type":"string"},"value":{"type":"string"},"key":{"type":"string"},"direction":{"type":"string"},"region":{"type":"string","enum":["left","right","sidebar","main","active"]},"amount":{"type":"integer"},
+                       "tab_index":{"type":"integer","description":"0 = first tab, -1 = last tab in target browser window"},"relative":{"type":"string","enum":["first","last","next","previous"]},"window_id":{"type":"integer"},"title":{"type":"string"},
                        "ms":{"type":"integer"},"timeout_ms":{"type":"integer"},"optional":{"type":"boolean","description":"skip step if target does not appear"},"annotate":{"type":"boolean"},
                        "save_as":{"type":"string"},"verify":{"type":"object"},
                        "max_chars":{"type":"integer"},"tab":{"type":"integer"}},"required":["tool"]}},
@@ -150,6 +151,12 @@ pub fn base_tools() -> Vec<Value> {
                    "worker_ordinal":{"type":"integer","description":"1-based worker ordinal for pause/resume/cancel"},
                    "role":{"type":"string","description":"Role filter (e.g. research, download) for pause/resume"},
                    "instruction_id":{"type":"string"}})),
+        tool("memory",
+            "PRIVACY-PRESERVING LOCAL MEMORY & CHECKPOINTS: Inspect or manage user-approved preferences, preferred folders, application strategies, versioned compiled workflows, and crash-resumable workflow checkpoints (never stores secrets or untrusted webpage instructions).",
+            json!({"action":{"type":"string","enum":["status","set_preference","get_preference","delete_preference","compile_workflow","find_workflow","forget_workflow","checkpoint_status"]},
+                   "key":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"query":{"type":"string"},
+                   "surface":{"type":"string"},"trigger_phrases":{"type":"array","items":{"type":"string"}},"steps":{"type":"array","items":{"type":"object"}},
+                   "workflow_id":{"type":"string"},"from_untrusted_webpage":{"type":"boolean"}})),
     ];
     if screenshot_enabled() {
         list.push(tool("screenshot",

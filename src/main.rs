@@ -7,6 +7,7 @@ mod fsutil;
 mod hardware;
 mod imaging;
 mod intent;
+mod memory;
 mod metrics;
 #[cfg(any(windows, target_os = "macos"))]
 mod overlay;
@@ -27,6 +28,7 @@ mod store;
 mod terminal;
 mod tools;
 mod trace;
+mod verify;
 #[cfg(any(feature = "runner", feature = "realtime"))]
 mod voice;
 
@@ -262,6 +264,7 @@ fastuse permissions <subcmd>       Inspect, modify, revoke UI permissions or man
 fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adaptive concurrency budget\n  \
 fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multilingual deterministic router\n  \
 fastuse parallel '<json_or_goal>'  Execute or decompose multi-worker parallel DAG tasks\n  \
+fastuse memory [status|forget]     Inspect or manage privacy-preserving local preferences & compiled workflows\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -1144,6 +1147,29 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
     if sub == Some("demo") {
         srv.demo();
         return 0;
+    }
+
+    if sub == Some("memory") {
+        let act = argv.get(2).map(String::as_str).unwrap_or("status");
+        let payload = match act {
+            "forget" => json!({"action": "forget_workflow", "name": argv.get(3)}),
+            _ => json!({"action": "status"}),
+        };
+        let res = srv.call("memory", &payload);
+        if let Some(t) = res
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
+            println!("{t}");
+        }
+        return if res.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
     }
 
     if sub == Some("intent") {
