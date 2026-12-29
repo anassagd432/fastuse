@@ -2222,19 +2222,465 @@ mod ui_render {
             let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
             let (w, h, bgra) = paint_frame_to_dc(sdc, &mut st, scale, None)?;
             ReleaseDC(None, sdc);
-            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-            for chunk in bgra.as_chunks::<4>().0 {
-                rgb.push(chunk[2]);
-                rgb.push(chunk[1]);
-                rgb.push(chunk[0]);
-            }
-            let mut jpg = Vec::new();
-            let enc = jpeg_encoder::Encoder::new(&mut jpg, 94);
-            enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
-                .map_err(|e| format!("jpeg encode failed: {e}"))?;
-            std::fs::write(out_path, jpg).map_err(|e| format!("write preview failed: {e}"))?;
-            Ok(())
+            encode_bgra_jpeg(w, h, &bgra, out_path)
         }
+    }
+
+    fn encode_bgra_jpeg(
+        w: i32,
+        h: i32,
+        bgra: &[u8],
+        out_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for chunk in bgra.as_chunks::<4>().0 {
+            rgb.push(chunk[2]);
+            rgb.push(chunk[1]);
+            rgb.push(chunk[0]);
+        }
+        let mut jpg = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut jpg, 95);
+        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .map_err(|e| format!("jpeg encode failed: {e}"))?;
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(out_path, jpg).map_err(|e| format!("write jpeg failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_premul(
+        dst: &mut [u32],
+        dw: i32,
+        dh: i32,
+        src: &[u32],
+        sw: i32,
+        sh: i32,
+        ox: i32,
+        oy: i32,
+    ) {
+        for sy in 0..sh {
+            let dy = oy + sy;
+            if dy < 0 || dy >= dh {
+                continue;
+            }
+            for sx in 0..sw {
+                let dx = ox + sx;
+                if dx < 0 || dx >= dw {
+                    continue;
+                }
+                let sp = src[(sy * sw + sx) as usize];
+                let sa = ((sp >> 24) & 255) as f32 / 255.0;
+                if sa <= 0.002 {
+                    continue;
+                }
+                let sr = ((sp >> 16) & 255) as f32;
+                let sg = ((sp >> 8) & 255) as f32;
+                let sb = (sp & 255) as f32;
+                let dp = dst[(dy * dw + dx) as usize];
+                let dr = ((dp >> 16) & 255) as f32;
+                let dg = ((dp >> 8) & 255) as f32;
+                let db = (dp & 255) as f32;
+                let inv = 1.0 - sa;
+                let nr = (sr + dr * inv).round().clamp(0.0, 255.0) as u32;
+                let ng = (sg + dg * inv).round().clamp(0.0, 255.0) as u32;
+                let nb = (sb + db * inv).round().clamp(0.0, 255.0) as u32;
+                dst[(dy * dw + dx) as usize] = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
+    fn u32_canvas_to_bgra(pixels: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pixels.len() * 4);
+        for &p in pixels {
+            out.push((p & 255) as u8);
+            out.push(((p >> 8) & 255) as u8);
+            out.push(((p >> 16) & 255) as u8);
+            out.push(255);
+        }
+        out
+    }
+
+    pub fn export_visual_gallery(
+        pm: Arc<PermissionManager>,
+        out_dir: &std::path::Path,
+    ) -> Result<Vec<String>, String> {
+        use crate::companion::{render_companion_hud, render_wing_icon, CompanionViewModel};
+        use crate::overlay::{
+            render_confirm_card_bitmap, render_guide_scene, render_worker_cursor_sprite,
+            ConfirmCardSpec, GuideCue,
+        };
+        use crate::parallel::{WorkerRole, WorkerState, WorkerStatusSnapshot};
+
+        std::fs::create_dir_all(out_dir).map_err(|e| format!("create gallery dir: {e}"))?;
+        let mut written = Vec::new();
+
+        // 1. High-resolution FastUse Cobalt Wing Logo (320x320)
+        {
+            let cw = 320i32;
+            let ch = 320i32;
+            let mut canvas = vec![0xFF0A_0D14u32; (cw * ch) as usize];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let dx = (x as f32 - 160.0) / 145.0;
+                    let dy = (y as f32 - 160.0) / 145.0;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < 1.0 {
+                        let g = (1.0 - d2).powi(2) * 0.24;
+                        blend_px(&mut canvas, cw, ch, x, y, [47, 107, 255], g);
+                    }
+                }
+            }
+            let wing = render_wing_icon(224);
+            blit_premul(&mut canvas, cw, ch, &wing, 224, 224, 48, 48);
+            let p = out_dir.join("fastuse_wing_logo.jpg");
+            encode_bgra_jpeg(cw, ch, &u32_canvas_to_bgra(&canvas), &p)?;
+            written.push(p.display().to_string());
+        }
+
+        // 2 & 3. Modern Windows 11 Setup UI — Installed/Ready state & Active Download/Mic state
+        unsafe {
+            let sdc = GetDC(None);
+            let scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
+
+            let mut st_ready = ModernUiState::new(pm.clone());
+            st_ready.installed_ok = true;
+            st_ready.install_progress = 1.0;
+            st_ready.selected_mode = UiPermissionMode::AlwaysAllowUi;
+            let (w1, h1, bgra1) = paint_frame_to_dc(sdc, &mut st_ready, scale, None)?;
+            let p1 = out_dir.join("setup_ui_installed_ready.jpg");
+            encode_bgra_jpeg(w1, h1, &bgra1, &p1)?;
+            written.push(p1.display().to_string());
+
+            let mut st_dl = ModernUiState::new(pm.clone());
+            st_dl.installed_ok = false;
+            st_dl.busy_install = true;
+            st_dl.install_progress = 0.68;
+            st_dl.install_status =
+                "Downloading fastuse-windows-x86_64.zip & verifying SHA-256 checksum (68%)..."
+                    .into();
+            st_dl.mic_testing = true;
+            st_dl.mic_status = "Listening · Microphone (W8GS)".into();
+            st_dl.mic_bars = [
+                0.28, 0.45, 0.72, 0.56, 0.92, 0.84, 0.60, 0.96, 0.78, 0.88, 0.54, 0.70, 0.42, 0.62,
+                0.34, 0.24,
+            ];
+            st_dl.selected_mode = UiPermissionMode::AskEachSession;
+            st_dl.footer_note = "Downloading verified release from GitHub Releases...".into();
+            let (w2, h2, bgra2) = paint_frame_to_dc(sdc, &mut st_dl, scale, None)?;
+            let p2 = out_dir.join("setup_ui_downloading_active.jpg");
+            encode_bgra_jpeg(w2, h2, &bgra2, &p2)?;
+            written.push(p2.display().to_string());
+
+            ReleaseDC(None, sdc);
+        }
+
+        // 4 & 5. Floating Companion HUD (4 active parallel workers + First-Run Onboarding Card)
+        {
+            let vm = CompanionViewModel {
+                active_workers: vec![
+                    WorkerStatusSnapshot {
+                        worker_id: "W1".into(),
+                        ordinal: 1,
+                        node_id: "dl_1".into(),
+                        title: "Downloaded resource 1".into(),
+                        role: WorkerRole::BrowserSession,
+                        target: "tab:1".into(),
+                        color: [47, 107, 255],
+                        state: WorkerState::Succeeded,
+                        symbol: "✓",
+                        cursor: None,
+                        detail: "sha256 ok".into(),
+                        verified: true,
+                        attempts: 1,
+                        elapsed_ms: 142.0,
+                    },
+                    WorkerStatusSnapshot {
+                        worker_id: "W2".into(),
+                        ordinal: 2,
+                        node_id: "dl_2".into(),
+                        title: "Downloading resource 2".into(),
+                        role: WorkerRole::DownloadMonitor,
+                        target: "tab:2".into(),
+                        color: [16, 185, 129],
+                        state: WorkerState::Running,
+                        symbol: "↓",
+                        cursor: Some((420, 260)),
+                        detail: "74%".into(),
+                        verified: false,
+                        attempts: 1,
+                        elapsed_ms: 210.0,
+                    },
+                    WorkerStatusSnapshot {
+                        worker_id: "W3".into(),
+                        ordinal: 3,
+                        node_id: "research_docs".into(),
+                        title: "Researching documentation".into(),
+                        role: WorkerRole::Research,
+                        target: "tab:3".into(),
+                        color: [245, 158, 11],
+                        state: WorkerState::Running,
+                        symbol: "◉",
+                        cursor: Some((810, 310)),
+                        detail: "3 sources".into(),
+                        verified: false,
+                        attempts: 1,
+                        elapsed_ms: 330.0,
+                    },
+                    WorkerStatusSnapshot {
+                        worker_id: "W4".into(),
+                        ordinal: 4,
+                        node_id: "video_watch".into(),
+                        title: "Monitoring video generation".into(),
+                        role: WorkerRole::Verification,
+                        target: "tab:4".into(),
+                        color: [168, 85, 247],
+                        state: WorkerState::Paused,
+                        symbol: "⏸",
+                        cursor: Some((1050, 420)),
+                        detail: "paused".into(),
+                        verified: false,
+                        attempts: 1,
+                        elapsed_ms: 480.0,
+                    },
+                ],
+                history_workers: vec![WorkerStatusSnapshot {
+                    worker_id: "W0".into(),
+                    ordinal: 0,
+                    node_id: "prep_dir".into(),
+                    title: "Prepared course folder".into(),
+                    role: WorkerRole::FileProcessor,
+                    target: "fs".into(),
+                    color: [47, 107, 255],
+                    state: WorkerState::Succeeded,
+                    symbol: "✓",
+                    cursor: None,
+                    detail: "verified".into(),
+                    verified: true,
+                    attempts: 1,
+                    elapsed_ms: 4.2,
+                }],
+                show_history: true,
+                permission_mode: UiPermissionMode::AlwaysAllowUi,
+                voice_level: 0.78,
+                rss_mib: 44,
+                gpu_free_vram_mib: Some(7071),
+                throttled_reason: None,
+            };
+            let hud = render_companion_hud(&vm, 1.5);
+            let pad = 28i32;
+            let cw = hud.width + pad * 2;
+            let ch = hud.height + pad * 2;
+            let mut canvas = vec![0xFF0A_0D14u32; (cw * ch) as usize];
+            blit_premul(
+                &mut canvas,
+                cw,
+                ch,
+                &hud.pixels,
+                hud.width,
+                hud.height,
+                pad,
+                pad,
+            );
+            let p = out_dir.join("companion_hud_parallel_workers.jpg");
+            encode_bgra_jpeg(cw, ch, &u32_canvas_to_bgra(&canvas), &p)?;
+            written.push(p.display().to_string());
+
+            let mut vm_ob = vm;
+            vm_ob.permission_mode = UiPermissionMode::Unconfigured;
+            let ob = render_companion_hud(&vm_ob, 1.5);
+            let cw2 = ob.width + pad * 2;
+            let ch2 = ob.height + pad * 2;
+            let mut canvas2 = vec![0xFF0A_0D14u32; (cw2 * ch2) as usize];
+            blit_premul(
+                &mut canvas2,
+                cw2,
+                ch2,
+                &ob.pixels,
+                ob.width,
+                ob.height,
+                pad,
+                pad,
+            );
+            let p_ob = out_dir.join("companion_hud_first_run_onboarding.jpg");
+            encode_bgra_jpeg(cw2, ch2, &u32_canvas_to_bgra(&canvas2), &p_ob)?;
+            written.push(p_ob.display().to_string());
+        }
+
+        // 6. Desktop Overlay Composite: 4 Virtual Cursors + Guide Mode SDF Cues + Safeguard ConfirmCard
+        {
+            let cw = 960i32;
+            let ch = 480i32;
+            let mut canvas = vec![0xFF0B_0F19u32; (cw * ch) as usize];
+            for y in (16..ch).step_by(24) {
+                for x in (16..cw).step_by(24) {
+                    blend_px(&mut canvas, cw, ch, x, y, [52, 68, 96], 0.35);
+                }
+            }
+            draw_rounded_box(
+                &mut canvas,
+                cw,
+                ch,
+                [24, 24, 464, 214],
+                14.0,
+                [16, 22, 34],
+                [13, 18, 28],
+                1.0,
+                Some([38, 52, 76]),
+                1.0,
+            );
+            draw_rounded_box(
+                &mut canvas,
+                cw,
+                ch,
+                [24, 234, 464, 456],
+                14.0,
+                [16, 22, 34],
+                [13, 18, 28],
+                1.0,
+                Some([38, 52, 76]),
+                1.0,
+            );
+            draw_rounded_box(
+                &mut canvas,
+                cw,
+                ch,
+                [486, 24, 936, 456],
+                14.0,
+                [16, 22, 34],
+                [13, 18, 28],
+                1.0,
+                Some([38, 52, 76]),
+                1.0,
+            );
+
+            let cursors = [
+                ([47, 107, 255], "W1 BROWSER", 54, 72),
+                ([16, 185, 129], "W2 DOWNLOAD", 252, 72),
+                ([245, 158, 11], "W3 RESEARCH", 54, 142),
+                ([168, 85, 247], "W4 MONITOR", 252, 142),
+            ];
+            for (rgb, lbl, ox, oy) in cursors {
+                let (sw, sh, _, spx) = render_worker_cursor_sprite(1.35, rgb, lbl);
+                blit_premul(&mut canvas, cw, ch, &spx, sw, sh, ox, oy);
+            }
+
+            let guide_cues = vec![
+                GuideCue::Halo {
+                    rect: [48, 318, 218, 382],
+                    pulse: true,
+                    color: Some([47, 107, 255]),
+                },
+                GuideCue::Arrow {
+                    from: [326, 424],
+                    to: [226, 356],
+                    label: Some("CLICK".into()),
+                },
+                GuideCue::Pin {
+                    index: 1,
+                    pos: [48, 318],
+                    label: "STEP 1".into(),
+                },
+                GuideCue::Pill {
+                    pos: [272, 296],
+                    text: "GUIDE SDF".into(),
+                },
+            ];
+            if let Some(gb) = render_guide_scene(cw, ch, 1.0, &guide_cues) {
+                blit_premul(
+                    &mut canvas,
+                    cw,
+                    ch,
+                    &gb.pixels,
+                    gb.w,
+                    gb.h,
+                    gb.origin[0],
+                    gb.origin[1],
+                );
+            }
+
+            let spec = ConfirmCardSpec {
+                id: "conf-demo-01".into(),
+                title: "OVERWRITE CONFIRM".into(),
+                action_summary: "OVERWRITE REPORT.DOCX (UNTRUSTED)".into(),
+                risk: "overwrite".into(),
+                is_overwrite: true,
+                tainted_hint: true,
+                expires_ms: 30_000,
+            };
+            let (ccw, cch, _, _, ccpx) = render_confirm_card_bitmap(1.06, &spec);
+            blit_premul(&mut canvas, cw, ch, &ccpx, ccw, cch, 512, 150);
+
+            unsafe {
+                let sdc = GetDC(None);
+                let mdc = CreateCompatibleDC(Some(sdc));
+                let bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: cw,
+                        biHeight: -ch,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                if let Ok(dib) =
+                    CreateDIBSection(Some(sdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)
+                {
+                    std::ptr::copy_nonoverlapping(canvas.as_ptr(), bits as *mut u32, canvas.len());
+                    let old = SelectObject(mdc, dib.into());
+                    let fonts = FontPack::create(1.0);
+                    draw_gdi_text(
+                        mdc,
+                        fonts.card_title,
+                        [226, 232, 240],
+                        [40, 34, 448, 58],
+                        "Multi-Worker Virtual Cursors (W1 - W4)",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    draw_gdi_text(
+                        mdc,
+                        fonts.card_title,
+                        [226, 232, 240],
+                        [40, 244, 448, 268],
+                        "Guide Mode SDF Cues (Halo, Pin, Arrow, Pill)",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    draw_gdi_text(
+                        mdc,
+                        fonts.card_title,
+                        [226, 232, 240],
+                        [502, 34, 920, 58],
+                        "Safeguard ConfirmCard (Non-Activating)",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    draw_gdi_text(
+                        mdc,
+                        fonts.small,
+                        [148, 163, 184],
+                        [502, 62, 920, 124],
+                        "Never steals keyboard focus. Enforces crimson OVERWRITE badge, amber UNTRUSTED PAGE warning, and Approve/Deny hit zones even under Always Allow UI mode.",
+                        DT_LEFT | DT_WORDBREAK,
+                    );
+                    let final_bgra =
+                        std::slice::from_raw_parts(bits as *const u8, (cw * ch * 4) as usize)
+                            .to_vec();
+                    SelectObject(mdc, old);
+                    let _ = DeleteObject(dib.into());
+                    let p_ov = out_dir.join("overlay_cursors_confirm_guide.jpg");
+                    encode_bgra_jpeg(cw, ch, &final_bgra, &p_ov)?;
+                    written.push(p_ov.display().to_string());
+                }
+                let _ = DeleteDC(mdc);
+                ReleaseDC(None, sdc);
+            }
+        }
+
+        Ok(written)
     }
 
     pub fn run_window(
@@ -2409,6 +2855,23 @@ mod ui_render {
             Ok(outcome)
         }
     }
+}
+
+/// Export all rendered FastUse UI, logo, HUD, cursor, confirm-card, and Guide Mode review images.
+#[cfg(windows)]
+pub fn export_visual_gallery(
+    pm: Arc<PermissionManager>,
+    out_dir: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    ui_render::export_visual_gallery(pm, out_dir)
+}
+
+#[cfg(not(windows))]
+pub fn export_visual_gallery(
+    _pm: Arc<PermissionManager>,
+    _out_dir: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    Err("Visual gallery exporter requires Windows GDI/ClearType".into())
 }
 
 /// Launch the modern native Windows Setup, Downloader, Microphone & PC Access GUI.

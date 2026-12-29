@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0A0D14"/>
+      <stop offset="100%" stop-color="#07090F"/>
+    </linearGradient>
+    <linearGradient id="cobalt" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2F6BFF"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="emerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="520" rx="16" fill="url(#bg)"/>
+  <rect x="0.5" y="0.5" width="959" height="519" rx="16" fill="none" stroke="#1E293B"/>
+
+  <!-- Header -->
+  <text x="32" y="44" fill="#F8FAFC" font-size="22" font-weight="700">FastUse v0.2 — Architecture, Harness &amp; Verified Windows 11 Benchmarks</text>
+  <text x="32" y="68" fill="#94A3B8" font-size="13">Ryzen 7 5700G (16T) · 32 GB RAM · RTX 3070 8 GB (NVML) · 20/20 Acceptance + 8/8 Live Brave V8 + 30-Min Continuous Soak</text>
+
+  <!-- Card 1: 4-Layer Latency Pipeline -->
+  <rect x="32" y="92" width="440" height="200" rx="12" fill="#111622" stroke="#1E293B"/>
+  <text x="52" y="122" fill="#F8FAFC" font-size="15" font-weight="600">4-Layer Execution Latency (p50 Measured)</text>
+
+  <text x="52" y="152" fill="#CBD5E1" font-size="12">Layer 1 · Multilingual Intent Parse (&lt;30 ms target)</text>
+  <rect x="52" y="160" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="52" y="160" width="14" height="8" rx="4" fill="url(#emerald)"/>
+  <text x="432" y="152" text-anchor="end" fill="#34D399" font-size="12" font-weight="600">0.008 ms</text>
+
+  <text x="52" y="190" fill="#CBD5E1" font-size="12">Layer 2 · Cached UIA Window State (&lt;30 ms target)</text>
+  <rect x="52" y="198" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="52" y="198" width="22" height="8" rx="4" fill="url(#emerald)"/>
+  <text x="432" y="190" text-anchor="end" fill="#34D399" font-size="12" font-weight="600">0.529 ms</text>
+
+  <text x="52" y="228" fill="#CBD5E1" font-size="12">Layer 2 · Browser Semantic Dispatch (&lt;100 ms target)</text>
+  <rect x="52" y="236" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="52" y="236" width="34" height="8" rx="4" fill="url(#cobalt)"/>
+  <text x="432" y="228" text-anchor="end" fill="#60A5FA" font-size="12" font-weight="600">1.029 ms</text>
+
+  <text x="52" y="266" fill="#CBD5E1" font-size="12">Layer 4 · Local Ollama RTX 3070 Warm (qwen2.5:1.5b)</text>
+  <rect x="52" y="274" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="52" y="274" width="160" height="8" rx="4" fill="#A855F7"/>
+  <text x="432" y="266" text-anchor="end" fill="#C084FC" font-size="12" font-weight="600">63.2 ms (231 tok/s)</text>
+
+  <!-- Card 2: Parallel Multi-Worker Scaling & Control -->
+  <rect x="488" y="92" width="440" height="200" rx="12" fill="#111622" stroke="#1E293B"/>
+  <text x="508" y="122" fill="#F8FAFC" font-size="15" font-weight="600">Parallel Multi-Worker DAG &amp; Control Responsiveness</text>
+
+  <text x="508" y="152" fill="#CBD5E1" font-size="12">4-Worker Concurrent DAG Speedup (target &gt;= 3.0x)</text>
+  <rect x="508" y="160" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="508" y="160" width="190" height="8" rx="4" fill="url(#cobalt)"/>
+  <text x="888" y="152" text-anchor="end" fill="#60A5FA" font-size="12" font-weight="600">3.99x</text>
+
+  <text x="508" y="190" fill="#CBD5E1" font-size="12">8-Worker Concurrent DAG Speedup (near-linear)</text>
+  <rect x="508" y="198" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="508" y="198" width="378" height="8" rx="4" fill="url(#emerald)"/>
+  <text x="888" y="190" text-anchor="end" fill="#34D399" font-size="12" font-weight="600">7.98x</text>
+
+  <text x="508" y="228" fill="#CBD5E1" font-size="12">Emergency Stop Dispatch stop_all (&lt;50 ms target)</text>
+  <rect x="508" y="236" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="508" y="236" width="16" height="8" rx="4" fill="#EF4444"/>
+  <text x="888" y="228" text-anchor="end" fill="#F87171" font-size="12" font-weight="600">0.515 ms</text>
+
+  <text x="508" y="266" fill="#CBD5E1" font-size="12">Mid-Speech User Interruption (&lt;100 ms target)</text>
+  <rect x="508" y="274" width="380" height="8" rx="4" fill="#1C2536"/>
+  <rect x="508" y="274" width="64" height="8" rx="4" fill="#F59E0B"/>
+  <text x="888" y="266" text-anchor="end" fill="#FBBF24" font-size="12" font-weight="600">16.40 ms</text>
+
+  <!-- Card 3: 30-Minute Continuous Soak & Resource Footprint -->
+  <rect x="32" y="308" width="896" height="180" rx="12" fill="#111622" stroke="#1E293B"/>
+  <text x="52" y="338" fill="#F8FAFC" font-size="15" font-weight="600">30-Minute Continuous Soak, Test Harness &amp; Footprint Gates</text>
+
+  <!-- 4 Metric Tiles -->
+  <rect x="52" y="356" width="202" height="112" rx="10" fill="#0B0F18" stroke="#1E293B"/>
+  <text x="68" y="382" fill="#94A3B8" font-size="11" font-weight="600">30-MIN SOAK (1,800 s)</text>
+  <text x="68" y="416" fill="#34D399" font-size="24" font-weight="700">72,879 calls</text>
+  <text x="68" y="440" fill="#CBD5E1" font-size="12">24,293 cycles · 0 errors</text>
+  <text x="68" y="457" fill="#64748B" font-size="11">RSS 40.6 -&gt; 53.0 MiB (&lt;150)</text>
+
+  <rect x="270" y="356" width="202" height="112" rx="10" fill="#0B0F18" stroke="#1E293B"/>
+  <text x="286" y="382" fill="#94A3B8" font-size="11" font-weight="600">ACCEPTANCE + BRAVE V8</text>
+  <text x="286" y="416" fill="#60A5FA" font-size="24" font-weight="700">20/20 &amp; 8/8</text>
+  <text x="286" y="440" fill="#CBD5E1" font-size="12">100% deterministic pass</text>
+  <text x="286" y="457" fill="#64748B" font-size="11">0 focus conflicts · 0 replays</text>
+
+  <rect x="488" y="356" width="202" height="112" rx="10" fill="#0B0F18" stroke="#1E293B"/>
+  <text x="504" y="382" fill="#94A3B8" font-size="11" font-weight="600">RUST UNIT &amp; DSP TESTS</text>
+  <text x="504" y="416" fill="#F8FAFC" font-size="24" font-weight="700">138 / 138</text>
+  <text x="504" y="440" fill="#CBD5E1" font-size="12">110 minimal · 0 warnings</text>
+  <text x="504" y="457" fill="#64748B" font-size="11">DXGI · WinRT OCR · NLMS AEC</text>
+
+  <rect x="706" y="356" width="202" height="112" rx="10" fill="#0B0F18" stroke="#1E293B"/>
+  <text x="722" y="382" fill="#94A3B8" font-size="11" font-weight="600">RELEASE BINARY SIZE</text>
+  <text x="722" y="416" fill="#34D399" font-size="24" font-weight="700">4.11 / 6.20</text>
+  <text x="722" y="440" fill="#CBD5E1" font-size="12">MiB stripped (min / full)</text>
+  <text x="722" y="457" fill="#64748B" font-size="11">src/platform/mac/* untouched</text>
+</svg>

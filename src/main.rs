@@ -1071,6 +1071,7 @@ fn main() {
     if argv.get(1).map(|s| s.as_str()) == Some("setup-ui") {
         let mut dur_ms: Option<u64> = None;
         let mut preview: Option<PathBuf> = None;
+        let mut gallery: Option<PathBuf> = None;
         let mut i = 2usize;
         while i < argv.len() {
             match argv[i].as_str() {
@@ -1082,14 +1083,32 @@ fn main() {
                     i += 1;
                     preview = argv.get(i).map(PathBuf::from);
                 }
+                "--export-gallery" => {
+                    i += 1;
+                    gallery = argv.get(i).map(PathBuf::from);
+                }
                 _ => {}
             }
             i += 1;
         }
+        let pm = Arc::new(permissions::PermissionManager::load_default());
+        if let Some(dir) = gallery {
+            match setup_ui::export_visual_gallery(pm, &dir) {
+                Ok(files) => {
+                    for f in files {
+                        println!("{f}");
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("fastuse setup-ui --export-gallery: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if dur_ms.is_none() && preview.is_none() {
             setup_ui::detach_explorer_console();
         }
-        let pm = Arc::new(permissions::PermissionManager::load_default());
         match setup_ui::run_windows_setup_wizard(pm.clone(), dur_ms, preview.as_deref()) {
             Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {
                 let tasks = Arc::new(control::TaskRegistry::default());
