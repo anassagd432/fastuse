@@ -1,5 +1,6 @@
 mod brain;
 mod browser;
+mod companion;
 mod control;
 mod coordinator;
 mod downloads;
@@ -265,6 +266,9 @@ fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adapti
 fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multilingual deterministic router\n  \
 fastuse parallel '<json_or_goal>'  Execute or decompose multi-worker parallel DAG tasks\n  \
 fastuse memory [status|forget]     Inspect or manage privacy-preserving local preferences & compiled workflows\n  \
+fastuse companion [flags]          Launch floating Win32 HUD, System Tray & Ctrl+Alt+Shift+X stop hotkey\n      \
+--snapshot                     Print headless JSON view-model & HUD geometry snapshot\n      \
+--duration-ms <ms>             Auto-exit HUD after <ms> milliseconds\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -1298,6 +1302,51 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             1
         } else {
             0
+        };
+    }
+
+    if sub == Some("companion") {
+        let mut snapshot = false;
+        let mut show_history = false;
+        let mut duration_ms: Option<u64> = None;
+        let mut idx = 2usize;
+        while idx < argv.len() {
+            match argv[idx].as_str() {
+                "--snapshot" => snapshot = true,
+                "--history" => show_history = true,
+                "--duration-ms" => {
+                    idx += 1;
+                    duration_ms = argv.get(idx).and_then(|s| s.parse::<u64>().ok());
+                }
+                other => {
+                    eprintln!("fastuse companion: unknown option '{other}'");
+                    return 2;
+                }
+            }
+            idx += 1;
+        }
+        if snapshot {
+            let vm = companion::CompanionViewModel::capture(&srv.permissions(), show_history);
+            let hud = companion::render_companion_hud(&vm, 1.0);
+            let out = json!({
+                "view_model": vm.to_json(),
+                "hud_width": hud.width,
+                "hud_height": hud.height,
+                "hit_zone_count": hud.hit_zones.len(),
+                "emergency_hotkey": "Ctrl+Alt+Shift+X",
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+            );
+            return 0;
+        }
+        return match companion::run_windows_companion(srv.tasks(), srv.permissions(), duration_ms) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("fastuse companion: {e}");
+                1
+            }
         };
     }
 

@@ -669,6 +669,9 @@ pub fn run_live_session(
             let n = audio.read_chunk(&mut mic_buf);
             if n > 0 && mode != SessionMode::Paused {
                 let pcm = &mic_buf[..n];
+                let sum_sq: f64 = pcm.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+                let rms = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
+                crate::companion::set_voice_activity_level((rms * 4.5).clamp(0.0, 1.0));
                 let playing = audio.is_playing();
                 let v_evs = vad.process_samples(pcm, playing);
                 if v_evs.contains(&VadEvent::SpeechStart) && playing {
