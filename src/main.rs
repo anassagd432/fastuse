@@ -1066,17 +1066,7 @@ fn main() {
         return;
     }
     if setup_ui::launched_from_explorer(&argv) {
-        setup_ui::detach_explorer_console();
-        let pm = Arc::new(permissions::PermissionManager::load_default());
-        match setup_ui::run_windows_setup_wizard(pm.clone(), None) {
-            Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {
-                let tasks = Arc::new(control::TaskRegistry::default());
-                let code = companion::run_windows_companion(tasks, pm, None).unwrap_or(0);
-                std::process::exit(code);
-            }
-            Ok(setup_ui::SetupWizardOutcome::CloseOnly) => std::process::exit(0),
-            Err(_) => std::process::exit(1),
-        }
+        setup_ui::spawn_detached_setup_ui_or_run_inline();
     }
     if argv.get(1).map(|s| s.as_str()) == Some("setup-ui") {
         let mut dur_ms: Option<u64> = None;
@@ -1087,6 +1077,9 @@ fn main() {
                 dur_ms = argv.get(i).and_then(|s| s.parse::<u64>().ok());
             }
             i += 1;
+        }
+        if dur_ms.is_none() {
+            setup_ui::detach_explorer_console();
         }
         let pm = Arc::new(permissions::PermissionManager::load_default());
         match setup_ui::run_windows_setup_wizard(pm.clone(), dur_ms) {

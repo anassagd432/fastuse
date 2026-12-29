@@ -207,6 +207,7 @@ try {
             $sc = $ws.CreateShortcut($lnk)
             $sc.TargetPath = $exe
             $sc.Arguments = "setup-ui"
+            $sc.WindowStyle = 7
             $sc.WorkingDirectory = $dir
             $sc.Description = "FastUse Setup, Microphone & Parallel Computer-Use Companion"
             $sc.Save()

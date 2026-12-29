@@ -139,39 +139,17 @@ pub fn probe_windows_microphone() -> MicProbeResult {
     }
 }
 
-/// Detect whether `fastuse.exe` was double-clicked from Windows Explorer (no args, console stdin,
-/// and owns its own freshly created console window) vs invoked by an MCP host over stdio pipes.
+/// Detect whether `fastuse.exe` was launched interactively with no arguments (Windows Explorer
+/// double-click, Start Menu shortcut, or bare terminal launch) rather than by an MCP host over
+/// stdio pipes (`Antigravity`, `Claude`, `Codex`, `Cursor`, test harnesses).
+///
+/// Uses `IsTerminal` (`GetConsoleMode(STD_INPUT_HANDLE)` on Windows), which works identically on
+/// both Windows 11 Windows Terminal (`OpenConsole.exe`) and legacy `conhost.exe`, while always
+/// returning `false` for piped MCP stdio transports.
 #[cfg(windows)]
 pub fn launched_from_explorer(argv: &[String]) -> bool {
-    if argv.len() != 1 {
-        return false;
-    }
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
-        fn GetFileType(h_file: *mut c_void) -> u32;
-        fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
-    }
-
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const FILE_TYPE_CHAR: u32 = 0x0002;
-
-    unsafe {
-        let h_in = GetStdHandle(STD_INPUT_HANDLE);
-        if h_in.is_null() || h_in as isize == -1 {
-            return false;
-        }
-        // MCP hosts (Antigravity, Claude Desktop, Codex, Cursor, Python tests) attach stdin as a PIPE.
-        if GetFileType(h_in) != FILE_TYPE_CHAR {
-            return false;
-        }
-        let mut pids = [0u32; 4];
-        let count = GetConsoleProcessList(pids.as_mut_ptr(), 4);
-        // count == 1 means Windows spawned a dedicated console exclusively for this double-clicked EXE.
-        count <= 1
-    }
+    use std::io::IsTerminal;
+    argv.len() == 1 && std::io::stdin().is_terminal()
 }
 
 #[cfg(not(windows))]
@@ -179,7 +157,43 @@ pub fn launched_from_explorer(_argv: &[String]) -> bool {
     false
 }
 
-/// Hide and detach the empty console window when double-clicked from Windows Explorer.
+/// Re-spawn `fastuse.exe setup-ui` as a detached GUI process (`CREATE_NO_WINDOW`) and exit the
+/// console process immediately so Windows 11 Windows Terminal / conhost auto-closes its tab.
+#[cfg(windows)]
+pub fn spawn_detached_setup_ui_or_run_inline() -> ! {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    if let Ok(exe) = std::env::current_exe() {
+        if std::process::Command::new(exe)
+            .arg("setup-ui")
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .is_ok()
+        {
+            std::process::exit(0);
+        }
+    }
+    detach_explorer_console();
+    let pm = Arc::new(PermissionManager::load_default());
+    match run_windows_setup_wizard(pm.clone(), None) {
+        Ok(SetupWizardOutcome::LaunchCompanion) => {
+            let tasks = Arc::new(crate::control::TaskRegistry::default());
+            let code = crate::companion::run_windows_companion(tasks, pm, None).unwrap_or(0);
+            std::process::exit(code);
+        }
+        Ok(SetupWizardOutcome::CloseOnly) => std::process::exit(0),
+        Err(_) => std::process::exit(1),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn spawn_detached_setup_ui_or_run_inline() -> ! {
+    std::process::exit(0)
+}
+
+/// Hide and detach the empty console window when running inline GUI mode.
 #[cfg(windows)]
 pub fn detach_explorer_console() {
     use std::ffi::c_void;
