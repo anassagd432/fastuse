@@ -902,6 +902,7 @@ pub fn run_windows_companion(
     const IDM_PERM_SESSION: usize = 1004;
     const IDM_PERM_ALWAYS: usize = 1005;
     const IDM_PERM_REVOKE: usize = 1006;
+    const IDM_OPEN_SETUP: usize = 1007;
     const IDM_QUIT: usize = 1009;
 
     #[repr(C)]
@@ -1094,6 +1095,13 @@ pub fn run_windows_companion(
                             w!("Revoke UI Permissions"),
                         );
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            IDM_OPEN_SETUP,
+                            w!("Open Setup, Mic && Permissions Wizard..."),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                         let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Quit Companion"));
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
@@ -1146,6 +1154,13 @@ pub fn run_windows_companion(
                                     }
                                     IDM_PERM_REVOKE => {
                                         let _ = ctx.pm.revoke_all();
+                                    }
+                                    IDM_OPEN_SETUP => {
+                                        if let Ok(exe) = std::env::current_exe() {
+                                            let _ = std::process::Command::new(exe)
+                                                .arg("setup-ui")
+                                                .spawn();
+                                        }
                                     }
                                     IDM_QUIT => {
                                         ctx.quit = true;

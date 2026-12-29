@@ -199,6 +199,23 @@ try {
 
     Add-UserPathEntry -TargetDir $dir
 
+    if (-not $SkipPath) {
+        try {
+            $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+            $lnk = Join-Path $smDir "FastUse.lnk"
+            $ws = New-Object -ComObject WScript.Shell
+            $sc = $ws.CreateShortcut($lnk)
+            $sc.TargetPath = $exe
+            $sc.Arguments = "setup-ui"
+            $sc.WorkingDirectory = $dir
+            $sc.Description = "FastUse Setup, Microphone & Parallel Computer-Use Companion"
+            $sc.Save()
+            Write-Host "==> created Start Menu shortcut: $lnk"
+        } catch {
+            Write-Warning "Start Menu shortcut warning: $_"
+        }
+    }
+
     & $exe --version
     if ($PermissionMode -ne "") {
         & $exe onboarding --mode $PermissionMode | Out-Host

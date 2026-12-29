@@ -24,6 +24,7 @@ mod redact;
 mod runner;
 mod server;
 mod setup;
+mod setup_ui;
 mod state_guard;
 mod store;
 mod terminal;
@@ -267,8 +268,10 @@ fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multil
 fastuse parallel '<json_or_goal>'  Execute or decompose multi-worker parallel DAG tasks\n  \
 fastuse memory [status|forget]     Inspect or manage privacy-preserving local preferences & compiled workflows\n  \
 fastuse companion [flags]          Launch floating Win32 HUD, System Tray & Ctrl+Alt+Shift+X stop hotkey\n      \
+--setup                        Open interactive Setup, Microphone & PC Control GUI Wizard first\n      \
 --snapshot                     Print headless JSON view-model & HUD geometry snapshot\n      \
 --duration-ms <ms>             Auto-exit HUD after <ms> milliseconds\n  \
+fastuse setup-ui                   Open interactive Windows Setup, Microphone & PC Access Wizard\n  \
 fastuse doctor                     Check OS automation, overlay, and browser bridge health\n  \
 fastuse browser-install            Unpack extension & register native messaging host\n  \
 fastuse extension-path             Print unpacked browser extension folder path\n  \
@@ -1062,6 +1065,43 @@ fn main() {
         }
         return;
     }
+    if setup_ui::launched_from_explorer(&argv) {
+        setup_ui::detach_explorer_console();
+        let pm = Arc::new(permissions::PermissionManager::load_default());
+        match setup_ui::run_windows_setup_wizard(pm.clone(), None) {
+            Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {
+                let tasks = Arc::new(control::TaskRegistry::default());
+                let code = companion::run_windows_companion(tasks, pm, None).unwrap_or(0);
+                std::process::exit(code);
+            }
+            Ok(setup_ui::SetupWizardOutcome::CloseOnly) => std::process::exit(0),
+            Err(_) => std::process::exit(1),
+        }
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("setup-ui") {
+        let mut dur_ms: Option<u64> = None;
+        let mut i = 2usize;
+        while i < argv.len() {
+            if argv[i] == "--duration-ms" {
+                i += 1;
+                dur_ms = argv.get(i).and_then(|s| s.parse::<u64>().ok());
+            }
+            i += 1;
+        }
+        let pm = Arc::new(permissions::PermissionManager::load_default());
+        match setup_ui::run_windows_setup_wizard(pm.clone(), dur_ms) {
+            Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {
+                let tasks = Arc::new(control::TaskRegistry::default());
+                let code = companion::run_windows_companion(tasks, pm, dur_ms).unwrap_or(0);
+                std::process::exit(code);
+            }
+            Ok(setup_ui::SetupWizardOutcome::CloseOnly) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("fastuse setup-ui: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     std::process::exit(platform::run_app(app));
 }
 
@@ -1308,12 +1348,14 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
     if sub == Some("companion") {
         let mut snapshot = false;
         let mut show_history = false;
+        let mut open_setup = false;
         let mut duration_ms: Option<u64> = None;
         let mut idx = 2usize;
         while idx < argv.len() {
             match argv[idx].as_str() {
                 "--snapshot" => snapshot = true,
                 "--history" => show_history = true,
+                "--setup" => open_setup = true,
                 "--duration-ms" => {
                     idx += 1;
                     duration_ms = argv.get(idx).and_then(|s| s.parse::<u64>().ok());
@@ -1324,6 +1366,16 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                 }
             }
             idx += 1;
+        }
+        if open_setup {
+            match setup_ui::run_windows_setup_wizard(srv.permissions(), duration_ms) {
+                Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {}
+                Ok(setup_ui::SetupWizardOutcome::CloseOnly) => return 0,
+                Err(e) => {
+                    eprintln!("fastuse companion --setup: {e}");
+                    return 1;
+                }
+            }
         }
         if snapshot {
             let vm = companion::CompanionViewModel::capture(&srv.permissions(), show_history);
