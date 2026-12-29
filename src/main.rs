@@ -1070,19 +1070,27 @@ fn main() {
     }
     if argv.get(1).map(|s| s.as_str()) == Some("setup-ui") {
         let mut dur_ms: Option<u64> = None;
+        let mut preview: Option<PathBuf> = None;
         let mut i = 2usize;
         while i < argv.len() {
-            if argv[i] == "--duration-ms" {
-                i += 1;
-                dur_ms = argv.get(i).and_then(|s| s.parse::<u64>().ok());
+            match argv[i].as_str() {
+                "--duration-ms" => {
+                    i += 1;
+                    dur_ms = argv.get(i).and_then(|s| s.parse::<u64>().ok());
+                }
+                "--preview" => {
+                    i += 1;
+                    preview = argv.get(i).map(PathBuf::from);
+                }
+                _ => {}
             }
             i += 1;
         }
-        if dur_ms.is_none() {
+        if dur_ms.is_none() && preview.is_none() {
             setup_ui::detach_explorer_console();
         }
         let pm = Arc::new(permissions::PermissionManager::load_default());
-        match setup_ui::run_windows_setup_wizard(pm.clone(), dur_ms) {
+        match setup_ui::run_windows_setup_wizard(pm.clone(), dur_ms, preview.as_deref()) {
             Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {
                 let tasks = Arc::new(control::TaskRegistry::default());
                 let code = companion::run_windows_companion(tasks, pm, dur_ms).unwrap_or(0);
@@ -1361,7 +1369,7 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
             idx += 1;
         }
         if open_setup {
-            match setup_ui::run_windows_setup_wizard(srv.permissions(), duration_ms) {
+            match setup_ui::run_windows_setup_wizard(srv.permissions(), duration_ms, None) {
                 Ok(setup_ui::SetupWizardOutcome::LaunchCompanion) => {}
                 Ok(setup_ui::SetupWizardOutcome::CloseOnly) => return 0,
                 Err(e) => {
