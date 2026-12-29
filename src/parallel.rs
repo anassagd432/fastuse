@@ -1484,7 +1484,8 @@ mod tests {
             recommended_llm_ctx: 8192,
             throttled_reason: None,
             active_heavy_apps: Vec::new(),
-        });
+        })
+        .with_dashboard(Arc::new(ParallelDashboard::default()));
 
         let summary = sched
             .execute_dag(&graph, None, |node, _handle, deps| {

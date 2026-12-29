@@ -37,10 +37,12 @@ fn unsupported() -> io::Error {
 
 #[cfg(windows)]
 mod win {
+    use std::collections::VecDeque;
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -56,18 +58,21 @@ mod win {
     };
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     pub type Stream = File;
 
+    const PREWARMED_PIPE_INSTANCES: usize = 8;
+    const ERROR_PIPE_BUSY_CODE: i32 = 231;
+
     pub struct Listener {
         name: Vec<u16>,
         sd: isize,
-        /// the next free pipe instance (created ahead so clients never find the pipe missing)
-        pending: Mutex<isize>,
+        /// Pre-warmed pool of ready pipe instances so 8+ parallel workers never hit `ERROR_PIPE_BUSY`.
+        pending: Mutex<VecDeque<isize>>,
     }
 
     unsafe fn make_instance(name: &[u16], sd: isize) -> io::Result<isize> {
@@ -148,23 +153,43 @@ mod win {
                 .map_err(|e| io::Error::other(e.to_string()))?;
             }
             let sd = psd.0 as isize;
-            let first = unsafe { make_instance(&name, sd)? };
+            let mut pool = VecDeque::with_capacity(PREWARMED_PIPE_INSTANCES);
+            for _ in 0..PREWARMED_PIPE_INSTANCES {
+                pool.push_back(unsafe { make_instance(&name, sd)? });
+            }
             Ok(Listener {
                 name,
                 sd,
-                pending: Mutex::new(first),
+                pending: Mutex::new(pool),
             })
         }
 
         pub fn accept(&self) -> io::Result<Stream> {
-            let h = *self.pending.lock().unwrap();
+            let h = {
+                let mut g = self.pending.lock().unwrap();
+                let popped = match g.pop_front() {
+                    Some(existing) => existing,
+                    None => unsafe { make_instance(&self.name, self.sd)? },
+                };
+                // Immediately replenish before blocking in ConnectNamedPipe so concurrent workers
+                // always find pre-created pipe instances waiting in the kernel.
+                while g.len() < PREWARMED_PIPE_INSTANCES {
+                    if let Ok(fresh) = unsafe { make_instance(&self.name, self.sd) } {
+                        g.push_back(fresh);
+                    } else {
+                        break;
+                    }
+                }
+                popped
+            };
             unsafe {
                 let handle = HANDLE(h as *mut std::ffi::c_void);
                 if ConnectNamedPipe(handle, None).is_err() && GetLastError() != ERROR_PIPE_CONNECTED
                 {
-                    return Err(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    let _ = CloseHandle(handle);
+                    return Err(err);
                 }
-                *self.pending.lock().unwrap() = make_instance(&self.name, self.sd)?;
                 Ok(File::from_raw_handle(h as RawHandle))
             }
         }
@@ -173,13 +198,34 @@ mod win {
     impl Drop for Listener {
         fn drop(&mut self) {
             unsafe {
+                if let Ok(mut g) = self.pending.lock() {
+                    while let Some(h) = g.pop_front() {
+                        let _ = CloseHandle(HANDLE(h as *mut std::ffi::c_void));
+                    }
+                }
                 let _ = LocalFree(Some(HLOCAL(self.sd as *mut std::ffi::c_void)));
             }
         }
     }
 
     pub fn connect(name: &str) -> io::Result<Stream> {
-        OpenOptions::new().read(true).write(true).open(name)
+        let deadline = Instant::now() + Duration::from_millis(600);
+        let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        loop {
+            match OpenOptions::new().read(true).write(true).open(name) {
+                Ok(f) => return Ok(f),
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY_CODE)
+                        && Instant::now() < deadline =>
+                {
+                    unsafe {
+                        let _ = WaitNamedPipeW(PCWSTR(name_w.as_ptr()), 25);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -220,5 +266,59 @@ mod unix {
 
     pub fn connect(name: &str) -> io::Result<Stream> {
         UnixStream::connect(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_clients_connect_without_pipe_busy_race() {
+        let ep = format!(
+            "{}-test-{}",
+            endpoint_name(std::process::id()),
+            crate::fsutil::random_hex(4).unwrap()
+        );
+        let listener = Arc::new(Listener::bind(&ep).expect("bind ipc listener"));
+        let clients = 12usize;
+        let l_srv = listener.clone();
+        let srv_thread = std::thread::spawn(move || {
+            for _ in 0..clients {
+                let mut stream = l_srv.accept().expect("accept client");
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut rd = BufReader::new(&stream);
+                    rd.read_line(&mut line).expect("read req");
+                    stream
+                        .write_all(format!("ack:{line}").as_bytes())
+                        .expect("write ack");
+                });
+            }
+        });
+
+        let barrier = Arc::new(Barrier::new(clients));
+        let mut handles = Vec::with_capacity(clients);
+        for idx in 0..clients {
+            let b = barrier.clone();
+            let ep_c = ep.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut s = connect(&ep_c).expect("concurrent ipc connect must succeed");
+                s.write_all(format!("worker-{idx}\n").as_bytes())
+                    .expect("client write");
+                let mut reply = String::new();
+                BufReader::new(&s)
+                    .read_line(&mut reply)
+                    .expect("client read");
+                assert_eq!(reply.trim(), format!("ack:worker-{idx}"));
+            }));
+        }
+        for h in handles {
+            h.join().expect("client thread panicked");
+        }
+        srv_thread.join().expect("server thread panicked");
     }
 }

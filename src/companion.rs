@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::control::TaskRegistry;
 use crate::hardware::{self, HardwareProfile};
-use crate::parallel::{global_dashboard, WorkerStatusSnapshot};
+use crate::parallel::{global_dashboard, ParallelDashboard, WorkerStatusSnapshot};
 use crate::permissions::{PermissionManager, UiPermissionMode};
 
 static VOICE_LEVEL_MILLI: AtomicU32 = AtomicU32::new(0);
@@ -657,7 +657,16 @@ pub fn apply_hud_action(
     pm: &PermissionManager,
     show_history: &mut bool,
 ) -> String {
-    let dash = global_dashboard();
+    apply_hud_action_on_dashboard(action, global_dashboard(), tasks, pm, show_history)
+}
+
+pub fn apply_hud_action_on_dashboard(
+    action: &HudAction,
+    dash: &ParallelDashboard,
+    tasks: &TaskRegistry,
+    pm: &PermissionManager,
+    show_history: &mut bool,
+) -> String {
     match action {
         HudAction::PauseAll => {
             let n = dash.pause_all();
@@ -1273,9 +1282,10 @@ mod tests {
 
         let pm = PermissionManager::in_memory(UiPermissionMode::AlwaysAllowUi);
         let tasks = TaskRegistry::default();
+        let dash = ParallelDashboard::default();
         let mut hist = false;
         let t0 = Instant::now();
-        let msg = apply_hud_action(&HudAction::StopAll, &tasks, &pm, &mut hist);
+        let msg = apply_hud_action_on_dashboard(&HudAction::StopAll, &dash, &tasks, &pm, &mut hist);
         assert!(
             t0.elapsed().as_millis() < 50,
             "emergency stop must be < 50 ms"

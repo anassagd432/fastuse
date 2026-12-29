@@ -291,16 +291,22 @@ fn hosts() -> Vec<HostInfo> {
     v
 }
 
+fn is_transient_pipe_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(231) || err.kind() == std::io::ErrorKind::WouldBlock
+}
+
 /// Prune stale host files whose IPC endpoint is no longer listening, returning `(live, stale_pruned)`.
 fn live_hosts_with_pruned() -> (Vec<HostInfo>, usize) {
     let mut live = Vec::new();
     let mut pruned = 0usize;
     for h in hosts() {
-        if ipc::connect(&h.endpoint).is_ok() {
-            live.push(h);
-        } else {
-            let _ = std::fs::remove_file(&h.path);
-            pruned += 1;
+        match ipc::connect(&h.endpoint) {
+            Ok(_) => live.push(h),
+            Err(e) if is_transient_pipe_busy(&e) => live.push(h),
+            Err(_) => {
+                let _ = std::fs::remove_file(&h.path);
+                pruned += 1;
+            }
         }
     }
     (live, pruned)
@@ -365,6 +371,9 @@ fn call_raw_stream(
         }
         let stream = match ipc::connect(&h.endpoint) {
             Ok(s) => s,
+            Err(e) if is_transient_pipe_busy(&e) => {
+                continue;
+            }
             Err(_) => {
                 let _ = std::fs::remove_file(&h.path);
                 stale_pruned += 1;
