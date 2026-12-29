@@ -8,6 +8,7 @@
 //! - `crate::store::TaskStore`
 
 pub mod audio;
+pub mod dsp;
 pub mod gemini;
 pub mod local;
 pub mod openai;

@@ -353,13 +353,18 @@ impl Platform for WinPlatform {
         } else {
             "WinRT OCR unavailable (no language pack)"
         };
+        let cap_st = if capture::dxgi_available() {
+            "DXGI D3D11 capture active"
+        } else {
+            "GDI PrintWindow capture"
+        };
         if win_count > 0 {
             format!(
-                "Windows: UI Automation OK, {ocr_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay} ({win_count} visible windows)."
+                "Windows: UI Automation OK, {ocr_st}, {cap_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay} ({win_count} visible windows)."
             )
         } else {
             format!(
-                "Windows: UI Automation OK, {ocr_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay}."
+                "Windows: UI Automation OK, {ocr_st}, {cap_st}, Per-Monitor v2 HiDPI aware, background input OK, overlay {overlay}."
             )
         }
     }

@@ -37,6 +37,7 @@ pub enum HudAction {
     StopAll,
     ToggleHistory,
     CyclePermissionMode,
+    SelectOnboardingMode(UiPermissionMode),
     RevokePermissions,
     ToggleWorkerPause(usize), // 1-based ordinal
     CancelWorker(usize),      // 1-based ordinal
@@ -328,11 +329,153 @@ fn draw_text(
     }
 }
 
-/// Render the compact floating Companion HUD into premultiplied `0xAARRGGBB` pixels + clickable hit zones.
+/// Render the compact floating Companion HUD (or dedicated First-Run Onboarding Card when
+/// `permission_mode == UiPermissionMode::Unconfigured`) into premultiplied `0xAARRGGBB` pixels.
 pub fn render_companion_hud(vm: &CompanionViewModel, dpi_scale: f32) -> RenderedHud {
     let s = dpi_scale.max(1.0);
     let sc = if s >= 1.6 { 2 } else { 1 };
     let w = (368.0 * s).round() as i32;
+
+    if vm.permission_mode == UiPermissionMode::Unconfigured {
+        let h = (196.0 * s).round() as i32;
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut hit_zones = Vec::new();
+        fill_rect_rounded(
+            &mut pixels,
+            w,
+            h,
+            [2, 2, w - 2, h - 2],
+            12,
+            [47, 107, 255],
+            0.92,
+        );
+        fill_rect_rounded(
+            &mut pixels,
+            w,
+            h,
+            [3, 4, w - 3, h - 3],
+            11,
+            [14, 18, 27],
+            0.97,
+        );
+        let wing = render_wing_icon(24);
+        for wy in 0..24 {
+            for wx in 0..24 {
+                let p = wing[(wy * 24 + wx) as usize];
+                if (p >> 24) > 0 {
+                    let idx = ((10 + wy) * w + (12 + wx)) as usize;
+                    if idx < pixels.len() {
+                        pixels[idx] = p;
+                    }
+                }
+            }
+        }
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            44,
+            14,
+            "FASTUSE — FIRST-RUN SETUP",
+            sc,
+            [240, 245, 255],
+        );
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            44,
+            27,
+            "CHOOSE ROUTINE UI PERMISSION MODE",
+            1,
+            [142, 156, 184],
+        );
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            16,
+            52,
+            "COVERS: CLICKS, SCROLLS, TYPING, TABS",
+            1,
+            [205, 215, 232],
+        );
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            16,
+            68,
+            "ALWAYS GATED: SHELL, OVERWRITE, PAY,",
+            1,
+            [250, 188, 92],
+        );
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            16,
+            82,
+            "CREDENTIALS, PUBLISH, TAINTED PAGES.",
+            1,
+            [250, 188, 92],
+        );
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            16,
+            104,
+            "CHANGE OR REVOKE ANYTIME IN TRAY MENU.",
+            1,
+            [142, 156, 184],
+        );
+
+        let by0 = h - (62.0 * s).round() as i32;
+        let by1 = h - (22.0 * s).round() as i32;
+        let mid = w / 2;
+        let ask_rc = [14, by0, mid - 6, by1];
+        fill_rect_rounded(&mut pixels, w, h, ask_rc, 7, [38, 48, 68], 0.98);
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            ask_rc[0] + 16,
+            by0 + 15,
+            "ASK EACH SESSION",
+            1,
+            [235, 242, 255],
+        );
+        hit_zones.push(HudHitZone {
+            rect: ask_rc,
+            action: HudAction::SelectOnboardingMode(UiPermissionMode::AskEachSession),
+        });
+
+        let alw_rc = [mid + 6, by0, w - 14, by1];
+        fill_rect_rounded(&mut pixels, w, h, alw_rc, 7, [47, 107, 255], 0.98);
+        draw_text(
+            &mut pixels,
+            w,
+            h,
+            alw_rc[0] + 18,
+            by0 + 15,
+            "ALWAYS ALLOW UI",
+            1,
+            [255, 255, 255],
+        );
+        hit_zones.push(HudHitZone {
+            rect: alw_rc,
+            action: HudAction::SelectOnboardingMode(UiPermissionMode::AlwaysAllowUi),
+        });
+
+        return RenderedHud {
+            width: w,
+            height: h,
+            pixels,
+            hit_zones,
+        };
+    }
+
     let worker_rows = vm.active_workers.len().clamp(1, 8);
     let hist_rows = if vm.show_history {
         vm.history_workers.len().min(5)
@@ -699,6 +842,10 @@ pub fn apply_hud_action_on_dashboard(
             let _ = pm.set_mode(next);
             format!("permission mode -> {}", next.as_str())
         }
+        HudAction::SelectOnboardingMode(mode) => {
+            let _ = pm.set_mode(*mode);
+            format!("onboarding saved -> {}", mode.as_str())
+        }
         HudAction::RevokePermissions => {
             let _ = pm.revoke_all();
             "revoked UI permissions -> ask_each_session".into()
@@ -766,6 +913,12 @@ pub fn run_windows_companion(
         u_callback_message: u32,
         h_icon: HICON,
         sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
     }
 
     #[link(name = "shell32")]
@@ -774,10 +927,41 @@ pub fn run_windows_companion(
     }
 
     const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
     const NIM_DELETE: u32 = 0x0000_0002;
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+
+    fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
+        dst.fill(0);
+        for (i, u) in s.encode_utf16().take(N - 1).enumerate() {
+            dst[i] = u;
+        }
+    }
+
+    unsafe fn send_tray_toast(hwnd: HWND, title: &str, body: &str) {
+        let mut nid = NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            hwnd,
+            u_id: 1,
+            u_flags: NIF_INFO,
+            u_callback_message: WM_TRAYICON,
+            h_icon: HICON::default(),
+            sz_tip: [0; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0; 256],
+            u_timeout_or_version: 4000,
+            sz_info_title: [0; 64],
+            dw_info_flags: NIIF_INFO,
+        };
+        write_utf16_fixed(&mut nid.sz_info_title, title);
+        write_utf16_fixed(&mut nid.sz_info, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 
     struct SharedHudCtx {
         rendered: Option<RenderedHud>,
@@ -809,19 +993,38 @@ pub fn run_windows_companion(
                         }
                     }
                     let _ = crate::overlay::clear_all_sync(150);
+                    send_tray_toast(
+                        h,
+                        "FastUse Emergency Stop",
+                        "All active workers halted cleanly.",
+                    );
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let x = (l.0 & 0xFFFF) as i16 as i32;
                 let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut toast_msg: Option<(&'static str, String)> = None;
                 if let Ok(mut g) = ctx_lock().lock() {
                     if let Some(ctx) = g.as_mut() {
                         if let Some(act) = ctx.rendered.as_ref().and_then(|r| r.hit_test(x, y)) {
-                            let _ =
+                            let res =
                                 apply_hud_action(&act, &ctx.tasks, &ctx.pm, &mut ctx.show_history);
+                            match act {
+                                HudAction::SelectOnboardingMode(_)
+                                | HudAction::CyclePermissionMode => {
+                                    toast_msg = Some(("FastUse Permissions Updated", res));
+                                }
+                                HudAction::StopAll => {
+                                    toast_msg = Some(("FastUse Emergency Stop", res));
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                }
+                if let Some((title, body)) = toast_msg {
+                    send_tray_toast(h, title, &body);
                 }
                 LRESULT(0)
             }
@@ -1040,23 +1243,25 @@ pub fn run_windows_companion(
         let _ = DeleteObject(hbm_color.into());
         let _ = DeleteObject(hbm_mask.into());
 
-        let mut tip = [0u16; 128];
-        for (i, u) in "FastUse — Parallel Computer-Use Companion (Ctrl+Alt+Shift+X Stop)"
-            .encode_utf16()
-            .take(127)
-            .enumerate()
-        {
-            tip[i] = u;
-        }
-        let nid = NotifyIconDataW {
+        let mut nid = NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
             hwnd,
             u_id: 1,
             u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             u_callback_message: WM_TRAYICON,
             h_icon: hicon,
-            sz_tip: tip,
+            sz_tip: [0; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0; 64],
+            dw_info_flags: 0,
         };
+        write_utf16_fixed(
+            &mut nid.sz_tip,
+            "FastUse — Parallel Computer-Use Companion (Ctrl+Alt+Shift+X Stop)",
+        );
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         if let Ok(mut g) = ctx_lock().lock() {
@@ -1291,5 +1496,31 @@ mod tests {
             "emergency stop must be < 50 ms"
         );
         assert!(msg.contains("emergency stop"));
+
+        // Verify first-run GUI onboarding card when permission_mode == Unconfigured!
+        let mut vm_unconf = vm.clone();
+        vm_unconf.permission_mode = UiPermissionMode::Unconfigured;
+        let onboard_hud = render_companion_hud(&vm_unconf, 1.0);
+        let alw_zone = onboard_hud
+            .hit_zones
+            .iter()
+            .find(|z| z.action == HudAction::SelectOnboardingMode(UiPermissionMode::AlwaysAllowUi))
+            .expect("onboarding card must expose Always Allow UI button");
+        let ask_zone = onboard_hud
+            .hit_zones
+            .iter()
+            .find(|z| z.action == HudAction::SelectOnboardingMode(UiPermissionMode::AskEachSession))
+            .expect("onboarding card must expose Ask Each Session button");
+        assert_ne!(alw_zone.rect, ask_zone.rect);
+        let pm_unconf = PermissionManager::in_memory(UiPermissionMode::Unconfigured);
+        let ob_msg = apply_hud_action_on_dashboard(
+            &HudAction::SelectOnboardingMode(UiPermissionMode::AlwaysAllowUi),
+            &dash,
+            &tasks,
+            &pm_unconf,
+            &mut hist,
+        );
+        assert!(ob_msg.contains("always_allow_ui"));
+        assert_eq!(pm_unconf.mode(), UiPermissionMode::AlwaysAllowUi);
     }
 }

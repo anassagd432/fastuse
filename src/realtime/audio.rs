@@ -659,6 +659,7 @@ pub mod win_audio {
         in_hdrs: Box<[WaveHdr; NUM_BUFFERS]>,
         out_hdrs: Box<[WaveHdr; NUM_BUFFERS]>,
         ctx_ptr: *mut WinSharedCtx,
+        dsp: crate::realtime::dsp::DuplexVoiceDsp,
         started: bool,
     }
 
@@ -693,6 +694,7 @@ pub mod win_audio {
                 in_hdrs: Box::new([WaveHdr::default(); NUM_BUFFERS]),
                 out_hdrs: Box::new([WaveHdr::default(); NUM_BUFFERS]),
                 ctx_ptr: Box::into_raw(ctx),
+                dsp: crate::realtime::dsp::DuplexVoiceDsp::new(sr),
                 started: false,
             }
         }
@@ -841,13 +843,18 @@ pub mod win_audio {
         }
 
         fn read_chunk(&mut self, out: &mut [i16]) -> usize {
-            unsafe { (*self.ctx_ptr).input_ring.pop(out) }
+            let n = unsafe { (*self.ctx_ptr).input_ring.pop(out) };
+            if n > 0 {
+                self.dsp.process_capture_in_place(&mut out[..n]);
+            }
+            n
         }
 
         fn push_playback(&mut self, pcm: &[i16]) -> usize {
             if !self.started || pcm.is_empty() {
                 return 0;
             }
+            self.dsp.push_far_reference(pcm);
             let wrote = unsafe { (*self.ctx_ptr).playback_ring.push(pcm) };
             self.pump_idle_output_buffers();
             wrote
@@ -855,6 +862,7 @@ pub mod win_audio {
 
         fn flush_playback_immediate(&mut self) -> Result<Duration, String> {
             let t0 = Instant::now();
+            self.dsp.clear_far_reference();
             unsafe {
                 let ctx = &*self.ctx_ptr;
                 ctx.flushing.store(true, Ordering::SeqCst);
