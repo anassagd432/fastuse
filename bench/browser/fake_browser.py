@@ -34,6 +34,9 @@ with tempfile.TemporaryDirectory(prefix="fastuse-fake-host-") as data_dir:
             if m is None:
                 return
             seen.append(m["method"])
+            if m["method"] == "act.closeOwned":
+                send({"id": m["id"], "error": "unknown method act.closeOwned"})
+                continue
             if m["method"] == "tabs.list":
                 r = {"tabs": [{"id": 5, "title": "Test page", "url": "https://example.test/", "active": True}], "hidden": 2}
             elif m["method"] in ("act.run", "act.runScoped"):
@@ -91,6 +94,12 @@ with tempfile.TemporaryDirectory(prefix="fastuse-fake-host-") as data_dir:
         and any(s in ("page.state", "page.stateScoped") for s in seen)
         and "act.runScoped" in seen
     )
+    if sys.platform=="win32":
+        before=len(seen)
+        _, msg, _, rejected=m.call("browser_act",{"tab":5,"steps":[{"tool":"close_tab"}]})
+        only_new_method=seen[before:]==["act.closeOwned"]
+        print("legacy extension refusal",rejected,"dedicated method only",only_new_method,msg[:110])
+        ok=ok and rejected and only_new_method and "update" in msg
     m.close()
     host.stdin.close()
     time.sleep(0.3)
