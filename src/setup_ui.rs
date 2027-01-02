@@ -2308,10 +2308,10 @@ mod ui_render {
     ) -> Result<Vec<String>, String> {
         use crate::companion::{render_companion_hud, render_wing_icon, CompanionViewModel};
         use crate::overlay::{
-            render_confirm_card_bitmap, render_guide_scene, render_worker_cursor_sprite,
-            ConfirmCardSpec, GuideCue,
+            render_guide_scene, render_worker_cursor_sprite, ConfirmCardSpec, GuideCue,
         };
         use crate::parallel::{WorkerRole, WorkerState, WorkerStatusSnapshot};
+        use crate::platform::win::render_confirm_card_bitmap;
 
         std::fs::create_dir_all(out_dir).map_err(|e| format!("create gallery dir: {e}"))?;
         let mut written = Vec::new();
@@ -2602,8 +2602,8 @@ mod ui_render {
 
             let spec = ConfirmCardSpec {
                 id: "conf-demo-01".into(),
-                title: "OVERWRITE CONFIRM".into(),
-                action_summary: "OVERWRITE REPORT.DOCX (UNTRUSTED)".into(),
+                title: "Replace report.docx".into(),
+                action_summary: "Overwrite the existing report in Downloads.".into(),
                 risk: "overwrite".into(),
                 is_overwrite: true,
                 tainted_hint: true,
@@ -2611,6 +2611,16 @@ mod ui_render {
             };
             let (ccw, cch, _, _, ccpx) = render_confirm_card_bitmap(1.06, &spec);
             blit_premul(&mut canvas, cw, ch, &ccpx, ccw, cch, 512, 150);
+            let standard = ConfirmCardSpec {
+                title: "Type into the document".into(),
+                action_summary: "Enter the prepared text in the active editor.".into(),
+                risk: "medium".into(),
+                is_overwrite: false,
+                tainted_hint: false,
+                ..spec
+            };
+            let (ccw, cch, _, _, ccpx) = render_confirm_card_bitmap(1.06, &standard);
+            blit_premul(&mut canvas, cw, ch, &ccpx, ccw, cch, 512, 304);
 
             unsafe {
                 let sdc = GetDC(None);
@@ -2655,7 +2665,7 @@ mod ui_render {
                         fonts.card_title,
                         [226, 232, 240],
                         [502, 34, 920, 58],
-                        "Safeguard ConfirmCard (Non-Activating)",
+                        "Approval cards",
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
                     draw_gdi_text(
@@ -2663,7 +2673,7 @@ mod ui_render {
                         fonts.small,
                         [148, 163, 184],
                         [502, 62, 920, 124],
-                        "Never steals keyboard focus. Enforces crimson OVERWRITE badge, amber UNTRUSTED PAGE warning, and Approve/Deny hit zones even under Always Allow UI mode.",
+                        "Review, deny, or approve an action without moving keyboard focus.",
                         DT_LEFT | DT_WORDBREAK,
                     );
                     let final_bgra =

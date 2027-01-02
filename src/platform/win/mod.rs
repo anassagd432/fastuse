@@ -8,6 +8,8 @@ pub(crate) mod input;
 pub(crate) mod ocr;
 mod uia;
 
+pub(crate) use cursor::render_confirm_card_bitmap;
+
 use crate::imaging::Frame;
 use crate::platform::{
     Capabilities, CaptureTarget, ClickKind, Platform, TakeoverSnapshot, TreeRead, WindowInfo,

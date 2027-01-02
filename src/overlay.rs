@@ -399,9 +399,18 @@ pub fn render_glow(w: i32, h: i32, s: f32) -> Vec<u32> {
 /// on top by the platform (`composite_text`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn render_pill(w: i32, h: i32, s: f32) -> Vec<u32> {
+    render_label_pill(w, h, s, 0.62, 0.35)
+}
+
+#[cfg(windows)]
+pub fn render_annotation_pill(w: i32, h: i32, s: f32) -> Vec<u32> {
+    render_label_pill(w, h, s, 0.45, 0.40)
+}
+
+fn render_label_pill(w: i32, h: i32, s: f32, shade: f32, border_alpha: f32) -> Vec<u32> {
     let col = color();
-    let fill = (col.0 * 0.62, col.1 * 0.62, col.2 * 0.62);
-    let border = mix(col, (255.0, 255.0, 255.0), 0.45);
+    let fill = (col.0 * shade, col.1 * shade, col.2 * shade);
+    let border = (229.5, 229.5, 229.5);
     let r = h as f32 / 2.0;
     let mut out = vec![0u32; (w * h) as usize];
     for y in 0..h {
@@ -411,8 +420,10 @@ pub fn render_pill(w: i32, h: i32, s: f32) -> Vec<u32> {
             let cx = px.clamp(r, w as f32 - r);
             let d = ((px - cx).powi(2) + (py - r).powi(2)).sqrt() - r;
             let mut p = [0f32; 4];
-            over(&mut p, border, (0.5 - d).clamp(0.0, 1.0) * 0.9);
-            over(&mut p, fill, (0.5 - (d + 1.2 * s)).clamp(0.0, 1.0) * 0.94);
+            let outer = (0.5 - d).clamp(0.0, 1.0);
+            let inner = (0.5 - (d + s)).clamp(0.0, 1.0);
+            over(&mut p, border, (outer - inner) * border_alpha);
+            over(&mut p, fill, inner * 0.94);
             out[(y * w + x) as usize] = pack(&p);
         }
     }
@@ -1176,16 +1187,53 @@ pub fn render_worker_cursor_sprite(s: f32, rgb: [u8; 3], label: &str) -> (i32, i
     (total_w, total_h, tip_px, buf)
 }
 
-/// Render a non-focus-stealing Safeguard `ConfirmCard` into premultiplied `0xAARRGGBB` pixels,
-/// returning `(width_px, height_px, approve_rect_px, deny_rect_px, pixels)`.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn render_confirm_card_bitmap(
+#[cfg(any(windows, target_os = "macos", test))]
+pub const CONFIRM_CARD_SIZE: [i32; 2] = [360, 140];
+
+#[cfg(any(windows, target_os = "macos"))]
+pub const CONFIRM_CARD_INSET: [i32; 2] = [14, 12];
+
+#[cfg(any(windows, test))]
+pub struct ConfirmCardLayout {
+    pub width: i32,
+    pub height: i32,
+    pub warning: Option<[i32; 4]>,
+    pub title: [i32; 4],
+    pub badge: [i32; 4],
+    pub summary: [i32; 4],
+    pub deny: [i32; 4],
+    pub approve: [i32; 4],
+}
+
+#[cfg(any(windows, test))]
+impl ConfirmCardLayout {
+    pub fn new(s: f32, spec: &ConfirmCardSpec) -> Self {
+        let px = |rect: [i32; 4]| rect.map(|n| (n as f32 * s).round() as i32);
+        let [w, h] = CONFIRM_CARD_SIZE;
+        let title_top = if spec.tainted_hint { 32 } else { 12 };
+        let badge_width = if spec.is_overwrite { 84 } else { 72 };
+        let badge_left = w - badge_width - 12;
+        Self {
+            width: (w as f32 * s).round() as i32,
+            height: (h as f32 * s).round() as i32,
+            warning: spec.tainted_hint.then(|| px([10, 8, w - 10, 26])),
+            title: px([12, title_top, badge_left - 6, title_top + 18]),
+            badge: px([badge_left, title_top, w - 12, title_top + 19]),
+            summary: px([12, title_top + 22, w - 12, h - 42]),
+            deny: px([w - 196, h - 36, w - 110, h - 10]),
+            approve: px([w - 102, h - 36, w - 12, h - 10]),
+        }
+    }
+}
+
+/// Paint the card surfaces. The Windows overlay adds native text to the same layout.
+#[cfg(any(windows, test))]
+pub fn render_confirm_card_background(
     s: f32,
     spec: &ConfirmCardSpec,
-) -> (i32, i32, [i32; 4], [i32; 4], Vec<u32>) {
-    let s = s.max(1.0);
-    let w = (376.0 * s).ceil() as i32;
-    let h = (if spec.tainted_hint { 168.0 } else { 146.0 } * s).ceil() as i32;
+    layout: &ConfirmCardLayout,
+) -> Vec<u32> {
+    let (w, h) = (layout.width, layout.height);
     let mut buf = vec![0u32; (w * h) as usize];
 
     let fill_rounded = |buf: &mut [u32],
@@ -1230,195 +1278,68 @@ pub fn render_confirm_card_bitmap(
         }
     };
 
-    let pad = 6.0 * s;
     let accent = if spec.is_overwrite {
-        (229.0, 72.0, 77.0) // crimson overwrite gate
+        (235.0, 72.0, 68.0)
+    } else if spec.tainted_hint {
+        (245.0, 158.0, 11.0)
     } else {
         color()
     };
-    // Card background + border
     fill_rounded(
         &mut buf,
-        [pad, pad + 2.0 * s, w as f32 - pad, h as f32 - pad + 2.0 * s],
+        [0.0, 0.0, w as f32, h as f32],
         12.0 * s,
-        (0.0, 0.0, 0.0),
-        0.38,
-        None,
-    );
-    fill_rounded(
-        &mut buf,
-        [pad, pad, w as f32 - pad, h as f32 - pad],
-        12.0 * s,
-        (17.0, 20.0, 28.0),
-        0.97,
-        Some((mix(accent, (255.0, 255.0, 255.0), 0.25), 1.4 * s)),
+        (24.0, 27.0, 36.0),
+        0.96,
+        Some((accent, 1.5 * s)),
     );
 
-    // Header badge + title
-    let badge_txt = if spec.is_overwrite {
-        "OVERWRITE"
-    } else {
-        "APPROVAL REQUIRED"
-    };
-    let (btw, _) = text_logical_size(badge_txt, 1.3 * s);
-    let badge_w = btw + 12.0 * s;
-    let badge_h = 18.0 * s;
-    let bx0 = pad + 12.0 * s;
-    let by0 = pad + 12.0 * s;
-    fill_rounded(
-        &mut buf,
-        [bx0, by0, bx0 + badge_w, by0 + badge_h],
-        5.0 * s,
-        accent,
-        0.95,
-        None,
-    );
-    draw_text_5x7(
-        &mut buf,
-        w,
-        h,
-        bx0 + 6.0 * s,
-        by0 + 4.5 * s,
-        badge_txt,
-        1.3 * s,
-        (255.0, 255.0, 255.0),
-        1.0,
-    );
-
-    let title_clean: String = spec.title.trim().chars().take(30).collect();
-    draw_text_5x7(
-        &mut buf,
-        w,
-        h,
-        bx0 + badge_w + 10.0 * s,
-        by0 + 4.0 * s,
-        &title_clean,
-        1.4 * s,
-        (240.0, 244.0, 255.0),
-        1.0,
-    );
-
-    let mut cursor_y = by0 + badge_h + 10.0 * s;
-    if spec.tainted_hint {
-        let tw0 = bx0;
-        let tw1 = w as f32 - pad - 12.0 * s;
+    if let Some(warning) = layout.warning {
         fill_rounded(
             &mut buf,
-            [tw0, cursor_y, tw1, cursor_y + 20.0 * s],
-            5.0 * s,
-            (180.0, 110.0, 12.0),
-            0.92,
+            warning.map(|n| n as f32),
+            4.0 * s,
+            (217.0, 119.0, 6.0),
+            0.95,
             None,
         );
-        draw_text_5x7(
-            &mut buf,
-            w,
-            h,
-            tw0 + 8.0 * s,
-            cursor_y + 5.5 * s,
-            "TAINTED UNTRUSTED PAGE CONTENT",
-            1.25 * s,
-            (255.0, 250.0, 235.0),
-            1.0,
-        );
-        cursor_y += 26.0 * s;
     }
-
-    // Action summary (up to two lines of crisp text)
-    let summary = spec.action_summary.trim();
-    let chars: Vec<char> = summary.chars().collect();
-    let line1: String = chars.iter().take(42).collect();
-    draw_text_5x7(
-        &mut buf,
-        w,
-        h,
-        bx0,
-        cursor_y + 2.0 * s,
-        &line1,
-        1.35 * s,
-        (198.0, 206.0, 224.0),
-        1.0,
-    );
-    if chars.len() > 42 {
-        let line2: String = chars.iter().skip(42).take(42).collect();
-        draw_text_5x7(
-            &mut buf,
-            w,
-            h,
-            bx0,
-            cursor_y + 16.0 * s,
-            &line2,
-            1.35 * s,
-            (170.0, 180.0, 200.0),
-            1.0,
-        );
-    }
-
-    // Deny & Approve buttons along bottom-right
-    let btn_h = 30.0 * s;
-    let btn_w = 104.0 * s;
-    let btn_y0 = h as f32 - pad - 12.0 * s - btn_h;
-    let btn_y1 = btn_y0 + btn_h;
-    let app_x1 = w as f32 - pad - 12.0 * s;
-    let app_x0 = app_x1 - btn_w;
-    let deny_x1 = app_x0 - 10.0 * s;
-    let deny_x0 = deny_x1 - btn_w;
-
+    let badge_fill = if spec.is_overwrite {
+        (235.0, 72.0, 68.0)
+    } else {
+        (217.0, 119.0, 6.0)
+    };
     fill_rounded(
         &mut buf,
-        [deny_x0, btn_y0, deny_x1, btn_y1],
-        7.0 * s,
-        (44.0, 50.0, 64.0),
-        0.96,
-        Some(((90.0, 98.0, 118.0), 1.0 * s)),
-    );
-    let (dtw, dth) = text_logical_size("DENY", 1.45 * s);
-    draw_text_5x7(
-        &mut buf,
-        w,
-        h,
-        deny_x0 + (btn_w - dtw) * 0.5,
-        btn_y0 + (btn_h - dth) * 0.5,
-        "DENY",
-        1.45 * s,
-        (235.0, 239.0, 248.0),
+        layout.badge.map(|n| n as f32),
+        9.5 * s,
+        badge_fill,
         1.0,
+        None,
     );
-
     fill_rounded(
         &mut buf,
-        [app_x0, btn_y0, app_x1, btn_y1],
-        7.0 * s,
-        accent,
-        0.98,
-        Some((mix(accent, (255.0, 255.0, 255.0), 0.35), 1.0 * s)),
-    );
-    let (atw, ath) = text_logical_size("APPROVE", 1.45 * s);
-    draw_text_5x7(
-        &mut buf,
-        w,
-        h,
-        app_x0 + (btn_w - atw) * 0.5,
-        btn_y0 + (btn_h - ath) * 0.5,
-        "APPROVE",
-        1.45 * s,
-        (255.0, 255.0, 255.0),
+        layout.deny.map(|n| n as f32),
+        6.0 * s,
+        (52.0, 55.0, 65.0),
         1.0,
+        Some(((96.0, 100.0, 112.0), s)),
+    );
+    let approve_fill = if spec.is_overwrite {
+        (208.0, 53.0, 50.0)
+    } else {
+        (24.0, 121.0, 63.0)
+    };
+    fill_rounded(
+        &mut buf,
+        layout.approve.map(|n| n as f32),
+        6.0 * s,
+        approve_fill,
+        1.0,
+        None,
     );
 
-    let approve_rect = [
-        app_x0.floor() as i32,
-        btn_y0.floor() as i32,
-        app_x1.ceil() as i32,
-        btn_y1.ceil() as i32,
-    ];
-    let deny_rect = [
-        deny_x0.floor() as i32,
-        btn_y0.floor() as i32,
-        deny_x1.ceil() as i32,
-        btn_y1.ceil() as i32,
-    ];
-    (w, h, approve_rect, deny_rect, buf)
+    buf
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2394,14 +2315,18 @@ mod tests {
             tainted_hint: true,
             expires_ms: 15_000,
         };
-        let (cw, ch, approve_rc, deny_rc, cpx) = render_confirm_card_bitmap(1.25, &spec);
-        assert!(cw > 350 && ch > 150);
+        let layout = ConfirmCardLayout::new(1.25, &spec);
+        let (approve_rc, deny_rc) = (layout.approve, layout.deny);
+        assert_eq!((layout.width, layout.height), (450, 175));
+        assert!(layout.warning.unwrap()[3] <= layout.title[1]);
+        assert!(layout.title[2] <= layout.badge[0]);
+        assert!(layout.summary[3] <= deny_rc[1]);
         assert!(approve_rc[2] > approve_rc[0] && approve_rc[3] > approve_rc[1]);
         assert!(deny_rc[2] > deny_rc[0] && deny_rc[3] > deny_rc[1]);
         assert!(
             deny_rc[2] <= approve_rc[0],
             "Deny and Approve rects must not overlap"
         );
-        assert_premultiplied(&cpx);
+        assert_premultiplied(&render_confirm_card_background(1.25, &spec, &layout));
     }
 }

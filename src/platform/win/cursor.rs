@@ -15,10 +15,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    EnumDisplayMonitors, GetDC, GetMonitorInfoW, SelectObject, SetBkMode, SetTextColor,
+    EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect, SelectObject,
+    SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
+    DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    HBITMAP, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -26,8 +28,8 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::overlay::{
-    self, ConfirmCardDecision, ConfirmCardReply, ConfirmCardSpec, GuideCue, Surface,
-    WorkerCursorSpec, CANVAS, RIPPLE_FRAMES, TIP,
+    self, ConfirmCardDecision, ConfirmCardLayout, ConfirmCardReply, ConfirmCardSpec, GuideCue,
+    Surface, WorkerCursorSpec, CANVAS, CONFIRM_CARD_INSET, RIPPLE_FRAMES, TIP,
 };
 
 pub fn init() {
@@ -124,8 +126,8 @@ impl Drop for Sprite {
 }
 
 /// Render `text` in white on black into a temporary bitmap and return its coverage mask.
-unsafe fn text_coverage(screen: HDC, w: i32, h: i32, s: f32, text: &str) -> Vec<u8> {
-    let dc = CreateCompatibleDC(Some(screen));
+unsafe fn text_coverage(w: i32, h: i32, draw: impl FnOnce(HDC)) -> Vec<u8> {
+    let dc = CreateCompatibleDC(None);
     let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -140,49 +142,116 @@ unsafe fn text_coverage(screen: HDC, w: i32, h: i32, s: f32, text: &str) -> Vec<
     };
     let mut bits: *mut c_void = std::ptr::null_mut();
     let mut out = vec![0u8; (w * h) as usize];
-    if let Ok(bmp) = CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-        SelectObject(dc, bmp.into());
-        let font = CreateFontW(
-            -((13.0 * s).round() as i32),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        SelectObject(dc, font.into());
+    if let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let old_bitmap = SelectObject(dc, bmp.into());
+        std::ptr::write_bytes(bits.cast::<u32>(), 0, out.len());
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0x00FF_FFFF));
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        DrawTextW(
-            dc,
-            &mut wide,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        draw(dc);
+        let _ = GdiFlush();
         let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
         for (o, p) in out.iter_mut().zip(px) {
             *o = (*p & 0xFF) as u8;
         }
-        let _ = DeleteObject(font.into());
+        SelectObject(dc, old_bitmap);
         let _ = DeleteObject(bmp.into());
     }
     let _ = DeleteDC(dc);
     out
+}
+
+unsafe fn draw_overlay_text(
+    dc: HDC,
+    [left, top, right, bottom]: [i32; 4],
+    text: &str,
+    size: f32,
+    weight: i32,
+    format: DRAW_TEXT_FORMAT,
+) {
+    let font = CreateFontW(
+        -(size.round() as i32),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        0,
+        w!("Segoe UI"),
+    );
+    let old_font = SelectObject(dc, font.into());
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(dc, &mut wide, &mut rect, format | DT_NOPREFIX);
+    SelectObject(dc, old_font);
+    let _ = DeleteObject(font.into());
+}
+
+const CENTERED_LABEL: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0);
+
+pub(crate) fn render_confirm_card_bitmap(
+    s: f32,
+    spec: &ConfirmCardSpec,
+) -> (i32, i32, [i32; 4], [i32; 4], Vec<u32>) {
+    let layout = ConfirmCardLayout::new(s, spec);
+    let (w, h) = (layout.width, layout.height);
+    let mut pixels = overlay::render_confirm_card_background(s, spec, &layout);
+    let risk = if spec.is_overwrite {
+        "OVERWRITE".to_owned()
+    } else {
+        spec.risk.to_ascii_uppercase()
+    };
+    let approve = if spec.is_overwrite {
+        "Overwrite"
+    } else {
+        "Approve"
+    };
+    let coverage = unsafe {
+        text_coverage(w, h, |dc| {
+            if let Some(warning) = layout.warning {
+                draw_overlay_text(
+                    dc,
+                    warning,
+                    "TAINTED — untrusted page/UI content detected",
+                    10.5 * s,
+                    700,
+                    CENTERED_LABEL,
+                );
+            }
+            draw_overlay_text(
+                dc,
+                layout.title,
+                &spec.title,
+                13.0 * s,
+                700,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            draw_overlay_text(dc, layout.badge, &risk, 10.0 * s, 700, CENTERED_LABEL);
+            draw_overlay_text(
+                dc,
+                layout.summary,
+                &spec.action_summary,
+                11.5 * s,
+                400,
+                DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+            );
+            draw_overlay_text(dc, layout.deny, "Deny", 12.0 * s, 500, CENTERED_LABEL);
+            draw_overlay_text(dc, layout.approve, approve, 12.0 * s, 600, CENTERED_LABEL);
+        })
+    };
+    overlay::composite_text(&mut pixels, &coverage);
+    (w, h, layout.approve, layout.deny, pixels)
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -502,7 +571,10 @@ impl WinSurface {
             let x = (m.work[0] + m.work[2] - bw) / 2;
             let y = m.work[1] + (10.0 * ms) as i32;
             let mut px = overlay::render_pill(bw, bh, ms);
-            overlay::composite_text(&mut px, &text_coverage(self.screen, bw, bh, ms, &text));
+            let coverage = text_coverage(bw, bh, |dc| {
+                draw_overlay_text(dc, [0, 0, bw, bh], &text, 13.0 * ms, 700, CENTERED_LABEL);
+            });
+            overlay::composite_text(&mut px, &coverage);
             if let Some(hwnd) = overlay_window(x, y, bw, bh) {
                 hide_from_capture(hwnd);
                 self.banner = Some(Layer {
@@ -667,54 +739,91 @@ impl Surface for WinSurface {
     fn annotate(&mut self, rect: Option<[i32; 4]>, label: Option<&str>) {
         self.annotation = None;
         let Some([l, t, r, b]) = rect else { return };
-        let pad = (4.0 * self.s).round() as i32;
-        let label_trimmed = label.map(str::trim).filter(|s| !s.is_empty());
-        let label_extra_top = if label_trimmed.is_some() {
-            (26.0 * self.s).round() as i32
-        } else {
-            0
+        let target = RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
         };
-        let x = l - pad;
-        let y = t - pad - label_extra_top;
-        let box_w = (r - l + pad * 2).clamp(12, 2400);
-        let box_h = (b - t + pad * 2).clamp(12, 1600);
-        let w = if let Some(txt) = label_trimmed {
-            box_w.max(((txt.chars().count() as f32 * 9.5 + 24.0) * self.s).ceil() as i32)
-        } else {
-            box_w
+        let monitor = unsafe { MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST) };
+        let scale = unsafe { query_monitor_scale(monitor) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        let h = box_h + label_extra_top;
+        let monitor_rect = unsafe { GetMonitorInfoW(monitor, &mut info) }
+            .as_bool()
+            .then_some(info.rcMonitor);
+        let px = |n: f32| (n * scale).round() as i32;
+        let pad = px(4.0);
+        let box_x = l - pad;
+        let box_y = t - pad;
+        let box_w = ((r - l).max(8) + pad * 2).clamp(12, 2400);
+        let box_h = ((b - t).max(8) + pad * 2).clamp(12, 1600);
+
+        let label = label.map(str::trim).filter(|text| !text.is_empty());
+        let pill_h = px(20.0);
+        let gap = px(2.0);
+        let pill_w = label.map_or(0, |text| {
+            px((text.chars().count() as f32 * 7.2 + 18.0).clamp(40.0, 360.0))
+        });
+        let (pill_x, pill_y) = if let Some(bounds) = monitor_rect {
+            let x = box_x.clamp(bounds.left, (bounds.right - pill_w).max(bounds.left));
+            let y = if box_y - pill_h - gap >= bounds.top {
+                box_y - pill_h - gap
+            } else {
+                box_y + box_h + gap
+            };
+            (x, y)
+        } else {
+            (box_x, box_y - pill_h - gap)
+        };
+
+        let (mut x, mut y, mut right, mut bottom) = (box_x, box_y, box_x + box_w, box_y + box_h);
+        if label.is_some() {
+            x = x.min(pill_x);
+            y = y.min(pill_y);
+            right = right.max(pill_x + pill_w);
+            bottom = bottom.max(pill_y + pill_h);
+        }
+        let (w, h) = (right - x, bottom - y);
+        let mut pixels = vec![0; (w * h) as usize];
+        let mut blit = |sprite: &[u32], sx: i32, sy: i32, sw: i32| {
+            for (row, source) in sprite.chunks_exact(sw as usize).enumerate() {
+                let start = (sy - y + row as i32) as usize * w as usize + (sx - x) as usize;
+                pixels[start..start + source.len()].copy_from_slice(source);
+            }
+        };
+        blit(
+            &overlay::render_target_box(box_w, box_h, scale),
+            box_x,
+            box_y,
+            box_w,
+        );
         unsafe {
+            if let Some(text) = label {
+                let mut pill = overlay::render_annotation_pill(pill_w, pill_h, scale);
+                let coverage = text_coverage(pill_w, pill_h, |dc| {
+                    draw_overlay_text(
+                        dc,
+                        [px(4.0), 0, pill_w - px(4.0), pill_h],
+                        text,
+                        11.0 * scale,
+                        700,
+                        CENTERED_LABEL,
+                    );
+                });
+                overlay::composite_text(&mut pill, &coverage);
+                blit(&pill, pill_x, pill_y, pill_w);
+            }
             if let Some(hwnd) = overlay_window(x, y, w, h) {
                 hide_from_capture(hwnd);
-                let mut px = vec![0u32; (w * h) as usize];
-                let box_px = overlay::render_target_box(box_w, box_h, self.s);
-                for row in 0..box_h {
-                    let src_off = (row * box_w) as usize;
-                    let dst_off = ((row + label_extra_top) * w) as usize;
-                    px[dst_off..dst_off + box_w as usize]
-                        .copy_from_slice(&box_px[src_off..src_off + box_w as usize]);
-                }
-                if let Some(txt) = label_trimmed {
-                    let pill_cx = (w as f32 / self.s * 0.5).round() as i32;
-                    let pill_cy = 12;
-                    overlay::render_pill_label(
-                        &mut px,
-                        w,
-                        h,
-                        0.0,
-                        0.0,
-                        self.s,
-                        [pill_cx, pill_cy],
-                        txt,
-                    );
-                }
                 let layer = Layer {
                     hwnd,
-                    sprite: Sprite::new(self.screen, w, h, &px),
+                    sprite: Sprite::new(self.screen, w, h, &pixels),
                     rect: [x, y, w, h],
                 };
-                layer.push(240, true);
+                layer.push(255, true);
                 let _ = ShowWindow(layer.hwnd, SW_SHOWNOACTIVATE);
                 self.annotation = Some(layer);
             }
@@ -794,9 +903,10 @@ impl Surface for WinSurface {
                 primary: true,
             });
         let ms = mon.scale.max(1.0);
-        let (cw, ch, approve_rect, deny_rect, px) = overlay::render_confirm_card_bitmap(ms, spec);
-        let cx = mon.work[2] - cw - (20.0 * ms).round() as i32;
-        let cy = mon.work[1] + (54.0 * ms).round() as i32;
+        let (cw, ch, approve_rect, deny_rect, px) = render_confirm_card_bitmap(ms, spec);
+        let [inset_x, inset_y] = CONFIRM_CARD_INSET.map(|n| (n as f32 * ms).round() as i32);
+        let cx = mon.rect[2] - cw - inset_x;
+        let cy = mon.work[1] + inset_y;
         if let Ok(mut g) = card_state().lock() {
             *g = Some(CardHitState {
                 card_id: spec.id.clone(),
