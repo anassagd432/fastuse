@@ -166,6 +166,12 @@ pub fn base_tools() -> Vec<Value> {
                    "mode":{"type":"string","enum":["print","screen"]},"region":{"type":"array","items":{"type":"integer"}},
                    "max_dim":{"type":"integer"},"quality":{"type":"integer"},"max_age_ms":{"type":"integer"}})));
     }
+    #[cfg(windows)]
+    if let Some(t) = list.iter_mut().find(|t| t["name"] == "browser_act") {
+        t["description"]=json!(format!("Close only a single fresh owned tab ID from browser_state. Ask once if ambiguous. For personal copies ask the user to use Review tabs in FastUse. Never switch, navigate or use key shortcuts to close. Stop after a failed or uncertain close. {}",t["description"].as_str().unwrap_or_default()));
+        t["inputSchema"]["properties"]["steps"]["items"]["properties"]["tab"] =
+            json!({"type":"integer","description":"Exact fresh owned ID for close_tab"});
+    }
     list
 }
 

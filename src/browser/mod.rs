@@ -977,6 +977,8 @@ impl Browser {
         }
         self.check_state_id_arg(a)?;
         let pb = crate::playbook::resolve_playbook(a)?;
+        #[cfg(windows)]
+        validate_close(a, &pb.batches)?;
         let t0 = Instant::now();
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1602,4 +1604,44 @@ mod tests {
         assert!(!fake_file.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+#[cfg(windows)]
+fn validate_close(a: &Value, batches: &[Vec<Value>]) -> Result<(), String> {
+    for step in batches
+        .iter()
+        .flatten()
+        .filter(|s| s["tool"] == "close_tab")
+    {
+        let id = step
+            .get("tab")
+            .or_else(|| a.get("tab"))
+            .and_then(Value::as_u64);
+        if batches.len() != 1
+            || batches[0].len() != 1
+            || a.get("items").is_some()
+            || a.get("macro").is_some()
+            || !id.is_some_and(|n| n > 0 && n <= i32::MAX as u64)
+            || a.get("tab").is_some_and(|v| v.as_u64() != id)
+            || step
+                .as_object()
+                .is_none_or(|obj| obj.keys().any(|k| k != "tool" && k != "tab"))
+        {
+            return Err("Choose one owned tab ID from browser_state. For personal tabs, use Review tabs in FastUse.".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(all(test, windows))]
+#[test]
+fn single_close_before_any_dispatch() {
+    let s = json!({"tool":"close_tab","tab":42});
+    assert!(validate_close(&json!({}), &[vec![s.clone()]]).is_ok());
+    assert!(validate_close(&json!({"tab":4}), &[vec![s.clone()]]).is_err());
+    assert!(validate_close(&json!({}), &[vec![s.clone()], vec![s]]).is_err());
+    assert!(validate_close(
+        &json!({}),
+        &[vec![json!({"tool":"close_tab","tab_index":0})]]
+    )
+    .is_err());
 }
