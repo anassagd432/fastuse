@@ -40,7 +40,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --all-features
       - name: Smoke test binary
         shell: pwsh
         run: |
@@ -83,7 +83,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --all-features --target ${{ matrix.target }}
       - name: Smoke test binary
         run: |
           BIN="target/${{ matrix.target }}/release/fastuse"
@@ -122,9 +122,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cp install.ps1 install.sh artifacts/
-          (cd artifacts && sha256sum fastuse-* > SHA256SUMS)
+          (cd artifacts && sha256sum fastuse-* install.ps1 install.sh > SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* --clobber
+            echo "Release $TAG already exists. Preserving its assets."
           else
             gh release create "$TAG" artifacts/* --title "$TAG" --generate-notes
           fi

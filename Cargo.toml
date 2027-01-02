@@ -1,6 +1,6 @@
 [package]
 name = "fastuse"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Windows + macOS native Rust computer-use, browser, terminal & live voice agent"
 license = "MIT"
