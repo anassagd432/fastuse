@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="516" viewBox="0 0 1200 516" role="img" aria-labelledby="title description" font-family="Arial, sans-serif">
+  <title id="title">Desktop latency on Windows 11</title>
+  <desc id="description">Historical FastUse medians in milliseconds. List windows 0.9, Click an element 1.8, Set a value 2.2, Type 20 characters 3.6, Read the UI tree 29. Lower is faster.</desc>
+  <defs>
+    <linearGradient id="bar"><stop stop-color="#3077ff"/><stop offset="1" stop-color="#63d9ff"/></linearGradient>
+  </defs>
+  <rect width="1200" height="516" rx="22" fill="#071528"/>
+  <text x="46" y="70" font-size="38" font-weight="bold" fill="#f2f7ff" letter-spacing="-1">Desktop latency</text>
+  <text x="1151" y="68" text-anchor="end" font-size="26" fill="#a8d7ff">Median in ms · Lower is faster</text>
+  <g fill="#a6c4e5" font-size="24" text-anchor="middle">
+    <path d="M386 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="386" y="479">0</text>
+    <path d="M496 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="496" y="479">5</text>
+    <path d="M606 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="606" y="479">10</text>
+    <path d="M716 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="716" y="479">15</text>
+    <path d="M826 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="826" y="479">20</text>
+    <path d="M936 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="936" y="479">25</text>
+    <path d="M1046 110V437" stroke="#264467" stroke-width="2"/>
+    <text x="1046" y="479">30</text>
+  </g>
+  <g transform="translate(0 142)">
+    <text x="46" y="10" font-size="30" fill="#dcecff">List windows</text>
+    <rect x="386" y="-10" width="19.8" height="20" rx="5" fill="url(#bar)"/>
+    <text x="1151" y="10" text-anchor="end" fill="#f3fbff" font-family="monospace" font-size="30" font-weight="bold">0.9</text>
+  </g>
+  <g transform="translate(0 207)">
+    <text x="46" y="10" font-size="30" fill="#dcecff">Click an element</text>
+    <rect x="386" y="-10" width="39.6" height="20" rx="5" fill="url(#bar)"/>
+    <text x="1151" y="10" text-anchor="end" fill="#f3fbff" font-family="monospace" font-size="30" font-weight="bold">1.8</text>
+  </g>
+  <g transform="translate(0 272)">
+    <text x="46" y="10" font-size="30" fill="#dcecff">Set a value</text>
+    <rect x="386" y="-10" width="48.4" height="20" rx="5" fill="url(#bar)"/>
+    <text x="1151" y="10" text-anchor="end" fill="#f3fbff" font-family="monospace" font-size="30" font-weight="bold">2.2</text>
+  </g>
+  <g transform="translate(0 337)">
+    <text x="46" y="10" font-size="30" fill="#dcecff">Type 20 characters</text>
+    <rect x="386" y="-10" width="79.2" height="20" rx="5" fill="url(#bar)"/>
+    <text x="1151" y="10" text-anchor="end" fill="#f3fbff" font-family="monospace" font-size="30" font-weight="bold">3.6</text>
+  </g>
+  <g transform="translate(0 402)">
+    <text x="46" y="10" font-size="30" fill="#dcecff">Read the UI tree</text>
+    <rect x="386" y="-10" width="638" height="20" rx="5" fill="url(#bar)"/>
+    <text x="1151" y="10" text-anchor="end" fill="#f3fbff" font-family="monospace" font-size="30" font-weight="bold">29.0</text>
+  </g>
+</svg>

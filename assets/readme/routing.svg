@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="344" viewBox="0 0 1200 344" role="img" aria-labelledby="title description" font-family="Arial, sans-serif">
+  <title id="title">How FastUse routes a request</title>
+  <desc id="description">An agent calls FastUse over MCP using standard input and output. FastUse uses a browser extension for web pages and native accessibility APIs for desktop apps. Results return to the agent.</desc>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .out { animation: request 6s ease-in-out infinite }
+      .back { animation: response 6s ease-in-out infinite }
+      .desktop { animation-delay: -3s }
+    }
+    @keyframes request {
+      0% { stroke-dashoffset: 6 }
+      10% { stroke-dashoffset: -27 }
+      13% { stroke-dashoffset: -64 }
+      24%,100% { stroke-dashoffset: -100 }
+    }
+    @keyframes response {
+      0%,25% { stroke-dashoffset: -100 }
+      36% { stroke-dashoffset: -64 }
+      39% { stroke-dashoffset: -27 }
+      49%,100% { stroke-dashoffset: 6 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="core" x2="0" y2="1"><stop stop-color="#1552a8"/><stop offset="1" stop-color="#0e316c"/></linearGradient>
+    <path id="web" pathLength="100" d="M296 172H650C747 172 701 92 800 92"/>
+    <path id="app" pathLength="100" d="M296 172H650C747 172 701 252 800 252"/>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1.25" fill="#87bfff" opacity=".18"/></pattern>
+  </defs>
+  <rect width="1200" height="344" rx="22" fill="#071528"/>
+  <rect width="1200" height="344" rx="22" fill="url(#dots)"/>
+  <g stroke="#4284d4" stroke-width="3" fill="none">
+    <use href="#web"/><use href="#app"/>
+    <g stroke="#77e4ff" stroke-width="7" stroke-linecap="round" stroke-dasharray="5 110" stroke-dashoffset="6">
+      <use class="out" href="#web"/><use class="out desktop" href="#app"/>
+      <g stroke="#dbedff"><use class="back" href="#web"/><use class="back desktop" href="#app"/></g>
+    </g>
+  </g>
+  <g stroke="#385b85" stroke-width="2" fill="#0c203b">
+    <rect x="36" y="106" width="262" height="132" rx="18"/>
+    <rect x="438" y="106" width="224" height="132" rx="18" fill="url(#core)" stroke="#77baff"/>
+    <rect x="798" y="30" width="366" height="124" rx="18"/>
+    <rect x="798" y="190" width="366" height="124" rx="18"/>
+  </g>
+  <g fill="#f3f8ff" font-size="37" font-weight="bold" letter-spacing="-1" text-anchor="middle">
+    <text x="167" y="167">Your agent</text><text x="550" y="167">FastUse</text>
+    <text x="981" y="87">Browser</text><text x="981" y="247">Desktop</text>
+  </g>
+  <g fill="#b9ddff" font-size="26" text-anchor="middle">
+    <text x="167" y="207">MCP client</text><text x="550" y="207" fill="#d2edff">Rust server</text>
+    <text x="981" y="125">Extension · DOM</text><text x="981" y="285">Windows UIA · macOS AX</text>
+    <text x="368" y="150" font-family="monospace" font-size="25">stdio</text>
+  </g>
+  <g fill="#86daff"><circle cx="298" cy="172" r="6"/><circle cx="438" cy="172" r="6"/><circle cx="662" cy="172" r="6"/><circle cx="798" cy="92" r="6"/><circle cx="798" cy="252" r="6"/></g>
+</svg>

@@ -1,277 +1,235 @@
-<div align="center">
+<h1 align="center">
+  <img src="assets/readme/flight.svg" alt="FastUse — Browser and desktop automation" width="100%">
+</h1>
 
-# ⚡ fastuse
+<p align="center">
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#examples">Examples</a> &nbsp;·&nbsp;
+  <a href="#performance">Speed</a> &nbsp;·&nbsp;
+  <a href="#permissions">Permissions</a>
+</p>
 
-**Ultra-fast, zero-focus-steal Computer Use & Browser Use MCP server for ChatGPT Codex, Claude Code, Cursor, Windsurf, Claude Desktop, Antigravity, Ollama, and local GGUF models.**
+**Use one AI agent across browser tabs and desktop apps.** FastUse is a local Model Context Protocol (MCP) server for Windows and macOS, built in Rust.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20macOS-informational.svg)]()
-[![Rust](https://img.shields.io/badge/Language-Rust%202021-orange.svg)]()
-[![MCP](https://img.shields.io/badge/Protocol-Model%20Context%20Protocol-8A2BE2.svg)]()
-[![Zero Focus Steal](https://img.shields.io/badge/Input-Background--First%20(No%20Cursor%20Steal)-success.svg)]()
+> Read the latest FastUse release notes on GitHub and draft an upgrade checklist in my open editor. Leave it unsaved.
 
-<br>
+FastUse finds controls by name, runs several steps in one call and returns the result to your agent. Where the app supports background input, you can keep using your mouse while the agent works.
 
-![fastuse Demo](assets/demo.gif)
+## How it works
 
-</div>
-
----
-
-## ⚡ Why fastuse?
-
-Traditional computer-use tools hijack your real mouse cursor, steal window focus, spin up empty headless browsers without your logins, and burn 4–6 LLM screenshot round-trips per click.
-
-`fastuse` fixes the architecture:
-
-* **Zero Cursor Stealing:** Dispatches clicks, typing, and UI tree reads in the background via native OS APIs (`UI Automation` on Windows, `AXUIElement` + `CoreGraphics` on macOS). Keep working undisturbed while your agent operates windows behind the scenes.
-* **Zero Screenshots — Instant Semantic DOM & UIA Map (`<15–40ms`):** Reads live web pages (prioritizing dialogs, inputs, `<main>`, and `<article>` posts/tweets/messages) and native OS windows directly into a compact semantic map. `screenshot` is excluded from default MCP tools so frontier models never waste 4–8 seconds and thousands of vision tokens analyzing images.
-* **Think Once, Execute Like Muscle Memory (`steps` + `items` + Macros):** Every step in `browser_act` and `act` auto-polls the live DOM/UIA (`60ms` interval, up to `3.5s`) for modals, drawers, or inputs to mount — so the agent chains an entire multi-screen flow in **one call** without pausing to think between steps. For repetitive workflows (cold outreach DMs, multi-query search, lead scraping), pass `items: [...]` + `{{var}}` templates (or replay a saved macro via `macro_name`) to execute 10–50 items in a single turn with **zero LLM turns in between**.
-* **Your Real Browser, Logged In:** Connects directly to **Brave, Chrome, or Edge** over a Chrome Native Messaging Host (`fastuse browser-open`), keeping your logins, cookies, and active tabs intact — with an embedded extension inside the single binary that hot-reloads automatically on `fastuse setup`.
-* **Scoped activity indicators:** Browser batches show a toolbar badge in FastUse tabs. Background desktop actions can show an independent cursor. The screen-edge banner appears during foreground desktop input.
-
----
-
-## 📊 Measured Speed
-
-Tested on Windows 11 (AMD Ryzen 9 / RTX 3070), medians over persistent MCP sessions, compared to [cua-driver](https://github.com/trycua/cua) 0.37.0 (reproducible via `bench/`):
-
-| Operation | Standard Driver (`cua`) | `fastuse` | Speedup |
-|---|---|---|---|
-| **List windows** | 437 ms | **0.9 ms** | **~485x faster** |
-| **Read window UI tree** | 160 ms | **29 ms** | **~5.5x faster** |
-| **Click by element** | 16 ms | **1.8 ms** | **~9x faster** |
-| **`set_value` (20 chars)** | 16 ms | **2.2 ms** | **~7x faster** |
-| **Type 20 chars** | 153 ms | **3.6 ms** | **~42x faster** |
-| **Batch flow (`set` + `click` + `observe`)** | *Multiple round-trips* | **~66 ms** | **Single turn** |
-
----
-
-## 🚀 30-Second Quickstart
-
-### Step 1 — Install `fastuse`
-
-**Windows (PowerShell):**
-```powershell
-irm https://github.com/anassagd432/fastuse/releases/latest/download/install.ps1 | iex
-```
-
-**macOS / Linux (Terminal):** *(requires [Rust](https://rustup.rs) if compiling from source)*
-```bash
-curl -fsSL https://raw.githubusercontent.com/anassagd432/fastuse/main/install.sh | bash
-```
-
-Both installers unpack the binary, add `fastuse` to your `PATH`, extract the browser extension, register native messaging hosts for Chrome/Brave/Edge, and automatically run `fastuse setup` to configure **ChatGPT Codex CLI & Desktop app**, **Claude Code**, **Claude Desktop**, **Cursor**, **Windsurf**, and **Antigravity**.
-
----
-
-### Step 2 — Or Ask Your AI Agent to Install & Connect It Directly
-
-Paste this into **ChatGPT Codex**, **Claude Code**, **Cursor**, or **Antigravity**:
-
-```markdown
-Install and connect `fastuse` for desktop + browser automation:
-1. Install via `irm https://github.com/anassagd432/fastuse/releases/latest/download/install.ps1 | iex` (Windows) or `curl -fsSL https://raw.githubusercontent.com/anassagd432/fastuse/main/install.sh | bash` (macOS/Linux) if not already installed.
-2. Run `fastuse setup` and `fastuse doctor` so MCP, skills, and browser native messaging are registered for Codex, Claude, Cursor, and Antigravity.
-3. For browser tasks: `browser_act` auto-connects a browser; if the user already has Brave/Chrome open with logged-in tabs and the extension isn't attached there yet, use desktop `act` directly on that browser window (UIA/mouse/keyboard) or load `fastuse extension-path` at `chrome://extensions` / `brave://extensions` (`Developer mode` -> `Load unpacked`).
-```
-
-Manual MCP setup (if you ever configure a custom client by hand):
+![An MCP client sends requests to FastUse over stdio. FastUse reads web pages through a browser extension and desktop apps through native accessibility APIs.](assets/readme/routing.svg)
 
 <details>
-<summary><b>ChatGPT Codex / Claude Code / Cursor / Claude Desktop</b></summary>
+<summary><strong>Explore the MCP tools</strong></summary>
 
-Running `fastuse setup` configures all installed clients automatically. For manual registration:
+| Goal | MCP tools | What the agent can do |
+| --- | --- | --- |
+| Read a page | `browser_state` | Find links, fields and headings in a controlled tab. |
+| Use a site | `browser_act` | Navigate, fill forms, scroll, wait for content and extract text. |
+| Inspect an app | `list_windows`, `get_window_state` | Identify a window and read its controls. |
+| Use an app | `act` | Click controls, enter text and send shortcuts. |
+| Connect steps | `coordinate` | Pass extracted values between ordered stages. |
+| Repeat a task | `workflow` | Record, list and replay a saved sequence. |
+| Delegate a task | `delegate` | Hand a task to a configured model runner. |
 
-*Codex CLI / Desktop (`~/.codex/config.toml`):*
+Use `filter` to narrow a large page or window and `diff: true` to see changes since the last observation. Both `act` and `browser_act` support `optional: true` on individual steps. Set `observe: false` on a batch only when you can skip the final state check.
+
+The optional `screenshot` tool can help with canvas content. Set `FASTUSE_SCREENSHOT=1` in the server environment to expose it. On macOS, screen capture may require Screen Recording permission.
+
+</details>
+
+## Quickstart
+
+### 1. Install FastUse
+
+**Windows** · Download [install.ps1](https://github.com/anassagd432/fastuse/releases/latest/download/install.ps1) from the [latest release](https://github.com/anassagd432/fastuse/releases/latest). Review the script, then run it from its folder in PowerShell. It installs the released binary and runs setup. Open a new terminal afterward.
+
+```powershell
+.\install.ps1
+fastuse doctor
+```
+
+**macOS or Windows from source** · Install [Rust and Cargo](https://rustup.rs/) and Git, then run the following in a terminal.
+
+```sh
+git clone https://github.com/anassagd432/fastuse.git
+cd fastuse
+cargo install --path . --locked
+fastuse setup
+fastuse doctor
+```
+
+If the shell cannot find `fastuse`, check that Cargo’s `bin` directory is on your PATH.
+
+### 2. Connect your agent
+
+`fastuse setup` registers the browser bridge and updates detected client configurations for Antigravity, Codex, Claude Code, Claude Desktop, Cursor and Windsurf. Review the setup output, then restart your client. Use `fastuse setup --no-agy` to skip Antigravity integration.
+
+Try this **read-only request** in your agent first.
+
+> Use FastUse to list my open windows. Return only the app names. Leave every window as it is.
+
+If your agent can call `list_windows` and return the expected apps, the desktop connection works. On macOS, check **System Settings → Privacy & Security → Accessibility** if access is denied.
+
+<details>
+<summary><strong>Configure one MCP client manually</strong></summary>
+
+For a manual installation, skip automatic setup after building from source. Run `fastuse browser-install` if you need the browser bridge. Set the server command to the absolute path of the installed binary if your client cannot find `fastuse` on its PATH.
+
+For clients that use `mcpServers`, merge this entry into your existing JSON configuration.
+
+```json
+{
+  "mcpServers": {
+    "fastuse": { "command": "fastuse", "args": [] }
+  }
+}
+```
+
+For Codex, add this section to `~/.codex/config.toml` if it is missing.
+
 ```toml
 [mcp_servers.fastuse]
 command = "fastuse"
 args = []
 ```
 
-*Claude Code (CLI):*
-```powershell
-claude mcp add fastuse -- "$env:LOCALAPPDATA\Programs\fastuse\fastuse.exe"
-```
-
-*Cursor / Claude Desktop / Windsurf (`mcpServers` JSON):*
-```json
-{
-  "mcpServers": {
-    "fastuse": {
-      "command": "fastuse"
-    }
-  }
-}
-```
-*(Or use the full path `%LOCALAPPDATA%\Programs\fastuse\fastuse.exe` on Windows or `~/.local/bin/fastuse` on macOS.)*
+For Claude Code, run `claude mcp add fastuse -- fastuse`. Restart the client and check its tool list.
 
 </details>
 
----
+### 3. Connect a browser
 
-### Step 3 — Launch Your Browser Connected
+For Brave, Chrome or Edge, launch a separate automation profile for your first test.
 
-No manual `chrome://extensions` Developer Mode clicks needed. Run:
-
-```bash
-fastuse browser-open
-```
-
-* **Browser closed:** Opens Brave/Chrome/Edge directly with the extension attached and all your logins/cookies preserved.
-* **Browser already open:** Chromium ignores `--load-extension` on running processes, so `fastuse` launches an isolated automation window immediately — or run `fastuse browser-open --relaunch` to restart your main profile with `--restore-last-session` and keep all logins intact.
-
-Verify everything at any time:
-```bash
+```sh
+fastuse browser-open --isolated
 fastuse doctor
 ```
 
-Example output:
-```text
-Windows: UI Automation OK, Per-Monitor v2 HiDPI aware, background input OK, overlay ready (14 visible windows).
-Browser use:
-  native host manifest: installed (C:\Users\you\AppData\Local\fastuse\com.fastuse.browser.json)
-  connected: Brave (host pid file ...)
-```
+Check the browser connection in the diagnostic output. An isolated profile has its own sign-ins. To work in a profile you already use, follow the steps below.
 
----
+<details>
+<summary><strong>Use an existing tab or fix a disconnected browser</strong></summary>
 
-## 🛠️ Tool Catalog
+1. Run `fastuse extension-path` to find the unpacked extension.
+2. Open `brave://extensions`, `chrome://extensions` or `edge://extensions` in the intended profile. Enable **Developer mode**, choose **Load unpacked** and select that folder. If FastUse is already installed there, reload it.
+3. Run `fastuse doctor` again. On the page you want to share, open the FastUse extension and choose **Share this tab**.
+4. Ask your agent to read the shared page with `browser_state`. To stop access, select **Stop sharing this tab**.
 
-### 1. Browser Automation & Zero-Think Playbooks (`browser_act`, `browser_state`)
-Operates inside your Chromium browser via the embedded MV3 extension + native messaging bridge — **zero screenshots, zero LLM pauses between steps**:
+`fastuse browser-open` can reuse a connected browser. If the browser is running without a connection, FastUse may open an isolated window. Save your work before using `--relaunch`, which restarts the browser.
 
-| Tool | Description |
-|---|---|
-| `browser_act` | Execute complete web flows or multi-item playbooks in **one call** (`navigate`, `new_tab`, `switch_tab`, `close_tab`, `back`, `forward`, `reload`, `click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `select`, `press`, `scroll`, `wait`, `extract`). Auto-waits up to 3.5s per step for modals/inputs to mount on the live DOM. Supports `items: [...]` + `{{var}}` batch templates, `macro_save` / `macro_name`, `optional: true` steps, `observe: false`, `diff: true`, and `filter`. |
-| `browser_state` | Reads visible tabs as a compact semantic DOM map (<15ms, zero vision tokens; dialogs, inputs, and `<main>` prioritized automatically). |
+</details>
 
-**Single-Turn Blind Flow (Live-DOM Auto-Wait across pages & modals):**
+## Examples
+
+### Read a heading in one call
+
+Pass this JSON to `browser_act`. It opens an example page, waits for the heading, then reads it. The expected heading is **Example Domain**.
+
 ```json
 {
+  "session_id": "heading-check",
   "steps": [
-    { "tool": "navigate", "url": "https://github.com/anassagd432/fastuse" },
-    { "tool": "click", "target": "Issues" },
-    { "tool": "fill", "target": "Search", "value": "is:open" },
-    { "tool": "press", "key": "Enter" }
+    { "tool": "navigate", "url": "https://example.com/" },
+    { "tool": "wait", "selector": "h1" },
+    { "tool": "extract", "selector": "h1", "save_as": "heading" }
   ]
 }
 ```
 
-**Multi-Item Muscle-Memory Playbook (Think once upfront, execute 10 items with 0 LLM turns between items):**
+<details>
+<summary><strong>Repeat the same steps on several pages</strong></summary>
+
+Use `items` to substitute each URL into a sequence. This example saves a reusable macro named `read_headings`.
+
 ```json
 {
-  "macro_save": "send_cold_dm",
+  "macro_save": "read_headings",
   "items": [
-    { "url": "https://x.com/lead1", "dm": "Hey! Saw your post on..." },
-    { "url": "https://x.com/lead2", "dm": "Quick question about..." }
+    { "url": "https://example.com/" },
+    { "url": "https://example.org/" }
   ],
   "steps": [
     { "tool": "navigate", "url": "{{url}}" },
-    { "tool": "click", "target": "Button:Message" },
-    { "tool": "fill", "target": "Start a new message", "text": "{{dm}}" },
-    { "tool": "press", "key": "Enter" }
-  ],
-  "observe": false
+    { "tool": "wait", "selector": "h1" },
+    { "tool": "extract", "selector": "h1" }
+  ]
 }
 ```
 
-**Replay a Saved Macro on a New Batch (0 planning overhead):**
+To reuse it, call `browser_act` with a new list.
+
 ```json
 {
-  "macro_name": "send_cold_dm",
-  "items": [
-    { "url": "https://x.com/lead3", "dm": "Hey! Quick question..." },
-    { "url": "https://x.com/lead4", "dm": "Loved your latest release..." }
-  ],
-  "observe": false
+  "macro_name": "read_headings",
+  "items": [{ "url": "https://example.net/" }]
 }
 ```
 
-### 2. Desktop Automation (`act`, `get_window_state`, `list_windows`)
-Operates any Win32, WPF, WinUI, Cocoa, AppKit, or Electron desktop application:
+</details>
 
-| Tool | Description |
-|---|---|
-| `act` | Execute an end-to-end desktop workflow or multi-item playbook in one turn (`click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `wait`). Auto-waits up to 2s for menus/dialogs to open. Supports `items: [...]` + `{{var}}`, `macro_save` / `macro_name`, `optional: true`, `annotations: true`, `observe: false`, `diff: true`, and `filter`. |
-| `get_window_state` | Reads an app's UI hierarchy cleanly (`max_elements`, `filter`, `diff`, `details`) via event-driven incremental UIA (`< 20 ms` cold, sub-ms incremental) with zero vision tokens. |
-| `list_windows` | Lists all visible top-level windows with title, PID, process name, and bounds in `< 1 ms`. |
-| `coordinate` | Runs explicit `browser` and `desktop` stages in sequence with shared `{{state}}` extraction and strict transition checks. |
-| `workflow` | Records verified workflows with stable fallback selectors (`record_start`/`record_stop`), lists saved flows, and replays with exactly-once non-replay on ambiguous results. |
+<details>
+<summary><strong>Type a draft in a desktop app</strong></summary>
 
-*(Note: Visual `screenshot` is hidden from default MCP tools so agents stay 100% on the fast semantic path; set `FASTUSE_SCREENSHOT=1` only if you need raw pixel capture for 3D canvas/games.)*
+Open a blank Notepad document on Windows. Use `list_windows` and `get_window_state` to confirm the target. For a single matching window, pass this to `act`.
 
 ```json
 {
   "window": "Notepad",
-  "observe": false,
-  "steps": [
-    { "tool": "type_text", "text": "Written in the background with zero focus steal.\n" },
-    { "tool": "hotkey", "keys": "ctrl+s" }
-  ]
+  "steps": [{ "tool": "type_text", "text": "Release checklist\n" }]
 }
 ```
 
-### 3. Local Models — Ollama & GGUF (`delegate`, `fastuse run`)
-Stop burning expensive Claude Code, Cursor, or Codex quota on multi-step UI loops. Run UI automation 100% locally at zero token cost via **Ollama** or any local **`.gguf`** model (`llama-server`):
+If several windows match, use the specific `window_id` from `list_windows`. Check the resulting text before saving or repeating the action.
 
-* **MCP Offload (`delegate` tool):** Frontier models call `delegate` once (`~80 tokens`); `fastuse` runs the full UI/browser loop on your local Ollama/GGUF model without sending repo context on every click, returning a single summary line.
-* **Standalone CLI:**
-```bash
-# Inspect local Ollama & llama-server backends
+</details>
+
+<details>
+<summary><strong>Run with a local model or use push-to-talk</strong></summary>
+
+The default build includes the model runner. With Ollama running and the model installed, try the following commands.
+
+```sh
 fastuse models
-
-# Auto-detect local Ollama, llama-server, or API key
-fastuse run "Open Notepad and type a release checklist"
-
-# Target a specific Ollama model, local .gguf file, explicit mode, or saved workflow
-fastuse run --provider ollama --model qwen2.5:7b "Open github.com in Brave and check issues"
-fastuse run --gguf ./models/qwen2.5-7b-instruct-q4_k_m.gguf "Open Calculator and compute 42 * 19"
-fastuse run --workflow my_saved_flow
-
-# Push-to-talk voice mode (explicit STT provider + transcript correction & confirmation)
-fastuse voice --stt-provider openai
-
-# Privacy-safe p50/p95 report & combined browser + desktop HTML dashboard
-fastuse report
-fastuse dashboard --open
+fastuse run --provider ollama --model qwen2.5:7b "List the open windows"
 ```
 
+For a local GGUF file, install `llama-server` and use `fastuse run --gguf ./model.gguf "List the open windows"`. Run a saved workflow with `fastuse run --workflow my_saved_flow`.
+
+For push-to-talk, choose a speech provider explicitly. For example, `fastuse voice --stt-provider openai` sends audio to OpenAI and requires credentials. See `fastuse --help` for available options.
+
+</details>
+
+## Performance
+
+![Historical Windows medians in milliseconds. List windows 0.9, click 1.8, set a value 2.2, type 20 characters 3.6, read the UI tree 29.0.](assets/readme/latency.svg)
+
+These [historical measurements](https://github.com/anassagd432/fastuse/blob/a51a1ef63a5a181e2add71f95f975615c3d1b596/README.md#L35-L46) cover individual operations in a persistent MCP session on Windows 11 with an AMD Ryzen 9 and RTX 3070. A full task also includes model responses, page loads and any approvals.
+
+<details>
+<summary><strong>View the numbers and measure your setup</strong></summary>
+
+| Desktop operation | Median |
+| --- | ---: |
+| List windows | 0.9 ms |
+| Click an element | 1.8 ms |
+| Set a 20-character value | 2.2 ms |
+| Type 20 characters | 3.6 ms |
+| Read a window’s UI tree | 29 ms |
+| Set a value, click and observe in one batch | ~66 ms |
+
+Run `fastuse report` to inspect local latency percentiles or `fastuse dashboard --open` to view the HTML report. The [benchmark scripts](bench/) include the Windows test harness.
+
+</details>
+
+## Permissions
+
+- **Browser scope.** The extension works with tabs it opens and eligible tabs you share. It blocks [selected sensitive domains](extension/background.js), including some payment and sign-in pages. Use the extension popup to pause it. Desktop automation has separate permissions.
+- **Foreground input.** Hotkeys and steps with `delivery_mode: "foreground"` can interrupt you. Check the target window first.
+- **Data handling.** FastUse runs on your machine. Your MCP client and configured model or speech provider may receive page content, window titles, text or audio. Choose a provider appropriate for the data.
+- **Uncertain results.** If an action times out, inspect the current state before retrying. A click on a download link alone cannot confirm that a file finished downloading.
+
 ---
 
-## 🔧 Architecture
-
-```text
-   ┌─────────────────────────────────────────────────────────────┐
-   │        MCP CLIENT (Claude Code / Cursor / Antigravity)      │
-   └───────────────┬─────────────────────────────┬───────────────┘
-                   │ stdio JSON-RPC              │ stdio JSON-RPC
-                   ▼                             ▼
-   ┌───────────────────────────────┐ ┌───────────────────────────┐
-   │     DESKTOP ENGINE (act)      │ │   BROWSER ENGINE (MV3)    │
-   │   Windows: UIA + Win32 Msg    │ │   Brave · Chrome · Edge   │
-   │   macOS:   AX + CoreGraphics  │ │   Native Messaging Host   │
-   └───────────────┬───────────────┘ └─────────────┬─────────────┘
-                   └──────────────┬────────────────┘
-                                  ▼
-      ┌───────────────────────────────────────────────────────┐
-      │   VISUAL OVERLAY (Excluded from screen capture)       │
-      │   Independent Brand-Blue Cursor + Edge Glow Aura      │
-      └───────────────────────────────────────────────────────┘
-```
-
----
-
-## 🔒 Safety & Privacy
-
-* **Background-First & Focus Isolation:** Operations never steal focus unless `delivery_mode: "foreground"` is requested.
-* **Sensitive Site Blocklist:** Built-in refusal prevents automated reading or input on banking, payment, password manager, and credential domains (`paypal.com`, `stripe.com`, `accounts.google.com`, `1password.com`, `bitwarden.com`, etc.).
-* **Visual Accountability:** Always shows a translucent edge glow and cursor badge while an agent is interacting with your screen.
-* **Capture Privacy:** The overlay uses `WDA_EXCLUDEFROMCAPTURE` so screenshots captured for vision fallbacks stay clean.
-
----
-
-## 📄 License
-
-MIT License. See [LICENSE](LICENSE) for details.
+[MIT License](LICENSE) · [Releases](https://github.com/anassagd432/fastuse/releases) · [Report an issue](https://github.com/anassagd432/fastuse/issues)

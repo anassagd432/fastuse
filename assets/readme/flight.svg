@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="title description" font-family="Arial, sans-serif">
+  <title id="title">FastUse</title>
+  <desc id="description">Browser and desktop automation via MCP. The FastUse wing follows blue flight paths.</desc>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .fly { animation: fly 6s ease-in-out infinite }
+      .stream { animation: stream 3s linear infinite }
+      .shine { animation: shine 6s ease-in-out infinite }
+    }
+    @keyframes fly {
+      0%, 100% { transform: translate(0,0) }
+      37% { transform: translate(-13px,5px) }
+      56% { transform: translate(20px,-9px) }
+    }
+    @keyframes stream { to { stroke-dashoffset: -1200 } }
+    @keyframes shine {
+      0%, 32% { transform: translateX(-220px) }
+      60%, 100% { transform: translateX(550px) }
+    }
+  </style>
+  <defs>
+    <radialGradient id="sky" cx="78%" cy="50%" r="62%" gradientTransform="translate(0 -0.5) scale(1 2)">
+      <stop stop-color="#174eae"/><stop offset=".45" stop-color="#0b295b"/><stop offset="1" stop-color="#061224"/>
+    </radialGradient>
+    <linearGradient id="wake">
+      <stop stop-color="#2b9aff" stop-opacity="0"/><stop offset=".52" stop-color="#62cfff"/><stop offset="1" stop-color="#2b77ff"/>
+    </linearGradient>
+    <linearGradient id="flash"><stop stop-color="#ebfcff" stop-opacity="0"/><stop offset=".5" stop-color="#ebfcff" stop-opacity=".38"/><stop offset="1" stop-color="#ebfcff" stop-opacity="0"/></linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.25" fill="#a5daff" opacity=".22"/></pattern>
+    <path id="cross" d="M-7 0H7M0 -7V7" stroke="#92c8ff" stroke-width="1.6"/>
+    <clipPath id="frame"><rect width="1200" height="420" rx="26"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="420" fill="url(#sky)"/>
+    <path d="M530 0H1200V420H530Z" fill="url(#grid)"/>
+    <g transform="translate(920 210)" stroke="#8ccfff" stroke-opacity=".23" fill="none">
+      <circle r="187"/><circle r="208" stroke-dasharray="1 9" stroke-width="6"/><circle r="266"/>
+      <path d="M-310 0H310 M0 -270V270" stroke-dasharray="4 6"/>
+      <path d="M-187 0A187 187 0 0 1 -93.5 -161.95M187 0A187 187 0 0 1 93.5 161.95" stroke="#91e5ff" stroke-width="2.5" stroke-opacity=".78"/>
+      <use href="#cross" x="-187"/><use href="#cross" x="187"/>
+    </g>
+    <g fill="none" stroke="url(#wake)">
+      <path d="M386 455 C604 392 640 208 886 212 S1100 68 1270 66" opacity="0.74" stroke-width="2"/>
+      <path d="M392 462 C609 383 648 212 886 214 S1100 77 1270 72" opacity="0.21" stroke-width="1"/>
+      <path d="M398 469 C614 374 656 216 886 216 S1100 86 1270 78" opacity="0.21" stroke-width="1"/>
+      <path d="M404 476 C619 365 664 220 886 218 S1100 95 1270 84" opacity="0.21" stroke-width="1"/>
+      <path d="M410 483 C624 356 672 224 886 220 S1100 104 1270 90" opacity="0.74" stroke-width="2"/>
+      <path d="M416 490 C629 347 680 228 886 222 S1100 113 1270 96" opacity="0.21" stroke-width="1"/>
+      <path d="M422 497 C634 338 688 232 886 224 S1100 122 1270 102" opacity="0.21" stroke-width="1"/>
+      <path d="M428 504 C639 329 696 236 886 226 S1100 131 1270 108" opacity="0.21" stroke-width="1"/>
+      <path d="M434 511 C644 320 704 240 886 228 S1100 140 1270 114" opacity="0.74" stroke-width="2"/>
+      <path d="M440 518 C649 311 712 244 886 230 S1100 149 1270 120" opacity="0.21" stroke-width="1"/>
+      <path d="M446 525 C654 302 720 248 886 232 S1100 158 1270 126" opacity="0.21" stroke-width="1"/>
+      <path d="M452 532 C659 293 728 252 886 234 S1100 167 1270 132" opacity="0.21" stroke-width="1"/>
+      <path d="M458 539 C664 284 736 256 886 236 S1100 176 1270 138" opacity="0.74" stroke-width="2"/>
+      <path d="M464 546 C669 275 744 260 886 238 S1100 185 1270 144" opacity="0.21" stroke-width="1"/>
+      <path d="M470 553 C674 266 752 264 886 240 S1100 194 1270 150" opacity="0.21" stroke-width="1"/>
+      <path d="M476 560 C679 257 760 268 886 242 S1100 203 1270 156" opacity="0.21" stroke-width="1"/>
+      <path d="M482 567 C684 248 768 272 886 244 S1100 212 1270 162" opacity="0.74" stroke-width="2"/>
+      <path d="M488 574 C689 239 776 276 886 246 S1100 221 1270 168" opacity="0.21" stroke-width="1"/>
+    </g>
+    <g stroke="#bcefff" stroke-width="3" fill="none" stroke-linecap="round">
+      <path class="stream" d="M410 483C624 356 672 224 886 220S1100 104 1270 90" stroke-dasharray="47 1153"/>
+      <path class="stream" d="M458 539C664 284 736 256 886 236S1100 176 1270 138" stroke-dasharray="24 1176" style="animation-delay:-1.6s"/>
+    </g>
+    <g transform="translate(917 210) rotate(-12) scale(.71) translate(-256 -256)">
+      <g class="fly">
+
+  <defs>
+    <linearGradient id="glassBody3" x1="12%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#8AB9E4" stop-opacity="0.78"/>
+      <stop offset="40%" stop-color="#2D5F9C" stop-opacity="0.86"/>
+      <stop offset="78%" stop-color="#193A78" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#2F6BFF" stop-opacity="0.94"/>
+    </linearGradient>
+    <radialGradient id="glow3" cx="68%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#76B4FF" stop-opacity="0.65"/>
+      <stop offset="65%" stop-color="#2F6BFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B1A34" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2F9FF" stop-opacity="0.96"/>
+      <stop offset="45%" stop-color="#8BBDF2" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#C8E4FF" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="sheen3" x1="0%" y1="0%" x2="80%" y2="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.56"/>
+      <stop offset="50%" stop-color="#D4ECFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="drop3" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#081428" flood-opacity="0.34"/>
+    </filter>
+    <clipPath id="clip3">
+      <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z"/>
+    </clipPath>
+  </defs>
+  <g filter="url(#drop3)">
+    <!-- Swept supersonic wing body -->
+    <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="url(#glassBody3)"/>
+    <g clip-path="url(#clip3)">
+      <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="url(#glow3)"/>
+      <!-- Upper facet sheen -->
+      <path d="M60,80 L470,256 L132,256 Z" fill="url(#sheen3)"/>
+      <!-- Lower deep shadow facet for liquid-glass depth -->
+      <path d="M60,430 L470,256 L132,256 Z" fill="#0A1B3D" opacity="0.28"/>
+      <!-- Precision dark center speed channel (clean lightning-slash) -->
+      <path d="M132,256 L300,224 L274,256 L378,256 L210,288 L236,256 Z" fill="#0B1320" opacity="0.92"/>
+      <!-- Crisp ridge highlight line -->
+      <path d="M132,256 L428,256" fill="none" stroke="#B6DEFF" stroke-width="2" opacity="0.22"/>
+    </g>
+    <!-- Crisp outer liquid-glass border -->
+    <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="none" stroke="url(#rim3)" stroke-width="6.5" stroke-linejoin="round"/>
+  </g>
+
+        <g clip-path="url(#clip3)">
+          <path class="shine" transform="translate(-220)" fill="url(#flash)" d="M-150 0H-5L140 512H-5Z"/>
+        </g>
+      </g>
+    </g>
+    <g transform="translate(68 0)">
+      <path d="M0 107L12 83H23L11 107ZM18 107L30 83H41L29 107ZM36 107L48 83H59L47 107Z" fill="#65cfff"/>
+      <text x="79" y="104" fill="#a9dbff" font-family="monospace" font-size="24" font-weight="bold" letter-spacing="3">MCP SERVER</text>
+      <text x="-7" y="241" fill="#f3f8ff" font-weight="bold" font-size="144" letter-spacing="-8">FastUse</text>
+      <text y="316" fill="#c6defa" font-size="36" letter-spacing="-.9">Browser and desktop automation</text>
+    </g>
+  </g>
+</svg>
