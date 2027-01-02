@@ -407,10 +407,10 @@ async function removeVerified(tabs, ids) {
   } finally {clearTimeout(timeout);}
 }
 function closeTarget(p) {
-  const close = p.steps.filter(s=>s.tool==='close_tab');
+  const close = (Array.isArray(p.steps) ? p.steps : []).filter(s=>s.tool==='close_tab');
   if (!close.length) return null;
   const id = close[0].tab ?? p.tab;
-  if (p.steps.length !== 1 || !Number.isSafeInteger(id) || id<=0 ||
+  if (p.items || p.macro || p.steps.length !== 1 || !Number.isSafeInteger(id) || id<=0 ||
       (p.tab !== undefined && p.tab !== id) || Object.keys(close[0]).some(k=>!['tool','tab'].includes(k)))
     throw Error('Specify one exact owned tab ID from a fresh list. For personal tabs use Review tabs.');
   return id;
@@ -425,6 +425,7 @@ async function closeOwned(job) {
     throw Error('Tab changed or unavailable. Check owned tabs again or use Review tabs.');
   inventories.delete(job.scope);
   job.sentClose=true;
+  job.closeTime=performance.now();
   await removeVerified(tabs.filter(a=>a.windowId===t.windowId),[t.id]);
   return {tab:null,msg:'ok: verified close_tab '+t.id};
 }
@@ -435,7 +436,7 @@ async function listTabs(p = {}) {
   const mine = tabs
     .filter((tab) => allowed(tab, st, ses, scope))
     .sort((a, b) => (a.windowId - b.windowId) || ((a.index ?? 0) - (b.index ?? 0)));
-  if (await onWindows) {
+  if (await onWindows && !p.background_context) {
     inventories.set(scope,{time:Date.now(),ids:new Map(mine.filter(t=>ses.owned.includes(t.id)).map(t=>[t.id,identity(t)]))});
     if (inventories.size>128) inventories.delete(inventories.keys().next().value);
   }
@@ -456,10 +457,11 @@ async function listTabs(p = {}) {
 async function pickTab(id, scope = 'default') {
   if (id !== undefined && id !== null) {
     const t = await chrome.tabs.get(id).catch(() => null);
+    if (await onWindows && (!t || !await controllable(t,scope))) throw Error('Tab unavailable in this FastUse session.');
     if (!t) throw new Error('no tab ' + id);
     const why = blockedReason(t.pendingUrl || t.url || '');
     if (why) throw new Error(why);
-    if (!(await controllable(t, scope))) throw new Error('tab ' + id + ' is not one the agent may use: open pages with browser_act (navigate), or ask the user to share that tab in the fastuse popup');
+    if (!await onWindows && !(await controllable(t, scope))) throw new Error('tab ' + id + ' is not one the agent may use: open pages with browser_act (navigate), or ask the user to share that tab in the fastuse popup');
     return t;
   }
   const t = await currentTab(scope);
@@ -500,6 +502,10 @@ async function read(tab, p) {
 }
 
 async function pageState(p) {
+  if (await onWindows && p.tab == null && !await currentTab(scopeOf(p))) {
+    const tabs = await listTabs(p);
+    if (!tabs.tabs.length) return {tabs,tab:{},page:{text:'No controllable tabs. For personal copies use Review tabs in FastUse. Never close by index, focus or keyboard.'}};
+  }
   const st = await read(await pickTab(p.tab, scopeOf(p)), p);
   st.tabs = await listTabs(p);
   return st;
@@ -607,7 +613,9 @@ function normalizeUrl(u) {
 
 async function actRun(p, msgId = null) {
   const scope = scopeOf(p);
-  const closeId = await onWindows ? closeTarget(p) : null;
+  const windows = await onWindows;
+  const closeId = windows ? closeTarget(p) : null;
+  const expires = performance.now() + (Number.isFinite(p.deadline_ms) ? Math.min(120000,Math.max(100,p.deadline_ms)) : 30000);
   const seen = inventories.get(scope);
   if (closeId) p = {...p,tab:closeId};
   if (p.focus) throw new Error('browser tasks cannot activate or focus tabs');
@@ -640,7 +648,9 @@ async function actRun(p, msgId = null) {
         return { ...cached, deduplicated: true };
       }
     }
+    if (windows && performance.now() >= expires) throw Error('Browser job expired in queue');
     const job = { closeId, seen, id: crypto.randomUUID(), requestId, scope, tabId: null, controller: new AbortController(), progress: null };
+    const timer = windows ? setTimeout(()=>cancelJob(job),expires-performance.now()) : null;
     jobs.set(scope, job);
     if (requestId) inFlightRequests.set(requestId, job);
     const started = performance.now();
@@ -655,7 +665,7 @@ async function actRun(p, msgId = null) {
       recordCompletedRequest(requestId, result);
       return result;
     } catch (err) {
-      if (requestId && isNonRetryableError(err)) {
+      if (requestId && (job.sentClose || isNonRetryableError(err))) {
         const msg = String(err && err.message ? err.message : err);
         recordCompletedRequest(requestId, {
           failed: true,
@@ -667,6 +677,7 @@ async function actRun(p, msgId = null) {
       }
       throw err;
     } finally {
+      clearTimeout(timer);
       jobs.delete(scope);
       if (requestId) inFlightRequests.delete(requestId);
       if (job.tabId !== null) {
@@ -709,8 +720,10 @@ async function executeBatch(p, job, msgId) {
       try {
         if (tab) tab = await pickTab(tab.id, scopeOf(p));
         firstDispatchMs ??= performance.now() - started;
-        if (firstInjectedMs === null) firstInjectedMs = firstDispatchMs;
+        if (!job.closeId && firstInjectedMs === null) firstInjectedMs = firstDispatchMs;
+        if (signal.aborted) throw Error('Browser task cancelled');
         const r = await tabStep(s, tab, job);
+        if (job.sentClose) firstInjectedMs = job.closeTime - started;
         tab = r.tab;
         await mark(tab);
         if (tab) {
@@ -721,7 +734,7 @@ async function executeBatch(p, job, msgId) {
         stepReports.push({ index: i, tool: s.tool, dispatched: true, ambiguous: false, ok: true });
       } catch (e) {
         log.push(i + 1 + '. FAILED ' + s.tool + ': ' + (e && e.message ? e.message : e));
-        if (job.sentClose) ambiguous = true;
+        if (job.sentClose) { ambiguous = true; firstInjectedMs = job.closeTime - started; }
         stepReports.push({ index: i, tool: s.tool, dispatched: !!job.sentClose, ambiguous: !!job.sentClose, ok: false, error: e?.message || String(e) });
         failed = true;
       }
@@ -861,6 +874,7 @@ async function executeBatch(p, job, msgId) {
     }
   }
   if (p.observe !== false) result.tabs = await listTabs(p);
+  if (failed && job.closeId) inventories.delete(job.scope);
   return result;
 }
 
@@ -993,6 +1007,11 @@ const METHODS = {
   'page.captureScoped': captureScopedVisual,
   'act.run': actRun,
   'act.runScoped': actRun,
+  // Dedicated method: older extensions fail closed instead of ignoring step.tab.
+  'act.closeOwned': async (p,id) => {
+    if (!await onWindows || !closeTarget(p)) throw Error('Expected one owned Windows tab ID');
+    return actRun(p,id);
+  },
   'act.cancel': actCancel,
   'guide.set': guideSet,
   'guide.clear': guideClear,

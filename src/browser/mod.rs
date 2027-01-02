@@ -350,7 +350,7 @@ fn call_raw_stream(
     if hs.is_empty() {
         return Err(CallErr::NoHost { stale_pruned: 0 });
     }
-    let is_mutating = matches!(method, "act.run" | "act.runScoped");
+    let is_mutating = matches!(method, "act.run" | "act.runScoped" | "act.closeOwned");
     let req_id_opt = params
         .get("request_id")
         .and_then(|v| v.as_str())
@@ -548,6 +548,12 @@ pub fn call_auto_stream(
         Err(CallErr::Msg(e)) => Err(e),
         Err(CallErr::Ambiguous(e)) => Err(format!("ambiguous: {e}")),
         Err(CallErr::NoHost { stale_pruned }) => {
+            #[cfg(windows)]
+            if method=="page.stateScoped"&&params["background_context"]==true{return Err("No FastUse browser session".into())}
+            #[cfg(windows)]
+            if params["steps"].as_array().is_some_and(|steps|steps.iter().any(|s|s["tool"]=="close_tab")){
+                return Err("FastUse disconnected. Check the tab in your browser before trying again.".into())
+            }
             if cfg!(test) || std::env::var_os("FASTUSE_NO_AUTOLAUNCH").is_some() {
                 return Err(no_browser_err());
             }
@@ -861,6 +867,10 @@ impl Browser {
         }
         let next_sid = format!("s{:08}", self.snap + 1);
         params["snap"] = json!(next_sid);
+        #[cfg(windows)]
+        if a["background_context"] == true {
+            params["background_context"] = json!(true);
+        }
         let details = a.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
         let diff = a.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
         let filter = a
@@ -875,6 +885,10 @@ impl Browser {
             None,
         )?;
         let st = info.value;
+        #[cfg(windows)]
+        if st["tab"]["id"].is_null() && st["tabs"]["tabs"].as_array().is_some_and(Vec::is_empty) {
+            return Ok((format!("{}No controllable tabs. For personal tabs, use Review tabs in FastUse. Never use keyboard shortcuts to close.",format_tabs(&st["tabs"],None)),BrowserCallMeta::default()));
+        }
         let tabs = match st.get("tabs") {
             Some(t) if t.is_object() => t.clone(),
             _ => call(
@@ -1017,6 +1031,10 @@ impl Browser {
             for step in steps {
                 step_gate(step, tainted_hint)?;
             }
+            #[cfg(windows)]
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             total_steps += steps.len();
             if steps.iter().any(|s| {
                 matches!(
@@ -1048,6 +1066,10 @@ impl Browser {
                 "snap_next": format!("s{:08}", self.snap + 1),
                 "observe": observe_this,
             });
+            #[cfg(windows)]
+            if let Some(n) = a["deadline_ms"].as_u64() {
+                params["deadline_ms"] = json!(n.clamp(100, 120000));
+            }
             for k in ["tab", "text", "session_id", "annotations", "focus"] {
                 if let Some(v) = a.get(k) {
                     params[k] = v.clone();
@@ -1061,8 +1083,13 @@ impl Browser {
             }
 
             let bridge_started = Instant::now();
+            let method = if cfg!(windows) && steps.iter().any(|s| s["tool"] == "close_tab") {
+                "act.closeOwned"
+            } else {
+                "act.runScoped"
+            };
             let info = match call_auto_stream(
-                "act.runScoped",
+                method,
                 params,
                 Duration::from_secs(120),
                 progress,

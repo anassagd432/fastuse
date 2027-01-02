@@ -169,6 +169,8 @@ pub fn base_tools() -> Vec<Value> {
     #[cfg(windows)]
     if let Some(t) = list.iter_mut().find(|t| t["name"] == "browser_act") {
         t["description"]=json!(format!("Close only a single fresh owned tab ID from browser_state. Ask once if ambiguous. For personal copies ask the user to use Review tabs in FastUse. Never switch, navigate or use key shortcuts to close. Stop after a failed or uncertain close. {}",t["description"].as_str().unwrap_or_default()));
+        t["inputSchema"]["properties"]["deadline_ms"] =
+            json!({"type":"integer","minimum":100,"maximum":120000});
         t["inputSchema"]["properties"]["steps"]["items"]["properties"]["tab"] =
             json!({"type":"integer","description":"Exact fresh owned ID for close_tab"});
     }

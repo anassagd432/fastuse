@@ -10,6 +10,9 @@ ORIGIN = "chrome-extension://andnpcpahlilpjlipaogpekbnljedfcb/"
 
 with tempfile.TemporaryDirectory(prefix="fastuse-fake-host-") as data_dir:
     env = dict(os.environ, FASTUSE_DATA_DIR=data_dir, FASTUSE_METRICS_PATH=os.path.join(data_dir, "metrics.jsonl"))
+    if sys.platform=="win32":
+        # The denial check is headless. Never open a consent card on the operator desktop.
+        env["FASTUSE_CURSOR"]="0"
     host = subprocess.Popen([exe, ORIGIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
     seen = []
 
