@@ -352,12 +352,93 @@ function waitLoaded(tabId, signal, limit = 15000) {
   });
 }
 
+
+// Only Windows opts into this stricter protocol. Never publish personal snapshots.
+const onWindows = chrome.runtime.getPlatformInfo().then(p => p.os === 'win');
+const inventories = new Map();
+const revisions = new Map();
+chrome.tabs.onUpdated.addListener((id, change) => {
+  if (change.status === 'loading' || change.url) revisions.set(id, (revisions.get(id) || 0) + 1);
+});
+chrome.tabs.onRemoved.addListener(id => revisions.delete(id));
+function identity(t) {
+  return JSON.stringify([t.id, t.windowId, t.url, t.title, t.index, t.active, revisions.get(t.id)]);
+}
+function safeCopy(t, st) {
+  return !st.paused && !t.incognito && !t.pinned && !t.audible && !t.pendingUrl &&
+    t.status === 'complete' && !blockedReason(t.url) && !st.unshared.includes(originOf(t.url));
+}
+let review;
+async function reviewCopies(m, sender) {
+  if (sender.url !== chrome.runtime.getURL('popup.html') || sender.id !== chrome.runtime.id ||
+      !await onWindows) throw Error('Unavailable');
+  const snapshot = review;
+  review = null;
+  const [tabs, st, ses] = await Promise.all([
+    chrome.tabs.query({currentWindow:true}), settings(), sessionGet()
+  ]);
+  const eligible = tabs.filter(t => safeCopy(t, st) && !ses.owned.includes(t.id));
+  const signature = JSON.stringify(eligible.map(identity));
+  if (m.type === 'review') {
+    review = {signature, token:crypto.randomUUID(), time:Date.now()};
+    return {token:review.token, copies:eligible.map(({id,title,url,index,active}) =>
+      ({id,title,url,index,active}))};
+  }
+  const ids = m.ids;
+  if (!snapshot || snapshot.token !== m.token || Date.now()-snapshot.time > 60000 ||
+      signature !== snapshot.signature || !Array.isArray(ids) || !ids.length ||
+      new Set(ids).size !== ids.length || !tabs.some(t=>!ids.includes(t.id) && originOf(t.url)) ||
+      !ids.every(id=>eligible.some(t=>t.id===id))) return {error:'Tabs changed. Review again.'};
+  return removeVerified(tabs, ids);
+}
+async function removeVerified(tabs, ids) {
+  let timeout;
+  try {
+    await Promise.race([chrome.tabs.remove(ids), new Promise((_,reject)=>{
+      timeout=setTimeout(reject,3000);
+    })]);
+    const after = await chrome.tabs.query({});
+    if (ids.some(id=>after.some(t=>t.id===id)) ||
+        tabs.some(t=>!ids.includes(t.id) && !after.some(a=>a.id===t.id && a.windowId===t.windowId)))
+      throw Error();
+    return {closed:ids.length};
+  } catch {
+    throw Error('Ambiguous close. Check tabs and any page dialog before giving a new instruction.');
+  } finally {clearTimeout(timeout);}
+}
+function closeTarget(p) {
+  const close = p.steps.filter(s=>s.tool==='close_tab');
+  if (!close.length) return null;
+  const id = close[0].tab ?? p.tab;
+  if (p.steps.length !== 1 || !Number.isSafeInteger(id) || id<=0 ||
+      (p.tab !== undefined && p.tab !== id) || Object.keys(close[0]).some(k=>!['tool','tab'].includes(k)))
+    throw Error('Specify one exact owned tab ID from a fresh list. For personal tabs use Review tabs.');
+  return id;
+}
+async function closeOwned(job) {
+  const [tabs,st,ses] = await Promise.all([chrome.tabs.query({}), settings(), sessionGet()]);
+  const t = tabs.find(t=>t.id===job.closeId);
+  const seen = inventories.get(job.scope);
+  if (!t || !seen || seen!==job.seen || Date.now()-seen.time>30000 ||
+      !ses.owned.includes(t.id) || !allowed(t,st,ses,job.scope) || !safeCopy(t,st) ||
+      seen.ids.get(t.id)!==identity(t) || job.controller.signal.aborted)
+    throw Error('Tab changed or unavailable. Check owned tabs again or use Review tabs.');
+  inventories.delete(job.scope);
+  job.sentClose=true;
+  await removeVerified(tabs.filter(a=>a.windowId===t.windowId),[t.id]);
+  return {tab:null,msg:'ok: verified close_tab '+t.id};
+}
+
 async function listTabs(p = {}) {
   const [tabs, ses, st] = await Promise.all([chrome.tabs.query({}), sessionGet(), settings()]);
   const scope = scopeOf(p);
   const mine = tabs
     .filter((tab) => allowed(tab, st, ses, scope))
     .sort((a, b) => (a.windowId - b.windowId) || ((a.index ?? 0) - (b.index ?? 0)));
+  if (await onWindows) {
+    inventories.set(scope,{time:Date.now(),ids:new Map(mine.filter(t=>ses.owned.includes(t.id)).map(t=>[t.id,identity(t)]))});
+    if (inventories.size>128) inventories.delete(inventories.keys().next().value);
+  }
   return {
     tabs: mine.map((t) => ({
       id: t.id,
@@ -509,6 +590,7 @@ async function tabStep(s, tab, job) {
       msg: `ok: switch_tab ${verified.id} (window=${verified.windowId} index=${verified.index ?? 0} title="${(verified.title || '').slice(0, 48)}")`,
     };
   } else if (t === 'close_tab') {
+    if (await onWindows) return closeOwned(job);
     const ses = await sessionGet();
     if (!ses.owned.includes(tab.id)) throw new Error('only tabs the agent opened can be closed by it');
     await chrome.tabs.remove(tab.id);
@@ -525,6 +607,9 @@ function normalizeUrl(u) {
 
 async function actRun(p, msgId = null) {
   const scope = scopeOf(p);
+  const closeId = await onWindows ? closeTarget(p) : null;
+  const seen = inventories.get(scope);
+  if (closeId) p = {...p,tab:closeId};
   if (p.focus) throw new Error('browser tasks cannot activate or focus tabs');
   if ((await settings()).paused) throw new Error('the agent is paused in the FastUse popup');
 
@@ -555,11 +640,13 @@ async function actRun(p, msgId = null) {
         return { ...cached, deduplicated: true };
       }
     }
-    const job = { id: crypto.randomUUID(), requestId, scope, tabId: null, controller: new AbortController(), progress: null };
+    const job = { closeId, seen, id: crypto.randomUUID(), requestId, scope, tabId: null, controller: new AbortController(), progress: null };
     jobs.set(scope, job);
     if (requestId) inFlightRequests.set(requestId, job);
     const started = performance.now();
     try {
+      if (closeId && (!seen?.ids.has(closeId) || seen!==inventories.get(scope)))
+        throw Error('Select one fresh owned tab ID or use Review tabs in FastUse.');
       const result = await executeBatch(p, job, msgId);
       if (!result.failed) {
         recentBatchTimes.push(performance.now() - started);
@@ -634,7 +721,8 @@ async function executeBatch(p, job, msgId) {
         stepReports.push({ index: i, tool: s.tool, dispatched: true, ambiguous: false, ok: true });
       } catch (e) {
         log.push(i + 1 + '. FAILED ' + s.tool + ': ' + (e && e.message ? e.message : e));
-        stepReports.push({ index: i, tool: s.tool, dispatched: false, ambiguous: false, ok: false, error: e?.message || String(e) });
+        if (job.sentClose) ambiguous = true;
+        stepReports.push({ index: i, tool: s.tool, dispatched: !!job.sentClose, ambiguous: !!job.sentClose, ok: false, error: e?.message || String(e) });
         failed = true;
       }
       i++;
@@ -927,6 +1015,7 @@ async function onMessage(msg) {
 
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   (async () => {
+    if (m.type === 'review' || m.type === 'confirm-review') return reply(await reviewCopies(m,sender));
     const st = await settings();
     const ses = await sessionGet();
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });

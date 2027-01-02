@@ -15,6 +15,10 @@
   small { display: block; margin-top: 10px; color: #8a93a8; }
   .prog { font-weight: 600; color: #2F6BFF; margin-top: 6px; }
   @media (prefers-color-scheme: dark) { body { background: #1b1f2a; color: #e7eaf3; } p { color: #a5aec4; } button.quiet { background: #2a3042; color: #e7eaf3; } }
+  #copies { max-height:235px; overflow:auto }
+  label { display:block; padding:6px; overflow-wrap:anywhere; unicode-bidi:plaintext }
+  #copies small { display:block; margin-left:22px }
+  button:disabled {opacity:.55}
 </style>
 </head>
 <body>
@@ -22,6 +26,12 @@
   <p id="status">…</p>
   <small id="progress" class="prog" hidden></small>
   <small id="timing" hidden></small>
+  <section id="local" hidden>
+    <button id="review" class="quiet">Review tabs</button>
+    <div id="copies"></div>
+    <button id="confirm" hidden disabled>Close selected tabs</button>
+    <p role="status" id="notice"></p>
+  </section>
   <button id="pause"></button>
   <button id="share" class="quiet"></button>
   <small>FastUse can use its own tabs and tabs you share. Open a running tab to interrupt its current batch.</small>

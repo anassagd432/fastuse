@@ -43,3 +43,46 @@ function paint(s) {
   $('pause').onclick = async () => paint(await ask({ type: 'toggle-pause' }));
   $('share').onclick = async () => paint(await ask({ type: 'toggle-share' }));
 })();
+
+chrome.runtime.getPlatformInfo().then(({os}) => {
+  if (os !== 'win') return;
+  $('local').hidden = false;
+  const confirm = $('confirm');
+  const copies = $('copies');
+  let token;
+  const selected = () => [...copies.querySelectorAll('input:checked')].map(e=>Number(e.value));
+  copies.onchange = () => {
+    const n = selected().length;
+    confirm.disabled = !n;
+    confirm.textContent = 'Close selected tabs (' + n + ')';
+  };
+  $('review').onclick = async e => {
+    if (!e.isTrusted) return;
+    confirm.hidden = true;
+    copies.replaceChildren();
+    const res = await ask({type:'review'});
+    token = res.token;
+    $('notice').textContent = res.copies?.length ? 'Only selected tabs in this window will close.' : 'No eligible tabs.';
+    for (const t of res.copies || []) {
+      const row = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.value = t.id;
+      const url = document.createElement('small');
+      url.textContent = t.url;
+      row.append(check, ' '+(t.index+1)+(t.active?' (current)':'')+' · '+t.title, url);
+      copies.append(row);
+    }
+    copies.onchange();
+    confirm.hidden = !res.copies?.length;
+  };
+  confirm.onclick = async e => {
+    if (!e.isTrusted || confirm.disabled) return;
+    confirm.disabled = true;
+    const ids = selected();
+    copies.replaceChildren();
+    confirm.hidden = true;
+    const res = await ask({type:'confirm-review',token,ids}).catch(()=>({}));
+    $('notice').textContent = res.closed ? 'Closed '+res.closed+'.' : res.error || 'Check tabs before continuing.';
+  };
+});
