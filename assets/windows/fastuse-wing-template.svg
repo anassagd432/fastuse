@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Monochrome swept supersonic wing silhouette with transparent speed-slash cutout for macOS template menu bar icon -->
+  <path fill="#000000" fill-rule="evenodd" d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z M126,256 L310,214 L278,256 L388,256 L204,298 L236,256 Z"/>
+</svg>

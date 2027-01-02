@@ -301,6 +301,13 @@ impl RealtimeProvider for OpenAiRealtimeProvider {
             .map_err(|e| self.redactor.redact_str(&e))
     }
 
+    #[cfg(windows)]
+    fn send_instruction(&mut self, text: &str) -> Result<(), String> {
+        self.send_context_delta(text, None)?;
+        self.ws
+            .send_text(&json!({"type":"response.create"}).to_string())
+            .map_err(|e| self.redactor.redact_str(&e))
+    }
     fn send_tool_result(
         &mut self,
         call_id: &str,

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="glassBody3" x1="12%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#8AB9E4" stop-opacity="0.78"/>
+      <stop offset="40%" stop-color="#2D5F9C" stop-opacity="0.86"/>
+      <stop offset="78%" stop-color="#193A78" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#2F6BFF" stop-opacity="0.94"/>
+    </linearGradient>
+    <radialGradient id="glow3" cx="68%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#76B4FF" stop-opacity="0.65"/>
+      <stop offset="65%" stop-color="#2F6BFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B1A34" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2F9FF" stop-opacity="0.96"/>
+      <stop offset="45%" stop-color="#8BBDF2" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#C8E4FF" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="sheen3" x1="0%" y1="0%" x2="80%" y2="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.56"/>
+      <stop offset="50%" stop-color="#D4ECFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="drop3" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#081428" flood-opacity="0.34"/>
+    </filter>
+    <clipPath id="clip3">
+      <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z"/>
+    </clipPath>
+  </defs>
+  <g filter="url(#drop3)">
+    <!-- Swept supersonic wing body -->
+    <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="url(#glassBody3)"/>
+    <g clip-path="url(#clip3)">
+      <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="url(#glow3)"/>
+      <!-- Upper facet sheen -->
+      <path d="M60,80 L470,256 L132,256 Z" fill="url(#sheen3)"/>
+      <!-- Lower deep shadow facet for liquid-glass depth -->
+      <path d="M60,430 L470,256 L132,256 Z" fill="#0A1B3D" opacity="0.28"/>
+      <!-- Precision dark center speed channel (clean lightning-slash) -->
+      <path d="M132,256 L300,224 L274,256 L378,256 L210,288 L236,256 Z" fill="#0B1320" opacity="0.92"/>
+      <!-- Crisp ridge highlight line -->
+      <path d="M132,256 L428,256" fill="none" stroke="#B6DEFF" stroke-width="2" opacity="0.22"/>
+    </g>
+    <!-- Crisp outer liquid-glass border -->
+    <path d="M126,96 C92,84 62,116 74,150 L132,256 L74,362 C62,396 92,428 126,416 L432,286 C462,273 462,239 432,226 Z" fill="none" stroke="url(#rim3)" stroke-width="6.5" stroke-linejoin="round"/>
+  </g>
+</svg>

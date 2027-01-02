@@ -203,11 +203,12 @@ pub fn detach_explorer_console() {
     extern "system" {
         fn GetConsoleWindow() -> *mut c_void;
         fn FreeConsole() -> i32;
+        fn GetConsoleProcessList(buffer: *mut u32, count: u32) -> u32;
     }
 
     unsafe {
         let cw = GetConsoleWindow();
-        if !cw.is_null() {
+        if !cw.is_null() && GetConsoleProcessList(&mut 0, 1) == 1 {
             let _ = ShowWindow(HWND(cw), SW_HIDE);
         }
         let _ = FreeConsole();
@@ -301,7 +302,7 @@ pub fn run_gui_self_install_with_progress<F: Fn(f32, &str)>(
          $ws = New-Object -ComObject WScript.Shell; \
          $sc = $ws.CreateShortcut($sm); \
          $sc.TargetPath = (Join-Path $dir 'fastuse.exe'); \
-         $sc.Arguments = 'setup-ui'; \
+         $sc.Arguments = 'companion'; \
          $sc.WindowStyle = 7; \
          $sc.WorkingDirectory = $dir; \
          $sc.Description = 'FastUse Setup, Microphone & Parallel Computer-Use Companion'; \
@@ -535,8 +536,8 @@ mod ui_render {
             let mic = probe_windows_microphone();
             let cur_mode = pm.mode();
             let selected_mode = match cur_mode {
-                UiPermissionMode::AskEachSession => UiPermissionMode::AskEachSession,
-                _ => UiPermissionMode::AlwaysAllowUi,
+                UiPermissionMode::AlwaysAllowUi => UiPermissionMode::AlwaysAllowUi,
+                _ => UiPermissionMode::AskEachSession,
             };
 
             let mut bars = [0.16f32; 16];
@@ -561,8 +562,7 @@ mod ui_render {
                 busy_install: false,
                 install_progress: if installed_ok { 1.0 } else { 0.0 },
                 install_status: if installed_ok {
-                    "Installed in %LOCALAPPDATA%\\Programs\\fastuse · Brave, Chrome & Edge ready"
-                        .into()
+                    "Installed in %LOCALAPPDATA%\\Programs\\fastuse".into()
                 } else {
                     "Ready to install FastUse locally or download the latest verified GitHub release."
                         .into()
@@ -572,7 +572,7 @@ mod ui_render {
                 mic_testing: false,
                 mic_status: mic.detail,
                 mic_bars: bars,
-                footer_note: "Local-first execution · Zero telemetry · Revocable anytime".into(),
+                footer_note: "Change permissions anytime in the FastUse tray menu.".into(),
                 anim_phase: 0.0,
                 hit_zones: Vec::new(),
             }
@@ -1450,7 +1450,7 @@ mod ui_render {
         draw_perm_card(px, HitId::PermAlways, opt_always, alw_sel, st.hover);
         draw_perm_card(px, HitId::PermSession, opt_session, !alw_sel, st.hover);
 
-        // "Recommended" pill inside Always Allow card (wide 98px capsule — zero clipping!)
+        // "Optional" pill inside Always Allow card (wide 98px capsule — zero clipping!)
         let rec_rc = [
             opt_always[2] - sc(108),
             opt_always[1] + sc(11),
@@ -1556,7 +1556,7 @@ mod ui_render {
             fonts.body,
             [148, 163, 184],
             [sc(24), sc(94), sc(696), sc(114)],
-            "Local-first parallel desktop & browser control with instant interruption and verified safety.",
+            "Control desktop apps and browser tabs. Stop a task at any time.",
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_gdi_text(
@@ -1678,7 +1678,7 @@ mod ui_render {
                 mic_pill_rc[3],
             ],
             &st.mic_status,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
         );
         draw_gdi_text(
             mem_dc,
@@ -1738,7 +1738,7 @@ mod ui_render {
                 rec_rc[0] - sc(8),
                 opt_always[1] + sc(32),
             ],
-            "Full UI Control",
+            "Always Allow UI",
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_gdi_text(
@@ -1746,7 +1746,7 @@ mod ui_render {
             fonts.badge,
             [52, 211, 153],
             rec_rc,
-            "Recommended",
+            "Optional",
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
         draw_gdi_text(
@@ -1787,7 +1787,7 @@ mod ui_render {
                 opt_session[2] - sc(14),
                 opt_session[3] - sc(8),
             ],
-            "Ask for approval before routine UI automation on every new session for manual review.",
+            "Ask before routine actions in each new session.",
             DT_LEFT | DT_WORDBREAK,
         );
 
@@ -2137,7 +2137,12 @@ mod ui_render {
                         HitId::CloseTop | HitId::FooterClose => {
                             if let Ok(mut g) = ui_lock().lock() {
                                 if let Some(st) = g.as_mut() {
-                                    let _ = st.pm.set_mode(st.selected_mode);
+                                    if id == HitId::FooterClose
+                                        && st.pm.set_mode(st.selected_mode).is_err()
+                                    {
+                                        st.footer_note = "Could not save permissions.".into();
+                                        return LRESULT(0);
+                                    }
                                     st.outcome = SetupWizardOutcome::CloseOnly;
                                     st.done = true;
                                 }
@@ -2146,7 +2151,10 @@ mod ui_render {
                         HitId::FooterLaunch => {
                             if let Ok(mut g) = ui_lock().lock() {
                                 if let Some(st) = g.as_mut() {
-                                    let _ = st.pm.set_mode(st.selected_mode);
+                                    if st.pm.set_mode(st.selected_mode).is_err() {
+                                        st.footer_note = "Could not save permissions.".into();
+                                        return LRESULT(0);
+                                    }
                                     st.outcome = SetupWizardOutcome::LaunchCompanion;
                                     st.done = true;
                                 }
@@ -2157,8 +2165,7 @@ mod ui_render {
                                 if let Some(st) = g.as_mut() {
                                     st.selected_mode = UiPermissionMode::AlwaysAllowUi;
                                     st.footer_note =
-                                        "Selected: Always Allow Routine UI (click Save & Launch)"
-                                            .into();
+                                        "Selected: Always Allow UI (click Save & Launch)".into();
                                 }
                             }
                         }

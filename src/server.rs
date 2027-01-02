@@ -130,6 +130,8 @@ impl Default for ServerConfig {
 /// Interactive non-focus-stealing overlay `ConfirmCard` broker (falls back to `fallback` when
 /// desktop overlay is disabled or headless).
 pub struct OverlayConfirmBroker {
+    #[cfg(windows)]
+    permissions: Arc<PermissionManager>,
     pub fallback: Arc<dyn ApprovalBroker>,
 }
 
@@ -154,9 +156,22 @@ impl ApprovalBroker for OverlayConfirmBroker {
                 }
                 let now = fsutil::now_ms();
                 let ttl_ms = req.expires_at_ms.saturating_sub(now).clamp(1_000, 120_000);
+                #[cfg(windows)]
+                let session = matches!(req.risk, RiskClass::DesktopWrite | RiskClass::BrowserWrite)
+                    && !req.tainted_hint
+                    && !req.is_overwrite
+                    && self.permissions.mode()
+                        != crate::permissions::UiPermissionMode::AlwaysAllowUi
+                    && !crate::permissions::is_sensitive_ui_intent(&req.tool, &req.redacted_args);
+                #[cfg(not(windows))]
+                let session = false;
                 let spec = crate::overlay::ConfirmCardSpec {
                     id: req.approval_id.clone(),
-                    title: format!("{} ({})", req.tool, req.risk.as_str()),
+                    title: if session {
+                        "Allow routine UI this session?".into()
+                    } else {
+                        format!("{} ({})", req.tool, req.risk.as_str())
+                    },
                     action_summary: req.summary.clone(),
                     risk: req.risk.as_str().to_string(),
                     is_overwrite: req.is_overwrite,
@@ -167,7 +182,18 @@ impl ApprovalBroker for OverlayConfirmBroker {
                     spec,
                     Duration::from_millis(ttl_ms),
                 ) {
-                    crate::overlay::ConfirmCardDecision::Approve => ApprovalOutcome::ApprovedOnce,
+                    crate::overlay::ConfirmCardDecision::Approve => {
+                        #[cfg(windows)]
+                        if session {
+                            self.permissions.set_session_grant(true);
+                            self.permissions.reload_from_disk();
+                            if !self.permissions.session_ui_granted() {
+                                return ApprovalOutcome::Cancelled;
+                            }
+                            return ApprovalOutcome::ApprovedTaskScope;
+                        }
+                        ApprovalOutcome::ApprovedOnce
+                    }
                     crate::overlay::ConfirmCardDecision::Deny => {
                         ApprovalOutcome::Denied("denied via confirmation card".into())
                     }
@@ -551,13 +577,6 @@ impl Server {
         } else {
             Arc::new(DenyAllBroker)
         };
-        let broker: Arc<dyn ApprovalBroker> = if cfg.interactive_confirm_card {
-            Arc::new(OverlayConfirmBroker {
-                fallback: base_broker,
-            })
-        } else {
-            base_broker
-        };
         let store_path = cfg
             .store_path
             .unwrap_or_else(|| crate::browser::data_dir().join("tasks.db"));
@@ -568,6 +587,15 @@ impl Server {
                 crate::permissions::UiPermissionMode::Unconfigured,
             )),
             None => Arc::new(PermissionManager::load_default()),
+        };
+        let broker: Arc<dyn ApprovalBroker> = if cfg.interactive_confirm_card {
+            Arc::new(OverlayConfirmBroker {
+                fallback: base_broker,
+                #[cfg(windows)]
+                permissions: permissions.clone(),
+            })
+        } else {
+            base_broker
         };
         let store = if is_mem_store {
             Arc::new(SqliteStore::open_in_memory()?)
@@ -855,6 +883,12 @@ impl Server {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                         );
+                        #[cfg(windows)]
+                        let summary = if step["tool"] == "close_tab" {
+                            format!("Close FastUse tab {}", step.get("tab").unwrap_or(&a["tab"]))
+                        } else {
+                            summary
+                        };
                         let req = policy.build_approval_request(
                             task_id.as_deref().unwrap_or("mcp"),
                             &step_id,
@@ -1224,6 +1258,10 @@ impl Server {
             let tainted = self.is_window_tainted(wid);
             let task_id = arg_s(a, "task_id").or(self.active_task_id.as_deref());
             self.authorize_step("act", a, task_id, &format!("d-{name}"), tainted)?;
+            #[cfg(windows)]
+            if let Some(c) = cancel {
+                c.check()?;
+            }
         }
         let fg = arg_s(a, "delivery_mode") == Some("foreground");
         let caps = self.p.capabilities();
@@ -2897,7 +2935,15 @@ impl Server {
         let tx_guide = tx.clone();
         let tx_clear = tx.clone();
         let mut tool_decls = Vec::new();
-        for t in crate::tools::live_guide_tools() {
+        let declarations = crate::tools::live_guide_tools().into_iter();
+        #[cfg(windows)]
+        let declarations = declarations.chain(crate::tools::base_tools().into_iter().filter(|t| {
+            matches!(
+                t["name"].as_str(),
+                Some("list_windows" | "get_window_state" | "act" | "browser_state" | "browser_act")
+            )
+        }));
+        for t in declarations {
             tool_decls.push(crate::realtime::provider::RealtimeToolDecl {
                 name: t["name"].as_str().unwrap_or("").to_string(),
                 description: t["description"].as_str().unwrap_or("").to_string(),
@@ -2964,9 +3010,15 @@ impl Server {
                     LiveBridgeMsg::ReadTree(rtx) => {
                         let res = self
                             .browser
-                            .state_with_meta(&json!({}))
+                            .state_with_meta(&json!({"background_context":true}))
                             .map(|(t, _)| t)
-                            .or_else(|_| Ok::<String, String>(self.window_context_hint()));
+                            .or_else(|_| {
+                                Ok::<String, String>(if cfg!(windows) {
+                                    String::new()
+                                } else {
+                                    self.window_context_hint()
+                                })
+                            });
                         let _ = rtx.send(res);
                     }
                     LiveBridgeMsg::Capture(rtx) => {

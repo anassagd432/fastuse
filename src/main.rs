@@ -267,7 +267,7 @@ fastuse hardware [--bench]         Inspect CPU/RAM/GPU/VRAM telemetry and adapti
 fastuse intent [--dry-run] \"cmd\"   Execute or benchmark Layer-1 (<30ms) multilingual deterministic router\n  \
 fastuse parallel '<json_or_goal>'  Execute or decompose multi-worker parallel DAG tasks\n  \
 fastuse memory [status|forget]     Inspect or manage privacy-preserving local preferences & compiled workflows\n  \
-fastuse companion [flags]          Launch floating Win32 HUD, System Tray & Ctrl+Alt+Shift+X stop hotkey\n      \
+fastuse companion [flags]          Launch FastUse capsule, system tray & Ctrl+Alt+Shift+X stop hotkey\n      \
 --setup                        Open interactive Setup, Microphone & PC Control GUI Wizard first\n      \
 --snapshot                     Print headless JSON view-model & HUD geometry snapshot\n      \
 --duration-ms <ms>             Auto-exit HUD after <ms> milliseconds\n  \
@@ -1412,6 +1412,10 @@ fn app(p: Box<dyn platform::Platform>) -> i32 {
                 serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
             );
             return 0;
+        }
+        #[cfg(windows)]
+        if duration_ms.is_none() {
+            setup_ui::detach_explorer_console();
         }
         return match companion::run_windows_companion(srv.tasks(), srv.permissions(), duration_ms) {
             Ok(code) => code,

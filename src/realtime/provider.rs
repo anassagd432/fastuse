@@ -47,6 +47,10 @@ pub trait RealtimeProvider: Send {
     fn sample_rate(&self) -> u32;
     fn send_audio(&mut self, pcm: &[i16]) -> Result<(), String>;
     fn send_context_delta(&mut self, text: &str, image_jpeg: Option<&[u8]>) -> Result<(), String>;
+    #[cfg(windows)]
+    fn send_instruction(&mut self, _text: &str) -> Result<(), String> {
+        Err("Typed instructions require OpenAI or Gemini".into())
+    }
     fn send_tool_result(
         &mut self,
         call_id: &str,

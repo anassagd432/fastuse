@@ -104,6 +104,11 @@ impl GeminiLiveProvider {
                 "parts": [{ "text": cfg.instructions }]
             }
         });
+        #[cfg(windows)]
+        {
+            setup["inputAudioTranscription"] = json!({});
+            setup["outputAudioTranscription"] = json!({});
+        }
         if !decls.is_empty() {
             setup["tools"] = json!([{ "functionDeclarations": decls }]);
         }
@@ -198,6 +203,12 @@ impl GeminiLiveProvider {
                 }
             }
             if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+                #[cfg(windows)]
+                out.push(ProviderEvent::TranscriptAssistant {
+                    text: String::new(),
+                    is_final: true,
+                    item_id: None,
+                });
                 self.suppress_audio_until_turn_complete = false;
             }
         }
@@ -318,6 +329,10 @@ impl RealtimeProvider for GeminiLiveProvider {
             .map_err(|e| self.redactor.redact_str(&e))
     }
 
+    #[cfg(windows)]
+    fn send_instruction(&mut self, text: &str) -> Result<(), String> {
+        self.ws.send_text(&json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":text}]}],"turnComplete":true}}).to_string()).map_err(|e| self.redactor.redact_str(&e))
+    }
     fn send_tool_result(
         &mut self,
         call_id: &str,

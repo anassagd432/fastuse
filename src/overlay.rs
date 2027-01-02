@@ -276,6 +276,7 @@ fn edge_dist(poly: &[(f32, f32); 7], px: f32, py: f32) -> f32 {
 /// The cursor sprite, `size`x`size` pixels at scale `s` (pixels per logical unit): a macOS-style
 /// arrow with a graded brand fill, white outline, a soft brand-colored halo and a drop shadow.
 /// `ring` = (radius in logical units, alpha) adds a click ripple around the tip.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn render_cursor(size: i32, s: f32, ring: Option<(f32, f32)>) -> Vec<u32> {
     render_cursor_colored(size, s, color(), ring)
 }

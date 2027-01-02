@@ -48,6 +48,7 @@ impl UiPermissionMode {
         match self {
             UiPermissionMode::Unconfigured => "Not Configured (Onboarding Pending)",
             UiPermissionMode::AskEachSession => "Ask Each Session",
+            UiPermissionMode::AlwaysAllowUi if cfg!(windows) => "Always Allow UI",
             UiPermissionMode::AlwaysAllowUi => "Always Allow Routine UI",
         }
     }
@@ -173,8 +174,8 @@ impl PermissionManager {
                 .map_err(|_| "permission mutex poisoned".to_string())?;
             g.cfg.mode = mode;
             g.cfg.onboarding_completed = mode != UiPermissionMode::Unconfigured;
-            g.cfg.updated_at_ms = fsutil::now_ms();
-            if mode == UiPermissionMode::Unconfigured {
+            g.cfg.updated_at_ms = fsutil::now_ms().max(g.cfg.updated_at_ms.saturating_add(1));
+            if cfg!(windows) || mode == UiPermissionMode::Unconfigured {
                 g.session_ui_granted = false;
             }
             g.cfg.clone()
@@ -199,7 +200,7 @@ impl PermissionManager {
             g.session_ui_granted = false;
             g.cfg.mode = UiPermissionMode::AskEachSession;
             g.cfg.onboarding_completed = true;
-            g.cfg.updated_at_ms = fsutil::now_ms();
+            g.cfg.updated_at_ms = fsutil::now_ms().max(g.cfg.updated_at_ms.saturating_add(1));
             let snap = g.cfg.clone();
             drop(g);
             write_config_file(&self.path, &snap)?;
@@ -214,8 +215,9 @@ impl PermissionManager {
         }
         if let Some(disk_cfg) = read_config_file(&self.path) {
             if let Ok(mut g) = self.state.lock() {
-                if disk_cfg.mode != UiPermissionMode::AlwaysAllowUi
-                    && g.cfg.mode == UiPermissionMode::AlwaysAllowUi
+                if cfg!(windows) && disk_cfg.updated_at_ms != g.cfg.updated_at_ms
+                    || disk_cfg.mode != UiPermissionMode::AlwaysAllowUi
+                        && g.cfg.mode == UiPermissionMode::AlwaysAllowUi
                 {
                     g.session_ui_granted = false;
                 }
@@ -306,7 +308,7 @@ impl PermissionManager {
         match g.cfg.mode {
             UiPermissionMode::AlwaysAllowUi => true,
             UiPermissionMode::AskEachSession => g.session_ui_granted,
-            UiPermissionMode::Unconfigured => false,
+            UiPermissionMode::Unconfigured => cfg!(windows) && g.session_ui_granted,
         }
     }
 
@@ -333,6 +335,14 @@ pub fn is_sensitive_ui_intent(tool: &str, args: &Value) -> bool {
         tool,
         "terminal" | "shell" | "exec" | "file_write" | "write_file" | "delete_workflow"
     ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if args["tool"] == "close_tab"
+        || args["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|a| is_sensitive_ui_intent(tool, a)))
+    {
         return true;
     }
     let serialized = args.to_string().to_ascii_lowercase();
@@ -601,6 +611,31 @@ pub mod credentials {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn session_grant_is_local_revocable_and_never_covers_a_close() {
+        let path = std::env::temp_dir().join(format!(
+            "fastuse-session-{}.json",
+            fsutil::random_hex(8).unwrap()
+        ));
+        let pm = PermissionManager::load_from(&path);
+        pm.set_mode(UiPermissionMode::AskEachSession).unwrap();
+        let other = PermissionManager::load_from(&path);
+        pm.set_session_grant(true);
+        assert!(pm.allows_routine_ui(RiskClass::DesktopWrite, "act", &json!({}), false, false));
+        assert!(!other.session_ui_granted());
+        assert!(!pm.allows_routine_ui(
+            RiskClass::BrowserWrite,
+            "browser_act",
+            &json!({"tool":"close_tab"}),
+            false,
+            false
+        ));
+        other.revoke_all().unwrap();
+        pm.reload_from_disk();
+        assert!(!pm.session_ui_granted());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn persistent_permissions_survive_reload_and_preserve_sensitive_gates() {
         let dir = std::env::temp_dir().join(format!(

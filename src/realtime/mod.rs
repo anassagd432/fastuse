@@ -15,7 +15,11 @@ pub mod openai;
 pub mod provider;
 pub mod stream;
 pub mod turn;
+#[cfg(windows)]
+mod windows;
 pub mod ws;
+#[cfg(windows)]
+use crate::platform::win::capsule::voice;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +110,7 @@ impl Default for LiveConfig {
 }
 
 /// Shared Wave 1 dependency bundle injected into live sessions.
+#[derive(Clone)]
 pub struct LiveDeps {
     pub store: Arc<dyn TaskStore>,
     pub policy: Arc<PolicyEngine>,
@@ -231,6 +236,8 @@ fn resolve_provider(
              In Guide mode explain and highlight without clicking or typing."
             .into()
     });
+    #[cfg(windows)]
+    let instructions=format!("{instructions} Speak once, briefly. Never narrate a pending action. Prefix only requested written notes, steps, code and references with [note]. Use one fresh owned ID for close_tab. If ambiguous clarify once. Personal tabs require Review tabs in FastUse. Never switch, navigate or use keyboard shortcuts to close.");
     let choice = cfg.provider.trim().to_ascii_lowercase();
     match choice.as_str() {
         "openai" => {
@@ -414,7 +421,16 @@ fn authorize_tool_call(
             overlay::show_confirm_card(Some(spec));
 
             let outcome = if overlay::enabled() {
-                wait_for_card_reply(&req.approval_id, req.expires_at_ms, &deps.task_ctrl.token())
+                wait_for_card_reply(&req.approval_id, req.expires_at_ms, &{
+                    #[cfg(windows)]
+                    {
+                        turn.current_token()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        deps.task_ctrl.token()
+                    }
+                })
             } else {
                 // Headless fallback: delegate to broker; broker must enforce overwrite rejection.
                 let o = deps.broker.request_approval(&req);
@@ -629,10 +645,33 @@ pub fn run_live_session(
     let mut last_context_poll = Instant::now() - Duration::from_secs(10);
     let started_at = Instant::now();
     let stop_keys = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let key_rx = if voice::running() {
+        std::sync::mpsc::channel().1
+    } else {
+        spawn_key_listener(stop_keys.clone())
+    };
+    #[cfg(not(windows))]
     let key_rx = spawn_key_listener(stop_keys.clone());
     let mut mic_buf = vec![0i16; (audio.sample_rate() as usize / 50).max(160)];
 
+    #[cfg(windows)]
+    if voice::cancelled() {
+        return Ok(());
+    }
     audio.start()?;
+    #[cfg(windows)]
+    let turn = Arc::new(turn);
+    #[cfg(windows)]
+    let (work, replies) = windows::worker(
+        std::mem::replace(&mut hooks, LiveHostHooks::noop()),
+        deps.clone(),
+        turn.clone(),
+    );
+    #[cfg(windows)]
+    let mut guard = windows::Guard::default();
+    #[cfg(windows)]
+    voice::ready();
     render_status_bar(mode, provider.name(), "listening", "", &deps.redactor);
 
     let session_res: Result<(), String> = (|| {
@@ -666,6 +705,81 @@ pub fn run_live_session(
                 break;
             }
 
+            #[cfg(windows)]
+            {
+                if voice::cancelled() {
+                    deps.task_ctrl.request_stop("Stopped from FastUse");
+                    break;
+                }
+                if voice::text_only() != guard.muted {
+                    guard.muted = voice::text_only();
+                    audio.flush_playback_immediate()?;
+                }
+                if let Some(text) = voice::typed() {
+                    turn.current_token().cancel("New typed instruction");
+                    turn.begin_turn();
+                    audio.flush_playback_immediate()?;
+                    guard.fresh();
+                    provider.send_instruction(&text)?;
+                }
+                while let Ok(reply) = replies.try_recv() {
+                    match reply {
+                        windows::Reply::Context(tree, frame) => {
+                            guard.context = false;
+                            if guard.blocked || mode == SessionMode::Paused {
+                                continue;
+                            }
+                            let frame = frame.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+                            if let Some(d) = streamer.next_delta(
+                                &tree,
+                                frame,
+                                frame.is_some(),
+                                Instant::now(),
+                            )? {
+                                let txt = d
+                                    .tree_delta
+                                    .as_deref()
+                                    .map(|s| deps.redactor.redact_str(s))
+                                    .unwrap_or_default();
+                                provider.send_context_delta(&txt, d.image_jpeg.as_deref())?;
+                            }
+                        }
+                        windows::Reply::Tool(epoch, id, name, result) => {
+                            if !turn.should_dispatch_tool(epoch) || guard.blocked {
+                                continue;
+                            }
+                            guard.busy = false;
+                            let value = match result {
+                                Ok(v) => deps.redactor.redact_json(&v),
+                                Err(e) => json!({"error":deps.redactor.redact_str(&e)}),
+                            };
+                            if value.get("error").is_some()
+                                || value["isError"] == true
+                                || value["failed"] == true
+                                || value["content"][0]["text"].as_str().is_some_and(|t| {
+                                    t.contains("FAILED") || t.contains("Ambiguous close")
+                                })
+                            {
+                                guard.blocked = true;
+                                turn.current_token().cancel("Failed action");
+                                audio.flush_playback_immediate()?;
+                                voice::show(if name == "browser_act" {
+                                    "Action stopped. Check tabs or dialogs, then give a new instruction."
+                                } else {
+                                    "Action stopped. Check permissions, then give a new instruction."
+                                });
+                                let _ = provider.cancel_response(
+                                    turn.active_item_id().as_deref(),
+                                    audio.played_ms(),
+                                );
+                                continue;
+                            }
+                            provider.send_tool_result(&id, &name, &value)?;
+                        }
+                    }
+                }
+            }
+
             // 1. Read mic audio -> local VAD barge-in -> send to provider (unless Paused).
             let n = audio.read_chunk(&mut mic_buf);
             if n > 0 && mode != SessionMode::Paused {
@@ -675,6 +789,8 @@ pub fn run_live_session(
                 crate::companion::set_voice_activity_level((rms * 4.5).clamp(0.0, 1.0));
                 let playing = audio.is_playing();
                 let v_evs = vad.process_samples(pcm, playing);
+                #[cfg(windows)]
+                let playing = playing || guard.busy || guard.blocked || guard.muted;
                 if v_evs.contains(&VadEvent::SpeechStart) && playing {
                     let mut b_hooks = BargeInHooks {
                         stop_audio: &mut || {
@@ -686,6 +802,12 @@ pub fn run_live_session(
                             let _ = provider.cancel_response(item_id, played_ms);
                         },
                     };
+                    #[cfg(windows)]
+                    {
+                        guard.speaking = true;
+                        guard.busy = false;
+                        crate::overlay::set_guide(Vec::new());
+                    }
                     let report = turn.barge_in("local VAD barge-in", &mut b_hooks);
                     render_status_bar(
                         mode,
@@ -703,28 +825,36 @@ pub fn run_live_session(
                 && last_context_poll.elapsed() >= Duration::from_millis(500)
             {
                 last_context_poll = Instant::now();
-                let tree = (hooks.read_tree)().unwrap_or_default();
-                let frame = if cfg.visual_fallback {
-                    (hooks.capture_frame)().ok().flatten()
-                } else {
-                    None
-                };
-                let frame_ref = frame.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
-                if let Some(delta) = streamer.next_delta(
-                    &tree,
-                    frame_ref,
-                    cfg.visual_fallback && frame_ref.is_some(),
-                    Instant::now(),
-                )? {
-                    let clean_delta = delta
-                        .tree_delta
-                        .as_deref()
-                        .map(|t| deps.redactor.redact_str(t))
-                        .unwrap_or_default();
-                    provider.send_context_delta(&clean_delta, delta.image_jpeg.as_deref())?;
+                #[cfg(windows)]
+                if !guard.context && !guard.blocked && !guard.busy {
+                    guard.context = work
+                        .try_send(windows::Work::Context(cfg.visual_fallback))
+                        .is_ok();
+                }
+                #[cfg(not(windows))]
+                {
+                    let tree = (hooks.read_tree)().unwrap_or_default();
+                    let frame = if cfg.visual_fallback {
+                        (hooks.capture_frame)().ok().flatten()
+                    } else {
+                        None
+                    };
+                    let frame_ref = frame.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+                    if let Some(delta) = streamer.next_delta(
+                        &tree,
+                        frame_ref,
+                        cfg.visual_fallback && frame_ref.is_some(),
+                        Instant::now(),
+                    )? {
+                        let clean_delta = delta
+                            .tree_delta
+                            .as_deref()
+                            .map(|t| deps.redactor.redact_str(t))
+                            .unwrap_or_default();
+                        provider.send_context_delta(&clean_delta, delta.image_jpeg.as_deref())?;
+                    }
                 }
             }
-
             // 3. Poll provider events (short <=20 ms read timeout inside WsClient).
             let events = provider.poll_events(Duration::from_millis(20))?;
             for ev in events {
@@ -733,9 +863,23 @@ pub fn run_live_session(
                         if let Some(id) = item_id {
                             turn.set_active_item_id(Some(id));
                         }
+                        #[cfg(windows)]
+                        if guard.quiet() {
+                            continue;
+                        }
                         audio.push_playback(&pcm);
                     }
                     ProviderEvent::TranscriptUser { text, is_final } => {
+                        #[cfg(windows)]
+                        if is_final
+                            && !text.trim().is_empty()
+                            && (guard.speaking || !guard.blocked && !guard.busy)
+                        {
+                            if guard.speaking {
+                                turn.begin_turn();
+                            }
+                            guard.fresh();
+                        }
                         let clean = deps.redactor.redact_str(&text);
                         last_transcript = clean.clone();
                         record_transcript_event(deps, &task_id, "user", &clean, is_final);
@@ -751,6 +895,15 @@ pub fn run_live_session(
                         }
                         let clean = deps.redactor.redact_str(&text);
                         last_transcript = clean.clone();
+                        #[cfg(windows)]
+                        {
+                            if let Some(msg) = guard.caption(&clean, is_final, voice::text_only()) {
+                                voice::show(&msg)
+                            }
+                            if guard.quiet() {
+                                let _ = audio.flush_playback_immediate();
+                            }
+                        }
                         record_transcript_event(deps, &task_id, "assistant", &clean, is_final);
                         render_status_bar(
                             mode,
@@ -761,6 +914,12 @@ pub fn run_live_session(
                         );
                     }
                     ProviderEvent::SpeechStarted => {
+                        #[cfg(windows)]
+                        {
+                            guard.speaking = true;
+                            guard.busy = false;
+                            crate::overlay::set_guide(Vec::new());
+                        }
                         let mut b_hooks = BargeInHooks {
                             stop_audio: &mut || {
                                 let _ = audio.flush_playback_immediate();
@@ -786,6 +945,10 @@ pub fn run_live_session(
                         name,
                         args,
                     } => {
+                        #[cfg(windows)]
+                        if guard.blocked || guard.speaking || mode == SessionMode::Paused {
+                            continue;
+                        }
                         let epoch = turn.current_epoch();
                         if !turn.should_dispatch_tool(epoch) {
                             let _ = provider.send_tool_result(
@@ -796,7 +959,10 @@ pub fn run_live_session(
                             continue;
                         }
                         let read_only = is_read_only_tool(&name);
-                        if mode == SessionMode::Guide && !read_only {
+                        if (mode == SessionMode::Guide
+                            || cfg!(windows) && mode == SessionMode::Paused)
+                            && !read_only
+                        {
                             let _ = provider.send_tool_result(
                                 &call_id,
                                 &name,
@@ -804,55 +970,86 @@ pub fn run_live_session(
                             );
                             continue;
                         }
-                        let tainted_hint = args
-                            .get("tainted_hint")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if let Err(reason) = authorize_tool_call(
-                            deps,
-                            &turn,
-                            &task_id,
-                            &call_id,
-                            &name,
-                            &args,
-                            tainted_hint,
-                        ) {
-                            let _ = provider.send_tool_result(
+                        #[cfg(windows)]
+                        {
+                            if !guard.accept(&name, &args) {
+                                if !guard.blocked && !guard.busy && !guard.speaking {
+                                    guard.blocked = true;
+                                    audio.flush_playback_immediate()?;
+                                    voice::show("Stopped a repeated or unsafe action. Check the target first.");
+                                    let _ = provider.cancel_response(
+                                        turn.active_item_id().as_deref(),
+                                        audio.played_ms(),
+                                    );
+                                }
+                                continue;
+                            }
+                            work.try_send(windows::Work::Call {
+                                epoch,
+                                id: call_id,
+                                name,
+                                args,
+                                mode,
+                            })
+                            .map_err(|_| "Live worker unavailable".to_string())?;
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let tainted_hint = args
+                                .get("tainted_hint")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if let Err(reason) = authorize_tool_call(
+                                deps,
+                                &turn,
+                                &task_id,
                                 &call_id,
                                 &name,
-                                &json!({"error": deps.redactor.redact_str(&reason)}),
-                            );
-                            continue;
-                        }
-                        let tok = turn.current_token();
-                        if !turn.register_tool_request(epoch, call_id.clone(), tok.clone(), None) {
-                            continue;
-                        }
-                        turn.mark_dispatched(&call_id, epoch, &name, !read_only);
-                        let res = if name == "guide_clear" {
-                            (hooks.clear_guide)();
-                            Ok(json!({"ok": true}))
-                        } else if name == "guide_show" {
-                            let cues = parse_guide_cues(&args, &deps.redactor);
-                            (hooks.show_guide)(cues);
-                            Ok(json!({"ok": true}))
-                        } else {
-                            (hooks.dispatch_tool)(&name, &args, mode, epoch, &tok)
-                        };
-                        turn.unregister_tool_request(&call_id);
-                        let out_val = match res {
-                            Ok(v) => {
-                                turn.mark_completed(&call_id);
-                                deps.redactor.redact_json(&v)
+                                &args,
+                                tainted_hint,
+                            ) {
+                                let _ = provider.send_tool_result(
+                                    &call_id,
+                                    &name,
+                                    &json!({"error": deps.redactor.redact_str(&reason)}),
+                                );
+                                continue;
                             }
-                            Err(e) => {
-                                if !read_only && tok.is_cancelled() {
-                                    turn.mark_ambiguous_if_dispatched(&call_id);
+                            let tok = turn.current_token();
+                            if !turn.register_tool_request(
+                                epoch,
+                                call_id.clone(),
+                                tok.clone(),
+                                None,
+                            ) {
+                                continue;
+                            }
+                            turn.mark_dispatched(&call_id, epoch, &name, !read_only);
+                            let res = if name == "guide_clear" {
+                                (hooks.clear_guide)();
+                                Ok(json!({"ok": true}))
+                            } else if name == "guide_show" {
+                                let cues = parse_guide_cues(&args, &deps.redactor);
+                                (hooks.show_guide)(cues);
+                                Ok(json!({"ok": true}))
+                            } else {
+                                (hooks.dispatch_tool)(&name, &args, mode, epoch, &tok)
+                            };
+                            turn.unregister_tool_request(&call_id);
+                            let out_val = match res {
+                                Ok(v) => {
+                                    turn.mark_completed(&call_id);
+                                    deps.redactor.redact_json(&v)
                                 }
-                                json!({"error": deps.redactor.redact_str(&e)})
-                            }
-                        };
-                        let _ = provider.send_tool_result(&call_id, &name, &out_val);
+                                Err(e) => {
+                                    if !read_only && tok.is_cancelled() {
+                                        turn.mark_ambiguous_if_dispatched(&call_id);
+                                    }
+                                    json!({"error": deps.redactor.redact_str(&e)})
+                                }
+                            };
+                            let _ = provider.send_tool_result(&call_id, &name, &out_val);
+                        }
                     }
                     ProviderEvent::Error(e) => {
                         let clean = deps.redactor.redact_str(&e);
@@ -870,6 +1067,8 @@ pub fn run_live_session(
         Ok(())
     })();
 
+    #[cfg(windows)]
+    turn.current_token().cancel("Session ended");
     stop_keys.store(true, Ordering::Release);
     audio.stop();
     let _ = provider.close();

@@ -3,6 +3,7 @@
 
 mod capture;
 mod cursor;
+pub(crate) use cursor::capsule;
 mod enumerate;
 pub(crate) mod input;
 pub(crate) mod ocr;

@@ -16,12 +16,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect, SelectObject,
-    SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    HBITMAP, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -31,6 +30,8 @@ use crate::overlay::{
     self, ConfirmCardDecision, ConfirmCardLayout, ConfirmCardReply, ConfirmCardSpec, GuideCue,
     Surface, WorkerCursorSpec, CANVAS, CONFIRM_CARD_INSET, RIPPLE_FRAMES, TIP,
 };
+
+pub(crate) mod capsule;
 
 pub fn init() {
     overlay::init(|| unsafe { WinSurface::new() });
@@ -67,6 +68,7 @@ struct CardHitState {
     approve_rect: [i32; 4],
     deny_rect: [i32; 4],
     pending_reply: Option<ConfirmCardReply>,
+    armed: bool,
 }
 
 static CARD_HIT_STATE: OnceLock<Mutex<Option<CardHitState>>> = OnceLock::new();
@@ -265,13 +267,33 @@ unsafe extern "system" fn card_wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 
     match m {
         WM_MOUSEACTIVATE_MSG => LRESULT(MA_NOACTIVATE_VAL),
+        WM_LBUTTONDOWN => {
+            if let Ok(mut guard) = card_state().lock() {
+                if let Some(st) = guard.as_mut() {
+                    st.armed = pt_in_rect(
+                        l.0 as i16 as i32,
+                        (l.0 >> 16) as i16 as i32,
+                        st.approve_rect,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if let Ok(mut guard) = card_state().lock() {
+                if let Some(st) = guard.as_mut() {
+                    st.armed = false;
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP_MSG => {
             let x = (l.0 & 0xFFFF) as i16 as i32;
             let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut decided = false;
             if let Ok(mut guard) = card_state().lock() {
                 if let Some(st) = guard.as_mut() {
-                    if pt_in_rect(x, y, st.approve_rect) {
+                    if std::mem::take(&mut st.armed) && pt_in_rect(x, y, st.approve_rect) {
                         st.pending_reply = Some(ConfirmCardReply {
                             id: st.card_id.clone(),
                             decision: ConfirmCardDecision::Approve,
@@ -525,7 +547,7 @@ impl WinSurface {
         let cursor = overlay_window(0, 0, size, size)?;
         hide_from_capture(cursor);
         let screen = GetDC(None);
-        let normal = Sprite::new(screen, size, size, &overlay::render_cursor(size, s, None));
+        let normal = Sprite::new(screen, size, size, &capsule::pointer(size, s, None));
         let ripple = (0..RIPPLE_FRAMES)
             .map(|i| {
                 let f = i as f32 / (RIPPLE_FRAMES - 1) as f32;
@@ -533,7 +555,7 @@ impl WinSurface {
                     screen,
                     size,
                     size,
-                    &overlay::render_cursor(size, s, Some((4.0 + 15.0 * f, 0.75 * (1.0 - f)))),
+                    &capsule::pointer(size, s, Some((4.0 + 15.0 * f, 0.75 * (1.0 - f)))),
                 )
             })
             .collect();
@@ -913,6 +935,7 @@ impl Surface for WinSurface {
                 approve_rect,
                 deny_rect,
                 pending_reply: None,
+                armed: false,
             });
         }
         unsafe {

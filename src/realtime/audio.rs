@@ -783,35 +783,36 @@ pub mod win_audio {
                 ctx.flushing.store(false, Ordering::Release);
                 let byte_len = (ctx.buffer_samples * 2) as u32;
 
-                let irc = waveInOpen(
-                    &mut self.hwi,
-                    WAVE_MAPPER,
-                    &fmt,
-                    wave_in_cb as WaveInProc as usize,
-                    self.ctx_ptr as usize,
-                    CALLBACK_FUNCTION,
-                );
-                if irc != 0 || self.hwi.is_null() {
-                    return Err(format!("waveInOpen failed (MMRESULT {irc})"));
-                }
-                for i in 0..NUM_BUFFERS {
-                    self.in_hdrs[i] = WaveHdr {
-                        lp_data: self.in_pcm[i].as_mut_ptr() as *mut u8,
-                        dw_buffer_length: byte_len,
-                        ..Default::default()
-                    };
-                    if waveInPrepareHeader(self.hwi, &mut self.in_hdrs[i], sz) != 0
-                        || waveInAddBuffer(self.hwi, &mut self.in_hdrs[i], sz) != 0
-                    {
+                if crate::platform::win::capsule::voice::mic() {
+                    let irc = waveInOpen(
+                        &mut self.hwi,
+                        WAVE_MAPPER,
+                        &fmt,
+                        wave_in_cb as WaveInProc as usize,
+                        self.ctx_ptr as usize,
+                        CALLBACK_FUNCTION,
+                    );
+                    if irc != 0 || self.hwi.is_null() {
+                        return Err(format!("waveInOpen failed (MMRESULT {irc})"));
+                    }
+                    for i in 0..NUM_BUFFERS {
+                        self.in_hdrs[i] = WaveHdr {
+                            lp_data: self.in_pcm[i].as_mut_ptr() as *mut u8,
+                            dw_buffer_length: byte_len,
+                            ..Default::default()
+                        };
+                        if waveInPrepareHeader(self.hwi, &mut self.in_hdrs[i], sz) != 0
+                            || waveInAddBuffer(self.hwi, &mut self.in_hdrs[i], sz) != 0
+                        {
+                            self.stop_locked();
+                            return Err("waveInPrepareHeader/AddBuffer failed".into());
+                        }
+                    }
+                    if waveInStart(self.hwi) != 0 {
                         self.stop_locked();
-                        return Err("waveInPrepareHeader/AddBuffer failed".into());
+                        return Err("waveInStart failed".into());
                     }
                 }
-                if waveInStart(self.hwi) != 0 {
-                    self.stop_locked();
-                    return Err("waveInStart failed".into());
-                }
-
                 let orc = waveOutOpen(
                     &mut self.hwo,
                     WAVE_MAPPER,
